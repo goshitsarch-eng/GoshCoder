@@ -34,9 +34,9 @@ Git automation pauses on ambiguous file ownership, remote divergence, failed ver
 
 ### Interface and documentation artifacts
 
-The illustrated handbook and the repository screenshots are release artifacts from 2.4.0 and have not been recaptured for 3.0; they do not show the mission sidebar or the nine-step wizard. Handbook search, filtering, and themes work locally in a browser, but the handbook does not provide a documentation website, hosting, or server-side search.
+The nine-step wizard screenshots were recaptured from the 3.0.0 release candidate on Windows 11. The sidebar screenshot in the README and the user guide, and the other handbook images, are release artifacts from 2.4.0 and earlier; they do not show the mission sidebar. Handbook search, filtering, and themes work locally in a browser, but the handbook does not provide a documentation website, hosting, or server-side search.
 
-Automated `goshdocs check` CLI validation was not executed for the 3.0 documentation changes because the GoshDocs CLI is not installed on the development workstation. Documentation edits were reviewed manually against the GoshDocs editorial and release rules.
+`goshdocs check --strict` (GoshDocs 0.1.0, standard 1.0) was run on the 3.0 documentation tree; see `docs/evidence/documentation-validation.evidence.yaml`. It validates structure, links, editorial rules, and evidence references, not the truth of a claim.
 
 Screen reader behavior, high-contrast use, keyboard-only coverage beyond the documented shortcuts, and assistive technology compatibility have not been independently audited.
 
@@ -54,8 +54,10 @@ The following claims do not have current, independently reproduced acceptance ev
 
 - Release-time live-provider acceptance results recorded in [CHANGELOG.md](../../CHANGELOG.md), including third-party agent versions and account-specific model access. These are release records, not tests rerun for this documentation change.
 - Production behavior in any specific deployment, including uptime, data integrity, security, accessibility, or fitness for a particular purpose.
-- Screenshot currency for 3.0 and behavior of every supported external coding-agent version.
-- Automated `goshdocs check` CLI execution for the 3.0 documentation changes.
+- The mission sidebar screenshot for 3.0, and behavior of every supported external coding-agent version.
+- Sustained unattended operation: the eight-hour run planned for the release candidate was not performed; the live mission ran for 28 minutes (two roadmap phases) before the acceptance host stopped it for memory pressure.
+- The Engineering Lead with a live model; no dispute arose in the live run and none was fabricated.
+- A complete rerun of the test suite after the last code commits of the release candidate (the suite was run in full at the Phase 2 tree, then targeted).
 - Live MCP interoperability with every client and agent.
 - The macOS and Windows results of the ordinary test suite for this release candidate; the suite was run on Linux (WSL) during development, and the cross-platform CI run requires the branch to be pushed, which the release-candidate policy defers to the operator.
 

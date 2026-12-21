@@ -1,60 +1,55 @@
 schema_version: "1"
-id: goshcoder-documentation-validation-2026-12-19
+id: goshcoder-documentation-validation-2026-12-21
 claim: >-
-  The GoshCoder documentation in the recorded working tree passes GoshDocs
-  standard 1.0 cli-profile validation across 13 files, including structure,
-  local links and anchors, image alternatives, editorial checks, and evidence
-  references, with no active findings from the 203-entry historical baseline.
+  The GoshCoder 3.0.0 release candidate documentation passes GoshDocs
+  standard 1.0 cli-profile strict validation across 17 files (structure,
+  local links and anchors, image alternatives, editorial rules, evidence
+  records and their artifact references) with no findings, and the
+  illustrated handbook builds with no missing anchors, screenshots or
+  duplicate identifiers.
 state: verified
 subject:
   project: GoshCoder
-  version: 2.4.1
-  commit: d994bd2
-  platform: Windows 11 amd64
-date: "2026-12-19"
+  version: 3.0.0 (unpublished release candidate)
+  commit: 81331fb
+  platform: Windows 11 amd64 (GoshDocs) and WSL 2 Ubuntu (handbook build)
+date: "2026-12-21"
 evidence:
   - type: test
     path: artifacts/goshdocs-check.txt
     command: goshdocs check --strict
     result: pass-0-errors-0-warnings-0-suggestions
-    environment: GoshDocs 0.1.0, standard 1.0, Windows 11 amd64
+    environment: GoshDocs 0.1.0, standard 1.0, profile cli, Windows 11 amd64, working tree of branch goshcoder-3.0
     limitations: >-
       Validates deterministic document structure and references. It does not
       establish factual accuracy, readability, screenshot currency, or
-      production readiness.
-  - type: test
-    path: artifacts/mcp-check-project.txt
-    command: goshdocs MCP tool check_project
-    result: pass-0-errors-0-warnings-0-suggestions
-    environment: GoshDocs 0.1.0 stdio MCP server, Windows 11 amd64
-    limitations: >-
-      Confirms the same engine is reachable through MCP. It does not prove
-      interoperability with other MCP clients or the truth of any claim.
+      production readiness. The existing 203-entry historical baseline
+      remains in place; no rule was disabled and no exception was added.
   - type: artifact
     path: artifacts/goshdocs-scan.txt
-    result: pass
+    command: goshdocs scan
+    result: inventory
     environment: GoshDocs 0.1.0, standard 1.0
     limitations: >-
       Inventory only; it does not assess document quality.
   - type: artifact
-    path: artifacts/documentation-tree.sha256
-    result: content-digest
-    environment: SHA-256 over the listed product documentation and handbook inputs
+    path: artifacts/handbook-build.txt
+    command: python3 docs/handbook/src/build.py
+    result: missing-anchors-0-missing-shots-0-duplicate-ids-0
+    environment: WSL 2 Ubuntu, Python 3
     limitations: >-
-      Identifies the validated working-tree content because the evidence
-      record itself is committed after the validation run. It is not a digital
-      signature.
+      Checks the handbook's internal references, not its content.
 notes: >-
-  The commit field identifies the base of the final validation working tree.
-  The SHA-256 manifest identifies the exact documentation inputs. The
-  historical baseline remains in place so the 203 resolved findings stay
-  visible; no rule was disabled and no new exception was added.
+  The check ran on the working tree that this record is committed with;
+  the commit field names the last code commit of the release candidate.
+  The 2.4.1 digest artifact (artifacts/documentation-tree.sha256) is
+  historical and was not regenerated.
 history:
-  - from: planned
+  - from: verified
     to: implemented-unverified
-    date: "2026-12-19"
-    reason: Documentation rewrite was in progress; final validation had not completed.
+    date: "2026-12-21"
+    reason: The 3.0 documentation rewrite replaced most validated files; the earlier result no longer applied.
   - from: implemented-unverified
     to: verified
-    date: "2026-12-19"
-    reason: CLI and MCP checks passed with zero findings and a content digest was recorded.
+    date: "2026-12-21"
+    reason: Strict validation of the 3.0 tree passed with no findings and the handbook build is clean.

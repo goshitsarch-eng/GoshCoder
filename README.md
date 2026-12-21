@@ -4,7 +4,7 @@ GoshCoder is a terminal coding agent written in Rust. It combines direct access 
 
 ![GoshCoder 3.0 terminal interface showing the mission sidebar](docs/screenshots/tui-240-sidebar.png)
 
-The screenshot predates 3.0 and is scheduled for recapture; see the known limitations below.
+The sidebar screenshot predates 3.0; the nine-step wizard screenshots in the [user guide](docs/guide.md) and [mission guide](docs/mission-guide.md) were captured from the 3.0.0 release candidate. See the known limitations below.
 
 ## Overview
 
@@ -183,7 +183,7 @@ A mission's record is `missions/<workspace key>/mission.json` with an append-onl
 
 - Subscription-backed use requires the corresponding vendor CLI to be installed and signed in. GoshCoder cannot verify every third-party CLI version or every vendor's terms for external automation.
 - Provider and model availability depends on your account, region, gateway, and the installed agent version. A catalog entry does not prove that a model is available to you.
-- Screenshots in the handbook and this repository are release artifacts from 2.4.0 and have not yet been recaptured for 3.0.
+- The nine-step wizard screenshots are from the 3.0.0 release candidate; the sidebar screenshot and the other handbook images are release artifacts from 2.4.0 and earlier and do not show the mission sidebar.
 - The quality of reviews and decisions depends on the configured models. The engine makes the process deterministic and bounded; it does not make a model's judgment correct.
 - The documentation evidence records distinguish repository tests and release acceptance from production behavior. Passing tests do not establish security, reliability, accessibility, or production readiness.
 

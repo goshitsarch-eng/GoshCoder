@@ -86,7 +86,16 @@ drivers are kept.
 
 ### 4.1 Automated
 
-<!-- pending: final Linux gate numbers (ordinary and hermetic), clippy, audit, fmt -->
+All on Linux (WSL 2, Rust 1.100.1); records in `docs/evidence/`.
+
+| Check | Result |
+| --- | --- |
+| `cargo test --locked --all-targets` at the Phase 2 tree | 1,241 unit tests passed, 2 failed (a version-format test and a lock-count bound; both fixed in `a0c8b23` and passing alone); integration suites 30 + 25 + 2 + 3 passed |
+| `cargo clippy --locked --all-targets -- -D warnings` | clean at `a0c8b23`, `7d26de3`, `81331fb` and on the uncommitted phase-claim fix |
+| `cargo fmt --all -- --check`, `cargo audit` | clean; audit reports no vulnerabilities and three allowed yanked-crate warnings inherited from 2.4.3 |
+| After `81331fb` | 37 unit tests of the changed modules and the mission_e2e suite passed |
+| Complete rerun of the whole suite after the last code commits | **not done**: the run was stopped by the host for memory pressure and, per its instruction, not restarted without the operator |
+| Hermetic rerun (AWS probe variables set) | **not done** for the same reason |
 
 `tests/mission_e2e.rs` runs the real binary against the stand-in agents in
 `tests/agents/programs/` and exercises: Coder completion claim, Advisor
@@ -128,15 +137,64 @@ worktree with no authorization for the repository, as expected for
 
 ### 4.3 Live three-model acceptance on native Windows
 
-<!-- pending -->
+Setup and log: `docs/evidence/artifacts/live-acceptance-windows.md`.
+Three installed, signed-in coding agents in the three roles (Coder Muse
+Code, Advisor Claude Code, Engineering Lead Codex), an isolated agent
+directory, a $0 metered budget, a Python workspace with a seven-phase
+roadmap, managed verification through the workspace's test suite.
+
+The first `mission start` exposed a defect: a $0 budget with nothing spent
+was treated as exhausted and the mission asked the human at once (fixed in
+`81331fb`). On the fixed binary, `goshcoder mission run` ran headlessly for
+about 28 minutes before the host stopped it for memory pressure. In that
+time the Coder implemented phases 1 and 2; each claim was verified by the
+managed command, reviewed by the Advisor (proceed, four non-blocking
+findings each), finished and checkpointed by GoshCoder (`2a203c3`,
+`4aa4c28`; the Coder itself committed nothing, as instructed). Phase 3 was
+claimed and under review when the process stopped; the record holds the
+Advisor dispatch in flight and the workspace tests pass on the uncommitted
+phase-3 work, so a restart resumes at the review. No human request, no
+recovery attempt, no fallback, no session rotation; 5 role calls; $0
+metered.
+
+Not exercised live: the Engineering Lead. No dispute arose in 28 minutes
+and none was fabricated; the Lead's path is covered by the end-to-end
+suite with stand-in agents, not by a live model. A second defect was seen
+in `mission status`: a phase the Coder reported complete was counted
+before review (see section 5).
 
 ### 4.4 Unattended workload
 
-<!-- pending -->
+**Not performed.** The eight-hour run requires a background process on the
+acceptance machine. The host stopped the 30-minute smoke and the parallel
+build chain for low system memory (2.7 GB free of 15.7 GB with the three
+agents and the WSL build running) and instructed that stopped background
+work not be restarted without the operator. The launcher
+(`mission run --max-minutes 510` in the live workspace, followed by a
+metrics snapshot) is ready; the mission record resumes from the phase-3
+review. Until that run exists there is no measured figure for sustained
+autonomous operation, human-request rate per hour, or long-run memory.
 
 ### 4.5 Performance comparison with 2.4.3
 
-<!-- pending -->
+Measured on the acceptance laptop (AMD Ryzen 5 7430U, 15.4 GB, Windows 11
+Pro) with an isolated empty agent directory for each binary; medians of 11
+runs for `version` and 5 for the others; details and limits in
+`docs/evidence/artifacts/performance-comparison-windows.txt`.
+
+| Measure | 2.4.3 (installed) | 3.0.0 (release candidate) |
+| --- | --- | --- |
+| Binary size | 30.0 MB | 22.8 MB |
+| `version` start-to-exit | 1,091 ms | 250 ms |
+| `providers` | 1,065 ms | 243 ms |
+| Status command | 1,077 ms (`auto status`) | 295 ms (`mission status`) |
+| Idle line-mode working set after 8 s | 27.7 MB | 24.9 MB |
+| GoshDOS unattended state on disk | 763,348 B | 44,795 B record (+767 KB journal holding the legacy state) |
+
+The binaries come from different toolchains (the MSVC-built installer
+against a zig-linked GNU target), so size and startup are not purely an
+engine effect. Live per-turn latency is dominated by the models and was not
+compared.
 
 ## 5. Decisions and deviations
 
@@ -158,20 +216,38 @@ worktree with no authorization for the repository, as expected for
 - `cargo audit` reports no vulnerabilities and three allowed yanked-crate
   warnings (serde 1.0.229 and serde_derive 1.0.229) inherited from the 2.4.3
   lockfile.
+- **Phase-complete markers are claims.** The live run showed
+  `mission status` counting a roadmap phase complete as soon as the Coder
+  emitted `<phase-complete>`, before verification and review. The fix
+  (record the marker on the assignment; move the roadmap when that
+  assignment finishes) with its controller test is applied in the working
+  tree and passes clippy; its test run and commit were in the chain the
+  host stopped, so it is **uncommitted** at the time of this report.
 
 ## 6. Not verified, and why
 
+- The eight-hour unattended run and its metrics (section 4.4).
+- The complete test suite after the last code commits, and the hermetic
+  rerun (section 4.1).
+- The Engineering Lead with a live model (section 4.3).
+- The phase-claim fix: applied and clippy-clean, tests not run, not
+  committed (section 5).
+- The mission sidebar screenshot: the fullscreen session was not opened on
+  the live mission after the stop, so the README and user guide still show
+  the 2.4.0 sidebar image; the nine-step wizard screenshots are recaptured
+  from the release candidate.
 - Cross-platform CI on GitHub Actions: the branch has not been pushed to the
   GitHub remote because the release-candidate policy defers publication to
-  the operator. The Linux checks CI would run (build, tests twice, rustfmt,
-  clippy, audit) were run here; the macOS and Windows runner results are not
-  available.
-- Documentation validation with the GoshDocs CLI: not installed on the
-  workstation; rules were applied by hand.
+  the operator. The Linux checks CI would run were run here (section 4.1);
+  the macOS and Windows runner results are not available.
 - Live behavior of coding-agent versions other than the installed ones, and
   of the eight ACP-driven agents, in the three roles.
 - Line mode does not drive missions; the fullscreen session and
   `goshcoder mission run` do.
+
+Documentation validation did run: `goshdocs check --strict` (GoshDocs
+0.1.0, standard 1.0, cli profile) on the 3.0 tree reports no errors; see
+`docs/evidence/documentation-validation.evidence.yaml`.
 
 ## 7. Rollback and handover
 

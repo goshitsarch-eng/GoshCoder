@@ -1,30 +1,43 @@
 schema_version: "1"
-id: goshcoder-screenshots-2026-12-19
+id: goshcoder-screenshots-2026-12-21
 claim: >-
-  Handbook and Markdown screenshot files referenced by the documentation exist
-  and the handbook build passes its integrity checks, but the images have not
-  been recaptured against a running GoshCoder 2.4.1 session.
-state: implemented-unverified
+  Five team wizard screenshots (steps 1, 4, 7 and 9 and the model picker)
+  were captured from the 3.0.0 release candidate on Windows 11 through a
+  ConPTY session at 150x42 and are the images the user guide, mission guide
+  and handbook show for the wizard. The sidebar screenshot in the README and
+  user guide and the other handbook images remain 2.4.0 or earlier
+  artifacts; the handbook build's integrity checks pass.
+state: partially-implemented
 subject:
   project: GoshCoder
-  version: 2.4.1
-  commit: 74a6cf2
-  platform: Windows 11
-date: "2026-12-19"
+  version: 3.0.0 (unpublished release candidate)
+  commit: 81331fb
+  platform: Windows 11 Pro 10.0.26300
+date: "2026-12-21"
 evidence:
-  - type: manual
+  - type: screenshot
     path: artifacts/screenshot-inventory.md
-    result: inventory-complete
-    environment: Windows 11, Python handbook build
+    result: wizard-recaptured; sidebar-historical
+    environment: >-
+      Windows 11, goshcoder.exe 3.0.0 release candidate under ConPTY
+      (pywinpty) rendered with pyte and Pillow at 150x42, Consolas 18 px
     limitations: >-
-      Does not compare pixels with the running application, verify visual
-      currency, or assess accessibility. Historical images remain identified
-      by their original release where known.
+      Rendered from the terminal cell grid rather than captured from a
+      terminal emulator window, so font, colors and spacing differ from a
+      real terminal. The mission sidebar was not captured. No pixel
+      comparison with a running session and no accessibility assessment.
+  - type: artifact
+    path: artifacts/handbook-build.txt
+    result: missing-anchors-0-missing-shots-0-duplicate-ids-0
+    environment: WSL 2 Ubuntu, Python 3
+    limitations: >-
+      Checks references, not visual currency.
 notes: >-
-  The record intentionally remains implemented-unverified. Recapture the
-  current terminal interface before promoting visual-currency claims.
+  Promote to verified only after the mission sidebar is captured from a
+  running 3.0 mission and the remaining historical images are either
+  recaptured or labeled by release.
 history:
-  - from: planned
-    to: implemented-unverified
-    date: "2026-12-19"
-    reason: Screenshot files and build integrity can be checked without proving current visual accuracy.
+  - from: implemented-unverified
+    to: partially-implemented
+    date: "2026-12-21"
+    reason: The wizard images were recaptured from the release candidate; the sidebar image was not.

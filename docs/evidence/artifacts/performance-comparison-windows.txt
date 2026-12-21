@@ -1,0 +1,27 @@
+GoshCoder 3.0.0 release candidate against the installed 2.4.3: native Windows comparison, 2026-12-21
+
+Hardware: AMD Ryzen 5 7430U (6 cores / 12 threads), 15.4 GB RAM, SSD
+OS: Windows 11 Pro 10.0.26300
+Binaries: 2.4.3 = %LOCALAPPDATA%\Programs\goshcoder\goshcoder.exe (installed release, read-only)
+          3.0.0 = goshcoder.exe cross-compiled from branch goshcoder-3.0 at 81331fb with
+                  cargo zigbuild --release --locked --target x86_64-pc-windows-gnu (Rust 1.100.1, zig linker)
+Configuration: each binary ran with its own empty, isolated GOSHCODER_AGENT_DIR; no providers configured;
+               no network use; the WSL build jobs were finished and the live mission had not started.
+Method: PowerShell Stopwatch around each process from start to exit, median of the runs stated;
+        working set read 8 s after starting the line-mode chat with redirected standard streams.
+Reproduction: scripts/perf is not part of the repository; the commands are listed with each row.
+
+| Measure                                             | 2.4.3     | 3.0.0    |
+| --------------------------------------------------- | --------- | -------- |
+| binary size                                         | 30.0 MB   | 22.8 MB  |
+| `goshcoder version`, median of 11 runs              | 1090.7 ms | 250.4 ms |
+| `goshcoder providers`, median of 5 runs             | 1064.8 ms | 242.8 ms |
+| status command, median of 5 runs                    | 1076.8 ms (`auto status`) | 294.6 ms (`mission status`) |
+| idle line-mode chat working set after 8 s           | 27.7 MB   | 24.9 MB  |
+| GoshDOS unattended state on disk (sanitized fixture)| 763,348 B (`auto\state-<key>.json`) | 44,795 B (`mission.json`; journal 767,335 B holds the legacy state as its first event) |
+
+Not measured: per-turn latency with live providers (dominated by the models), long-run memory of a
+mission (see the live acceptance record), macOS and Linux timings, and the 2.4.3 engine under a
+running Auto Mode mission (the production mission was not started for this comparison).
+Different binaries are built by different toolchains (MSVC-built installer for 2.4.3, zig-linked GNU
+target for 3.0.0), which affects size and startup independently of the engine change.

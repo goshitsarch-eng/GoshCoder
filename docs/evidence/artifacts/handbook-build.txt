@@ -1,0 +1,10 @@
+GoshCoder 3.0.0 release candidate: handbook build integrity check, 2026-12-21
+Environment: WSL 2 Ubuntu on Windows 11, Python 3
+Command: python3 docs/handbook/src/build.py   (run from the repository root)
+
+wrote docs/handbook/index.html 488739 bytes; missing anchors: [] missing shots: [] duplicate ids: []
+
+The build resolves every internal anchor and every fig() screenshot reference against docs/handbook/screenshots/.
+It does not run the GoshDocs CLI, which is not installed on the workstation; Markdown links and image
+references in README.md and docs/*.md were checked by hand (grep for referenced .png files against the
+docs/screenshots directory; relative links opened in the repository tree).

@@ -1,0 +1,42 @@
+schema_version: "1"
+id: goshcoder-live-acceptance-2026-12-21
+claim: >-
+  The 3.0.0 release candidate runs a mission on native Windows 11 with
+  three real installed coding agents in the three roles (Coder Muse Code,
+  Advisor Claude Code, Engineering Lead Codex), without metered keys, in an
+  isolated agent directory on a Python workspace with a seven-phase roadmap;
+  in 28 minutes it completed two roadmap phases, each verified by the
+  managed test command, reviewed by the Advisor and checkpointed locally,
+  with no human request; the process was then stopped by the host for
+  memory pressure and the eight-hour unattended run was not performed.
+state: partially-implemented
+subject:
+  project: GoshCoder
+  version: 3.0.0 (unpublished release candidate)
+  commit: 81331fb
+  platform: Windows 11 Pro 10.0.26300 (binary cross-compiled with cargo zigbuild)
+date: "2026-12-21"
+evidence:
+  - type: log
+    path: artifacts/live-acceptance-windows.md
+    result: two-phases-verified-reviewed-checkpointed; stopped-by-host-at-28-min; long-run-not-performed
+    environment: native Windows 11; GOSHCODER_AGENT_DIR under %TEMP%; agents signed in on this computer; budget $0 (no metered spending)
+    limitations: >-
+      Three specific agent versions on one machine. Real model behavior is
+      not reproducible; disputes and failures are whatever the models
+      produce, not scripted. The first start hit the zero-budget defect
+      fixed in 81331fb and was abandoned; the recorded run started on the
+      fixed binary.
+notes: >-
+  The Engineering Lead was not consulted live: no dispute arose and none
+  was fabricated. Promote only after the unattended run exists with its
+  metrics.
+history:
+  - from: planned
+    to: implemented-unverified
+    date: "2026-12-21"
+    reason: The live mission started on the release candidate.
+  - from: implemented-unverified
+    to: partially-implemented
+    date: "2026-12-21"
+    reason: Two phases observed end to end; the unattended run was not performed.

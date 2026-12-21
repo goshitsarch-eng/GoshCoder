@@ -1,14 +1,20 @@
+GoshDocs scan, 2026-12-21, goshcoder-3.0 working tree
+
 CHANGELOG.md                             releases
 CONTRIBUTING.md                          contributing
 README.md                                readme
 SECURITY.md                              security
+docs/architecture/goshcoder-3-design.md  architecture
+docs/architecture/goshcoder-3-engineering-report.md architecture
 docs/auto-mode-guide.md                  unknown
 docs/evidence/artifacts/documentation-inventory.md evidence
 docs/evidence/artifacts/implementation-inventory.md evidence
+docs/evidence/artifacts/live-acceptance-windows.md evidence
 docs/evidence/artifacts/screenshot-inventory.md evidence
 docs/evidence/index.md                   evidence
 docs/guide.md                            user
 docs/limitations/index.md                limitations
+docs/mission-guide.md                    unknown
 docs/reference.md                        technical
 docs/testing/index.md                    testing
-13 documentation files.
+17 documentation files.

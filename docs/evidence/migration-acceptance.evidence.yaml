@@ -1,0 +1,41 @@
+schema_version: "1"
+id: goshcoder-migration-acceptance-2026-12-21
+claim: >-
+  `goshcoder mission migrate` previewed and applied the migration of a
+  sanitized copy of the GoshDOS 2.4.x production state (auto.json,
+  advisor.json, the 763 KB workspace state and the .ralph files) to a 3.0
+  team.json and mission record on native Windows 11 with the release
+  candidate binary, carrying the full objective, the open findings, the
+  accounting and the session history, listing every profile conflict, and
+  leaving the 2.x files and the production agent directory untouched. The
+  same preview and apply had passed on Linux with a debug binary.
+state: verified
+subject:
+  project: GoshCoder
+  version: 3.0.0 (unpublished release candidate)
+  commit: 7d26de3
+  platform: Windows 11 amd64 (binary cross-compiled with cargo zigbuild)
+date: "2026-12-21"
+evidence:
+  - type: manual
+    path: artifacts/migration-acceptance-windows.txt
+    command: goshcoder mission migrate --legacy-state <state> [--apply]; goshcoder mission status; goshcoder git status
+    result: preview-and-apply-ok; production-untouched
+    environment: Windows 11, isolated GOSHCODER_AGENT_DIR on a sanitized fixture outside the repository
+    limitations: >-
+      A sanitized copy without credentials, not the live production
+      directory. The migrated GoshDOS mission was not run afterwards; the
+      live run used a separate workspace. The GoshDOS roadmap collapses to
+      one phase because its ROADMAP.md has one level-two heading.
+notes: >-
+  The migration is the only reader of auto.json in 3.0. The live production
+  mission has not been migrated; that requires operator authorization.
+history:
+  - from: planned
+    to: implemented-unverified
+    date: "2026-12-21"
+    reason: The migration module and command existed before any run against production-shaped state.
+  - from: implemented-unverified
+    to: verified
+    date: "2026-12-21"
+    reason: Preview and apply observed on Linux and on native Windows against the sanitized fixture.

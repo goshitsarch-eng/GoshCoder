@@ -1,63 +1,52 @@
 schema_version: "1"
-id: goshcoder-cargo-tests-2026-12-19
+id: goshcoder-cargo-tests-2026-12-21
 claim: >-
-  On Windows 11 with the CI stack setting and the 85-minute stress test
-  excluded, a four-thread run completed with 1,567 passes and no failures. The
-  default-parallel run had 1,535 passes and three timing-related failures, and
-  each failed test passed when rerun in isolation.
+  On Linux (WSL 2, Rust 1.100.1) the 3.0.0 release candidate's full
+  `cargo test --locked --all-targets` at the Phase 2 tree passed 1,241 unit
+  tests with 2 failures that were fixed before commit a0c8b23 and pass in
+  isolation, and all four integration suites passed (aperture_core 30,
+  driven_agents 25, mcp_servers 2, mission_e2e 3). After the final code
+  commit 81331fb, clippy with `-D warnings`, the 37 unit tests of the changed
+  modules and the mission_e2e suite passed. A complete rerun of the whole
+  suite after 81331fb was stopped by the host for memory pressure and has not
+  been repeated.
 state: verified
 subject:
   project: GoshCoder
-  version: 2.4.1
-  commit: 74a6cf2
-  platform: Windows 11 amd64
-date: "2026-12-19"
+  version: 3.0.0 (unpublished release candidate)
+  commit: 81331fb
+  platform: Linux x86_64 (WSL 2 on Windows 11)
+date: "2026-12-21"
 evidence:
   - type: test
-    path: artifacts/cargo-test-4threads.txt
-    command: cargo test --locked --all-targets -- --skip s41_extended_stress_100_complete_engineering_cycles_measured_events --test-threads=4
-    result: 1567-passed-0-failed-7-ignored-1-filtered
-    environment: Windows 11, Rust 1.100.1, RUST_MIN_STACK=16777216
-    limitations: >-
-      Windows only, with bounded parallelism and the 85-minute stress test
-      excluded. It does not establish default-parallel stability, macOS/Linux
-      results, live provider behavior, or long-duration stress coverage.
-  - type: test
-    path: artifacts/cargo-test.txt
-    command: cargo test --locked --all-targets -- --skip s41_extended_stress_100_complete_engineering_cycles_measured_events
-    result: 1535-passed-3-timing-failures-isolated-reruns-pass
-    environment: Windows 11, Rust 1.100.1, RUST_MIN_STACK=16777216
-    limitations: >-
-      Windows only. The default parallel run was not a clean pass, and the
-      85-minute stress test was excluded. Isolated passes do not prove the
-      complete suite is stable under all loads or on other platforms.
-  - type: test
-    path: artifacts/cargo-test-initial.txt
+    path: artifacts/cargo-test-linux-a0c8b23.txt
     command: cargo test --locked --all-targets
-    result: failed-stack-overflow
-    environment: Windows 11, Rust 1.100.1, no RUST_MIN_STACK override
+    result: 1241-passed-2-failed-fixed-before-commit; integration suites 60 passed
+    environment: WSL 2 Ubuntu, Rust 1.100.1, 12 CPUs, 7 GB RAM
     limitations: >-
-      Environment did not match CI. The process crashed with
-      STATUS_STACK_OVERFLOW after other failures; this is not a passing run.
+      Linux only. The two failures were fixed and verified individually, not
+      by rerunning the complete suite. Native Windows and macOS results are
+      not available; the Windows binary is cross-compiled and was exercised
+      through the acceptance runs, not through cargo test.
   - type: test
-    path: artifacts/cargo-test-ci-stack.txt
-    command: $env:RUST_MIN_STACK='16777216'; cargo test --locked --all-targets
-    result: incomplete-timing-failures-observed
-    environment: Windows 11, Rust 1.100.1, RUST_MIN_STACK=16777216
+    path: artifacts/cargo-test-linux-81331fb-targeted.txt
+    command: >-
+      cargo clippy --locked --all-targets -- -D warnings;
+      cargo test --locked --bin goshcoder -- orchestrator::tests:: mission::tests:: team::tests:: mission_cli:: migration::;
+      cargo test --locked --test mission_e2e
+    result: clippy-clean; 37-passed; 3-passed
+    environment: WSL 2 Ubuntu, Rust 1.100.1
     limitations: >-
-      Stopped before completion to avoid the 85-minute stress test. It is not
-      a complete suite result and must not be cited as a pass.
+      Targeted to the modules changed after the full run. It does not
+      re-establish the complete suite at the final commit.
 notes: >-
-  The four-thread run is a clean result for the selected tests. The earlier
-  default-parallel run remains recorded because it shows contention-sensitive
-  behavior. Live provider behavior, macOS, Linux, the long stress test,
-  security, accessibility, and production readiness are not established.
+  The 2.4.1 Windows records (artifacts/cargo-test*.txt) are historical and
+  describe a different engine. The 3.0 mission_e2e suite drives the real
+  binary against stand-in agents through objection, dispute, Lead decision,
+  corrective work, managed verification, checkpoint, completion and a restart
+  mid-mission.
 history:
-  - from: planned
-    to: implemented-unverified
-    date: "2026-12-19"
-    reason: Test execution started; the final result was not recorded.
-  - from: implemented-unverified
+  - from: verified
     to: verified
-    date: "2026-12-19"
-    reason: Full-run and isolated-rerun outcomes were captured with their limitations.
+    date: "2026-12-21"
+    reason: Re-recorded for the 3.0.0 release candidate on Linux; the complete post-fix rerun is explicitly outstanding.

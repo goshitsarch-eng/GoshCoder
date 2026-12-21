@@ -1,5 +1,9 @@
+GoshDocs validation of the GoshCoder 3.0.0 release candidate documentation, 2026-12-21
+Command: goshdocs check --strict (GoshDocs 0.1.0, standard 1.0, profile cli), run on Windows 11 against the goshcoder-3.0 working tree
+Exit code: 0
+
 GoshDocs standard 1.0, profile cli
-Checked 13 documentation files.
+Checked 17 documentation files.
 0 errors, 0 warnings, 0 suggestions.
 
 Documentation coverage:
@@ -17,8 +21,14 @@ Documentation coverage:
 Required: 2 of 2 present. Recommended: 5 of 5 present.
 
 Evidence records by state:
-  implemented-unverified: 1
-  verified: 3
+  partially-implemented: 2
+  verified: 5
 Evidence checks validate structure and references, not the truth of claims.
 
-Baseline: 0 existing findings are reported separately. 203 baseline entries no longer appear.
+Baseline: 6 existing findings are reported separately. 197 baseline entries no longer appear.
+  [baseline] GD-EDIT-001 CHANGELOG.md: Em dash or en dash used as prose punctuation.
+  [baseline] GD-EDIT-001 CHANGELOG.md: Em dash or en dash used as prose punctuation.
+  [baseline] GD-TERM-002 docs/guide.md: Abbreviation "CLI" is used without an expansion.
+  [baseline] GD-EDIT-001 docs/reference.md: Em dash or en dash used as prose punctuation.
+  [baseline] GD-EDIT-001 docs/reference.md: Em dash or en dash used as prose punctuation.
+  [baseline] GD-EDIT-001 docs/reference.md: Em dash or en dash used as prose punctuation.

@@ -1,0 +1,74 @@
+schema_version: "1"
+id: goshcoder-performance-2026-12-21
+claim: >-
+  On the same Windows 11 laptop with isolated empty agent directories, the
+  3.0.0 release candidate binary is 22.8 MB against 30.0 MB for the
+  installed 2.4.3, starts `version` in a median 250 ms against 1,091 ms,
+  answers its status command in 295 ms against 1,077 ms, idles in line mode
+  at 24.9 MB against 27.7 MB, and keeps the migrated GoshDOS mission in a
+  44.8 KB record against the 763 KB 2.4.x state file.
+state: verified
+subject:
+  project: GoshCoder
+  version: 3.0.0 (unpublished release candidate) against 2.4.3
+  commit: 81331fb
+  platform: Windows 11 Pro 10.0.26300, AMD Ryzen 5 7430U, 15.4 GB RAM, SSD
+date: "2026-12-21"
+evidence:
+  - type: benchmark
+    path: artifacts/performance-comparison-windows.txt
+    command: >-
+      PowerShell: Measure each of `goshcoder version`, `goshcoder providers`
+      and the status command with [Diagnostics.Stopwatch] around the process
+      (medians); start `goshcoder chat -fullscreen=false -no-session` with
+      redirected streams and read WorkingSet64 after 8 s; Get-Item for sizes
+    date: "2026-12-21"
+    commit: 81331fb
+    hardware: AMD Ryzen 5 7430U (6 cores, 12 threads), 15.4 GB RAM, SSD
+    os: Windows 11 Pro 10.0.26300
+    software_version: GoshCoder 3.0.0 release candidate (cross-compiled, x86_64-pc-windows-gnu, Rust 1.100.1) against the installed GoshCoder 2.4.3 (MSVC build)
+    configuration: >-
+      Each binary ran with its own empty, isolated GOSHCODER_AGENT_DIR; no
+      providers configured; no network use; WSL build jobs finished and the
+      live mission not yet started.
+    methodology: >-
+      PowerShell Stopwatch around each process from start to exit; median of
+      11 runs for `version` and of 5 runs for `providers` and the status
+      command; working set read 8 s after starting the line-mode chat with
+      redirected standard streams; file sizes from the file system.
+    measured_results:
+      binary_size_mb: {"2.4.3": 30.0, "3.0.0": 22.8}
+      version_median_ms: {"2.4.3": 1090.7, "3.0.0": 250.4}
+      providers_median_ms: {"2.4.3": 1064.8, "3.0.0": 242.8}
+      status_command_median_ms: {"2.4.3 auto status": 1076.8, "3.0.0 mission status": 294.6}
+      idle_line_mode_working_set_mb: {"2.4.3": 27.7, "3.0.0": 24.9}
+      goshdos_state_bytes: {"2.4.x state file": 763348, "3.0 mission.json": 44795, "3.0 events.jsonl": 767335}
+    result: recorded
+    environment: native Windows 11; isolated GOSHCODER_AGENT_DIR per binary; no providers; build jobs idle
+    reproduction: >-
+      Place the two binaries, set GOSHCODER_AGENT_DIR to an empty directory
+      for each, time `goshcoder version`, `goshcoder providers`,
+      `goshcoder auto status` (2.4.3) or `goshcoder mission status` (3.0.0)
+      with a stopwatch and take medians; start
+      `goshcoder chat -fullscreen=false -no-session` with redirected streams
+      and read the working set after 8 s; compare the file sizes listed in
+      the artifact.
+    limitations: >-
+      Startup and command latency only; no live-provider turn latency and no
+      long-run memory figure in this record. The two binaries come from
+      different toolchains (MSVC installer against a zig-linked GNU target),
+      which affects size and startup independently of the engine. Single
+      machine, single day.
+notes: >-
+  The state-size comparison uses the sanitized GoshDOS fixture; the 3.0
+  journal that accompanies the record is as large as the legacy state
+  because its first event preserves that state in full.
+history:
+  - from: planned
+    to: implemented-unverified
+    date: "2026-12-21"
+    reason: Both binaries existed before the measurement.
+  - from: implemented-unverified
+    to: verified
+    date: "2026-12-21"
+    reason: Measured on the acceptance machine with both binaries.
