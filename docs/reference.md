@@ -3254,7 +3254,7 @@ Other sections:
 | Section | Fields and defaults |
 | --- | --- |
 | `authorization` | `scopePolicy` (`approved-roadmap-progression`), `roadmapPaths` (`ROADMAP.md`, `docs/ROADMAP.md`, `PLAN.md`), `exclusions` (none), `workspaceBoundaries` (whole workspace); applied when a mission starts and recorded in it |
-| `budget` | `maxSpendUsd` (none) and per-role `roles` limits; the Lead cannot raise them |
+| `budget` | `maxSpendUsd` (none; `0` authorizes no metered spending and refuses `meteredAllowed` models) and per-role `roles` limits; the Lead cannot raise them |
 | `git` | `mode` (`manual`, `local-checkpoints`, `verified-publish`; default `manual`), `secretScanning` (`true`), `authorizedRepositories` written by `goshcoder git authorize` |
 | `review` | `reviewEachAssignment` (`true`), `maxRevisionRounds` (2), `auditEveryAssignments` (8; 0 disables), `auditEveryHours` (0), `verifyLeadDecisions` (`true`) |
 | `verification` | `commands` (none; the Coder's own reliable runs are then the evidence), `required` (`true`), `timeoutSeconds` (14400) |

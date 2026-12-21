@@ -596,11 +596,13 @@ pub fn load_file(path: &Path) -> Result<Option<TeamSettings>, LoadError> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(LoadError::Io(path.to_path_buf(), error)),
     };
+    // Windows shells and editors often prefix a byte-order mark.
+    let text = text.trim_start_matches('\u{feff}');
     if text.trim().is_empty() {
         return Ok(None);
     }
     let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|e| LoadError::Parse(path.to_path_buf(), e))?;
+        serde_json::from_str(text).map_err(|e| LoadError::Parse(path.to_path_buf(), e))?;
     let version = value
         .get("schemaVersion")
         .and_then(serde_json::Value::as_u64)
@@ -708,6 +710,29 @@ mod tests {
             },
             ..TeamSettings::default()
         }
+    }
+
+    #[test]
+    fn load_file_tolerates_a_byte_order_mark() {
+        let dir = std::env::temp_dir().join(format!(
+            "goshcoder-team-bom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("team.json");
+        let settings = team();
+        let json = serde_json::to_string_pretty(&settings).unwrap();
+        std::fs::write(&path, format!("\u{feff}{json}")).unwrap();
+        let loaded = load_file(&path).unwrap().expect("settings load");
+        assert_eq!(
+            loaded.coder.primary.reference(),
+            settings.coder.primary.reference()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

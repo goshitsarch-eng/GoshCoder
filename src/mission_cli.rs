@@ -127,7 +127,11 @@ fn run(prepared: &PreparedSession, arguments: &[String]) -> Result<String, Strin
                 team.git.mode.as_str(),
                 team.budget
                     .max_spend_usd
-                    .map(|v| format!("${v:.2}"))
+                    .map(|v| if v > 0.0 {
+                        format!("${v:.2}")
+                    } else {
+                        "$0.00 (no metered spending)".to_owned()
+                    })
                     .unwrap_or_else(|| "no metered limit".to_owned())
             ));
             for source in mission.team_sources() {
@@ -384,7 +388,7 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let (team, _) = team::load_effective(&agent_dir, Some(&cwd), trusted)?;
     let model_ref = team.coder.primary.reference();
     if model_ref.is_empty() {
-        return Err("the team has no Coder configured; run `goshcoder team` first".into());
+        return Err("the team has no Coder configured; run `goshcoder setup` first".into());
     }
     let config = runtime::SessionConfig {
         model_ref,

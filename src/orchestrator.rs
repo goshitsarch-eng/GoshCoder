@@ -2566,12 +2566,15 @@ fn record_usage(mission: &mut Mission, role: Role, delta: &UsageDelta) {
 }
 
 /// Whether dispatching `role` would exceed an authorized limit. Only the
-/// human can raise one.
+/// human can raise one. A limit of $0 authorizes no metered spending at all:
+/// the runtime refuses models that may incur charges, and a team on
+/// subscriptions or coding-agent logins runs freely under it.
 fn budget_block(mission: &Mission, role: Role) -> Option<HumanRequest> {
     let budget = &mission.authorization.budget;
     let total = mission.accounting.total_metered_usd();
     if let Some(max) = budget.max_spend_usd
         && total >= max
+        && (max > 0.0 || total > 0.0)
     {
         return Some(HumanRequest {
             kind: HumanRequestKind::BudgetExhausted,
@@ -2613,6 +2616,7 @@ fn budget_block(mission: &Mission, role: Role) -> Option<HumanRequest> {
     }
     if let Some(max_spend) = limits.max_spend_usd
         && usage.metered_cost_usd >= max_spend
+        && (max_spend > 0.0 || usage.metered_cost_usd > 0.0)
     {
         return Some(HumanRequest {
             kind: HumanRequestKind::BudgetExhausted,
@@ -3316,6 +3320,31 @@ mod tests {
         );
         assert_eq!(m.phase, Phase::AwaitingHuman);
         assert!(m.inflight.is_none());
+    }
+
+    #[test]
+    fn a_zero_metered_budget_does_not_block_an_unmetered_team() {
+        let mut m = mission();
+        m.authorization.budget.max_spend_usd = Some(0.0);
+        let p = policy();
+        let a = go(&mut m, |_| Input::Start, &p, 1);
+        assert!(
+            matches!(a.first(), Some(Action::Dispatch(_))),
+            "a $0 budget with nothing metered must dispatch"
+        );
+        assert_ne!(m.phase, Phase::AwaitingHuman);
+        // Anything metered recorded against a $0 budget is for the human.
+        m.accounting.usage_mut(Role::Coder).metered_cost_usd = 0.01;
+        let a = go(
+            &mut m,
+            |m| Input::CoderTurnEnded(turn(m, None, "d1")),
+            &p,
+            2,
+        );
+        assert!(
+            matches!(a.first(), Some(Action::RequestHuman(r)) if r.kind == HumanRequestKind::BudgetExhausted)
+        );
+        assert_eq!(m.phase, Phase::AwaitingHuman);
     }
 
     #[test]

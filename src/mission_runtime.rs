@@ -309,6 +309,23 @@ impl MissionRuntime {
         *lock(&self.inner.team) = team;
     }
 
+    /// Why `target` must not be dispatched now: it may incur metered charges
+    /// and the authorized metered budget leaves nothing to spend. A `$0`
+    /// budget therefore refuses metered models while unmetered ones run.
+    fn metered_refusal(mission: &Mission, target: &RoleModel) -> Option<String> {
+        if !target.metered_allowed {
+            return None;
+        }
+        let max = mission.authorization.budget.max_spend_usd?;
+        let total = mission.accounting.total_metered_usd();
+        (total >= max).then(|| {
+            format!(
+                "{} may incur metered charges, but the authorized metered budget of ${max:.2} leaves nothing to spend (${total:.4} recorded)",
+                target.reference()
+            )
+        })
+    }
+
     /// The model a role is currently on, honoring fallbacks.
     pub fn current_model(&self, role: Role) -> Option<RoleModel> {
         let team = lock(&self.inner.team);
@@ -354,7 +371,7 @@ impl MissionRuntime {
         let team = self.team();
         if !team.is_complete() {
             return Err(
-                "the team is not configured: set a Coder, an Advisor and an Engineering Lead with `goshcoder team` first"
+                "the team is not configured: set a Coder, an Advisor and an Engineering Lead with `goshcoder setup` first"
                     .into(),
             );
         }
@@ -1112,6 +1129,30 @@ impl MissionRuntime {
         policy: &Policy,
         ctx: Ctx<'_>,
     ) {
+        {
+            let team = self.team();
+            let index = mission
+                .roles
+                .fallback_index
+                .get(&Role::Coder)
+                .copied()
+                .unwrap_or(0);
+            if let Some(target) = team.coder.at(index)
+                && let Some(detail) = Self::metered_refusal(mission, target)
+            {
+                let _ = self.inner.results_tx.send(Worker::Result {
+                    input: Input::RoleFailed {
+                        dispatch_id: dispatch.id,
+                        role: Role::Coder,
+                        class: FailureClass::Exhausted,
+                        detail,
+                        retry_after_ms: None,
+                    },
+                    text: None,
+                });
+                return;
+            }
+        }
         let fresh = self.inner.coder_session_fresh.swap(false, Ordering::AcqRel);
         let (reflect, assignment_title) = dispatch
             .kind
@@ -1273,6 +1314,19 @@ impl MissionRuntime {
                         target.reference(),
                         coder.reference()
                     ),
+                    retry_after_ms: None,
+                },
+                text: None,
+            });
+            return;
+        }
+        if let Some(detail) = Self::metered_refusal(mission, &target) {
+            let _ = self.inner.results_tx.send(Worker::Result {
+                input: Input::RoleFailed {
+                    dispatch_id: dispatch.id,
+                    role,
+                    class: FailureClass::Exhausted,
+                    detail,
                     retry_after_ms: None,
                 },
                 text: None,
