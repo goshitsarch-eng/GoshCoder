@@ -1,0 +1,64 @@
+GoshCoder 3.0.0 release candidate: migration acceptance on a sanitized copy of the GoshDOS production state
+Date: 2026-12-21. Platform: native Windows 11. Binary: goshcoder.exe 3.0.0 cross-built from branch goshcoder-3.0
+(commit 7d26de3 for this run), executed from an isolated copy with GOSHCODER_AGENT_DIR pointing at the fixture.
+
+Fixture (outside the repository and the production agent directory):
+  %TEMP%\goshcoder-3-acceptance\agent      copy of ~/.goshcoder/agent without auth.json; advisor account label replaced;
+                                           nine key-like strings redacted; auto.json, advisor.json, auto\state-<key>.json
+                                           (763,348 bytes) and the billing digest kept
+  %TEMP%\goshcoder-3-acceptance\workspace  local clone of the GoshDOS repository at 4a3921c with the ignored .ralph\ files copied in
+
+$ goshcoder version
+goshcoder 3.0.0
+
+$ goshcoder mission migrate --legacy-state <fixture>\agent\auto\state-c83e173fccdbf0acf75afc95bde142dc.json
+Team (3.0)
+  Coder:            muse-code/muse-ember-1.1 (max)
+  Advisor:          claude-code/opus (xhigh); fallbacks: openrouter/google/gemini-4-neon
+  Engineering Lead: codex-cli/default (xhigh)
+  Budget: $100.00 metered; Git: local-checkpoints; audit every 15 assignments or 3 hours
+  warning: verification.commands: no managed verification command: the Coder's own foreground runs are the only evidence
+Mission (3.0): GoshDOS — Autonomous Engineering Mission
+  Objective: 4131 chars
+  Roadmap: 1 phases (0 complete)
+  Findings carried: 23 (1 blocking)
+  First assignment: Resolve 1 blocking audit findings carried over from 2.x
+  Inherited iterations: 16; notebook: .ralph/goshdos-next.md
+  Accounting carried: 3747 calls, $0.0000 metered
+  Exclusions: Do not push to remote branches or flash physical hardware without explicit approval
+Conflicts (decide before applying): 11 listed, for example
+  - profile `architecture` used codex-cli/default for its executor (Coder); 3.0 has one Coder: muse-code/muse-ember-1.1
+    from `sustained`. Add it as a fallback in `goshcoder setup` (step 8) if you want it.
+  - Legacy mission was paused (Technical advisor objection preserved (#99) ...); 3.0 resumes it: technical objections go
+    to the team, not the operator.
+
+$ goshcoder mission migrate --legacy-state ... --apply
+Applied:
+  Wrote <fixture>\agent\team.json                                    (16,466 bytes)
+  Wrote mission 01a29a5e-a789-77fa-bab2-7caebbf925d4 to <fixture>\agent\missions\b46dde5f8f16d8da5ff8dbaffcacb502\mission.json
+        (mission.json 44,795 bytes; events.jsonl 767,335 bytes, first event = the complete legacy state)
+  Legacy auto.json, advisor.json and workspace state were left in place.
+
+$ goshcoder mission status
+  Phase: Working
+  Current assignment: #24 Resolve 1 blocking audit findings carried over from 2.x [pending] (temporary)
+  Roadmap: 0 of 1 phases complete
+  Progress: 16 iterations, 0 assignments done (0 temporary), 8 audits, 0 checkpoints
+  Findings open: 1 blocking, 22 non-blocking or optional
+  Accounting: 3747 calls, $0.0000 metered of $100.00
+  Recovery: 0 attempts, 7 session rotations, 0 fallback switches
+  Human: 0 requests, 0 decisions
+
+$ goshcoder git status
+  Git automation mode: Auto local checkpoints (local-checkpoints)
+  Branch: nic/e1000-mmio · HEAD: 4a3921c3a62b
+  Authorization: none for this repository
+  Worktree: 0 dirty entries · 0 agent-owned · 0 baseline user dirty
+
+Non-destruction checks after the run:
+  fixture auto\state-...json and billing digest: unchanged sizes, timestamps from the fixture copy (12:06:21)
+  production ~/.goshcoder/agent: team.json absent, missions\ absent
+
+Known limits: the GoshDOS ROADMAP.md has a single level-two heading and no checklist, so the roadmap
+collapses to one phase; the migrated mission was not run (the live run used a separate workspace);
+the same preview and apply had passed earlier on Linux with a debug binary against a copy of the same fixture.

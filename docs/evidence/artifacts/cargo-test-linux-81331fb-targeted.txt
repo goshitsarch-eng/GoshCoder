@@ -1,0 +1,15 @@
+GoshCoder 3.0.0 release candidate: checks after the final code commit 81331fb, 2026-12-21
+Environment: WSL 2 Ubuntu on Windows 11, Rust 1.100.1
+
+cargo fmt --all                                         ok
+cargo clippy --locked --all-targets -j 6 -- -D warnings  ok (13:10:54 -08:00)
+cargo test --locked --bin goshcoder -j 6 -- orchestrator::tests:: mission::tests:: team::tests:: mission_cli:: migration::
+test result: ok. 37 passed; 0 failed; 0 ignored; 0 measured; 1212 filtered out; finished in 0.01s
+cargo test --locked --test mission_e2e -j 6
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.21s
+
+Windows binary: cargo zigbuild --release --locked --bin goshcoder --target x86_64-pc-windows-gnu
+(the binary used for the native Windows acceptance; the build log is not kept in the repository).
+
+Commit 7d26de3 (between the full run and this one) restored a Windows-only pipe helper and changed
+two hint strings; its targeted run was `cargo test --locked --bin goshcoder -- migration:: process::`, ok.

@@ -1,53 +1,34 @@
 schema_version: "1"
-id: goshcoder-cli-surface-2026-12-19
+id: goshcoder-cli-surface-2026-12-21
 claim: >-
-  The documented GoshCoder 2.4.1 CLI command surface, provider and agent
-  catalog counts, configuration schema version, installer behavior, CI
-  platform matrix, and published auto.json examples match the inspected
-  implementation and the built binary.
+  The 3.0.0 release candidate's command surface as documented (top-level
+  commands including `mission`, `setup` as the nine-step team wizard and
+  `git`; no `auto`, `config`, `failover` or `scope`; the `mission`
+  subcommands start, run, status, pause, resume, abandon, decide, archive,
+  log, team and migrate) matches the help output of the cross-built Windows
+  binary.
 state: verified
 subject:
   project: GoshCoder
-  version: 2.4.1
-  commit: 74a6cf2
-  platform: Source inspection on Windows 11
-date: "2026-12-19"
+  version: 3.0.0 (unpublished release candidate)
+  commit: 81331fb
+  platform: Windows 11 amd64 (binary cross-compiled with cargo zigbuild)
+date: "2026-12-21"
 evidence:
-  - type: manual
-    path: artifacts/implementation-inventory.md
-    result: source-confirmed
-    environment: Windows 11, GoshCoder checkout at 74a6cf2
-    limitations: >-
-      Confirms implementation structure only. It does not execute commands,
-      contact providers, or establish runtime behavior for every platform and
-      external coding-agent version.
-  - type: test
-    path: artifacts/config-examples.txt
-    command: python scripts/check_doc_examples.py
-    result: pass
-    environment: Windows 11, Python 3.14
-    limitations: >-
-      Checks JSON syntax, schema version, and internal profile references only.
-      The companion runtime validation used dummy credentials and made no
-      model request; model availability and provider authentication are not
-      established.
   - type: test
     path: artifacts/cli-help.txt
-    command: goshcoder version; goshcoder <command> --help
-    result: pass
-    environment: Windows 11, GoshCoder 2.4.1 debug build
+    command: goshcoder help; goshcoder mission; goshcoder git help; goshcoder setup --help; goshcoder ralph; goshcoder version
+    result: help-text-recorded
+    environment: Windows 11, isolated GOSHCODER_AGENT_DIR
     limitations: >-
-      Confirms the binary starts and the documented command help is present.
-      It does not exercise interactive TUI workflows or external providers.
+      Records the help text only. It does not execute every subcommand or
+      establish behavior on macOS or Linux.
 notes: >-
-  Use this record to support documentation of the command and configuration
-  surface. Runtime claims require separate test or live-provider evidence.
+  The 2.4.1 implementation inventory (artifacts/implementation-inventory.md)
+  and the auto.json example check (artifacts/config-examples.txt) describe
+  the removed engine and are kept as history.
 history:
-  - from: planned
-    to: implemented-unverified
-    date: "2026-12-19"
-    reason: Implementation exists; source inspection is required.
-  - from: implemented-unverified
+  - from: verified
     to: verified
-    date: "2026-12-19"
-    reason: Direct source inspection completed against the listed implementation files.
+    date: "2026-12-21"
+    reason: Re-recorded against the 3.0.0 release candidate binary.

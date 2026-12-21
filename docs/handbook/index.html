@@ -1121,6 +1121,18 @@ goshcoder mission run --max-turns 200
 goshcoder mission status | log | team | pause | resume | decide &lt;id&gt; approve | abandon | archive
 goshcoder mission migrate [--apply] [--force] [--legacy-state &lt;file&gt;]
 goshcoder git status | checkpoint | publish [--dry-run] | authorize --remote origin --branch main | revoke</code></pre>
+<figure class="shot wide">
+<a class="thumb" href="screenshots/wizard-step1-coder.png" data-full="screenshots/wizard-step1-coder.png" data-caption="3.0 team setup, step 1 of 9: the Coder&#x27;s model, reasoning effort and whether metered charges are allowed; host provider discovery runs in the background."><img src="screenshots/wizard-step1-coder.png" alt="Team setup wizard at step 1 of 9 showing the Coder model muse-code/muse-ember-1.1, reasoning effort high, metered API charges not allowed, and the nine steps listed on the left." loading="lazy"></a>
+<figcaption>3.0 team setup, step 1 of 9: the Coder's model, reasoning effort and whether metered charges are allowed; host provider discovery runs in the background.</figcaption>
+</figure>
+<figure class="shot wide">
+<a class="thumb" href="screenshots/wizard-step4-authorization.png" data-full="screenshots/wizard-step4-authorization.png" data-caption="Step 4 of 9: mission authorization: scope policy, roadmap files, workspace boundaries and the exclusions the team never crosses without approval."><img src="screenshots/wizard-step4-authorization.png" alt="Team setup wizard at step 4 of 9 showing the scope policy approved-roadmap-progression, ROADMAP.md, whole workspace boundaries and two exclusions." loading="lazy"></a>
+<figcaption>Step 4 of 9: mission authorization: scope policy, roadmap files, workspace boundaries and the exclusions the team never crosses without approval.</figcaption>
+</figure>
+<figure class="shot wide">
+<a class="thumb" href="screenshots/wizard-step9-review.png" data-full="screenshots/wizard-step9-review.png" data-caption="Step 9 of 9: review and save: the three roles, the validation result and the destination team.json."><img src="screenshots/wizard-step9-review.png" alt="Team setup wizard at step 9 of 9 showing Coder, Advisor and Engineering Lead with their models, validation result no issues, and the save destination." loading="lazy"></a>
+<figcaption>Step 9 of 9: review and save: the three roles, the validation result and the destination team.json.</figcaption>
+</figure>
 <p>The sidebar shows the three roles with their models and live activity, the phase and current assignment, verification jobs, Git checkpoints, and provider usage (<a class="src" href="../../src/mission_sidebar.rs"><code>src/mission_sidebar.rs</code></a>). While a mission runs it owns the Coder's session; a typed prompt is refused until <code>/mission pause</code>.</p>
 <div class="callout warn"><p><strong>Migration from 2.x.</strong> <code>goshcoder mission migrate</code> previews the mapping (executor, advisor, arbitrator → Coder, Advisor, Lead; budgets; Git; audit cadence; the full objective rather than the 4,000-character copy; unresolved blocking findings as the first assignment) and every conflict between <code>auto.json</code> and <code>advisor.json</code>; <code>--apply</code> writes <code>team.json</code> with a backup and converts the workspace state into a mission while leaving the 2.x files untouched as the rollback.</p></div>
 <p>The user-facing procedure is the <a href="../../docs/mission-guide.md">mission guide</a>; the contract is the <a href="../../docs/reference.md#missions">reference</a>; the design and the production failures it answers are in the <a href="../../docs/architecture/goshcoder-3-design.md">architecture document</a>.</p>

@@ -1,31 +1,45 @@
 # Screenshot and handbook verification inventory
 
-Date: 2026-12-19
+Date: 2026-12-21
 
-Method: inspected Markdown image references and handbook `fig()` calls, checked target existence, and ran the handbook build's integrity checks. No GoshCoder terminal session was launched and no screenshots were captured for 2.4.1.
+Method: `goshcoder.exe` 3.0.0 (release candidate, cross-compiled) was run on
+Windows 11 under ConPTY through pywinpty with an isolated
+`GOSHCODER_AGENT_DIR`; the terminal was emulated with pyte at 150x42 and
+rendered to PNG with Pillow (Consolas 18 px, 22 px line height). Each image
+is the screen after the stated keys. Markdown image references and handbook
+`fig()` calls were then checked against the files, and the handbook build's
+integrity checks were run.
+
+## Recaptured from 3.0.0
+
+| File | Shows | Keys |
+| --- | --- | --- |
+| `wizard-step1-coder.png` | Step 1 of 9, the Coder, with host discovery running | `goshcoder setup`, 12 s |
+| `wizard-model-picker.png` | The model picker over installed agents and configured providers with billing per model | Enter on the Model row |
+| `wizard-step4-authorization.png` | Step 4, mission authorization | Tab x3 |
+| `wizard-step7-review-audits.png` | Step 7, review and audits with the managed verification command | Tab x6 |
+| `wizard-step9-review.png` | Step 9, review and save | `goshcoder setup --edit` |
+
+The same five files are in `docs/screenshots/` and `docs/handbook/screenshots/`
+(byte-identical). The ten-stage 2.4.0 wizard images (`wizard-stage*.png`)
+were removed from both directories; nothing references them.
+
+## Not recaptured
+
+`tui-240-sidebar.png` (README and user guide) still shows the 2.4.0 sidebar.
+The 3.0 mission sidebar was not captured: the live mission was stopped by
+the acceptance host before the fullscreen session was opened on it. The
+other handbook images are labeled by release in their captions where the
+handbook provides that context.
 
 ## Build result
 
-`python docs/handbook/src/build.py` completed successfully and reported:
+`python3 docs/handbook/src/build.py` reported
+`missing anchors: [] missing shots: [] duplicate ids: []`
+(see `handbook-build.txt`).
 
-```text
-missing anchors: [] missing shots: [] duplicate ids: []
-```
+## Limitations
 
-The generated `docs/handbook/index.html` describes GoshCoder 2.4.1 and includes the `v241-state-persistence` maintenance unit. The historical 0.6.0 audit metadata remains unchanged.
-
-## Markdown references
-
-The rewritten README uses `docs/screenshots/tui-240-sidebar.png`. The user guide uses `docs/screenshots/wizard-stage1-welcome.png` and `docs/screenshots/tui-240-sidebar.png`. Both targets exist and have non-empty alternative text.
-
-Earlier documents referenced additional wizard, provider-usage, arbitrator, and coding-agent images. The rewritten guide preserves representative wizard and provider-usage images while linking to the handbook for the full visual tour. No referenced image file was deleted.
-
-## Handbook assets
-
-All 57 statically discovered handbook screenshot references resolve to files under `docs/handbook/screenshots/`. Nine files that also exist under `docs/screenshots/` are byte-identical copies: `tui-240-sidebar.png`, `wizard-model-picker.png`, `wizard-stage1-welcome.png`, `wizard-stage2-providers.png`, `wizard-stage3-team.png`, `wizard-stage4-mission-scope.png`, `wizard-stage6-git.png`, `wizard-stage7-failover.png`, and `wizard-stage9-validation.png`.
-
-## Currency and limitations
-
-The current feature screenshots were captured for 2.4.0. They have not been recaptured or compared pixel-by-pixel with a running 2.4.1 session. Historical screenshots remain labeled by their original release where the handbook provides that context.
-
-The build checks establish file existence, anchor integrity, and unique IDs. They do not establish that a screenshot matches the current interface, that its content is readable at every viewport size, or that the handbook is accessible. Updating only one copy of a duplicated screenshot would desynchronize the README/guide from the handbook, so future captures should update both paths or document a single-source build step.
+Cell-grid rendering is not a terminal emulator capture; fonts, colors and
+spacing differ. No pixel comparison with a running session was made and
+accessibility was not assessed.
