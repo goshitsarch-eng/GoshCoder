@@ -752,17 +752,9 @@ fn coder_turn_ended(
     mission.metrics.coder_turns += 1;
     mission.metrics.productive_ms += now_ms.saturating_sub(dispatch.started_at_ms).max(0) as u64;
 
-    // Phase completions the Coder reported are recorded whatever else
-    // happened; the Advisor's review covers them.
-    for phase_id in &turn.phase_completions {
-        if let Some(roadmap) = mission.roadmap.as_mut()
-            && let Some(phase) = roadmap.phases.iter_mut().find(|p| &p.id == phase_id)
-            && phase.status != RoadmapPhaseStatus::Completed
-        {
-            phase.status = RoadmapPhaseStatus::Completed;
-            phase.completed_by_assignment = Some(assignment_id);
-        }
-    }
+    // Phase completions the Coder reports are claims. They are recorded on
+    // the assignment below and reach the roadmap only when the assignment
+    // is verified, reviewed and finished.
 
     if let Some(failure) = &turn.failure {
         mission.inflight = Some(dispatch.clone());
@@ -1088,6 +1080,10 @@ fn finish_assignment(
     now_ms: i64,
     out: &mut Vec<Action>,
 ) {
+    let reported_phases = mission
+        .assignment(assignment_id)
+        .map(|a| a.reported_phase_completions.clone())
+        .unwrap_or_default();
     let (is_temporary, origin, title, verified_by) = {
         let Some(assignment) = mission.assignment_mut(assignment_id) else {
             return;
@@ -1116,13 +1112,23 @@ fn finish_assignment(
             finding.status = FindingStatus::Resolved;
         }
     }
+    // The phase this assignment was for, and any phase the Coder reported
+    // complete while on it, are done now that the work is approved.
+    let mut done_phases: Vec<String> = reported_phases;
     if let Some(AssignmentOrigin::RoadmapPhase { phase_id }) = &origin
-        && let Some(roadmap) = mission.roadmap.as_mut()
-        && let Some(phase) = roadmap.phases.iter_mut().find(|p| &p.id == phase_id)
-        && phase.status != RoadmapPhaseStatus::Completed
+        && !done_phases.contains(phase_id)
     {
-        phase.status = RoadmapPhaseStatus::Completed;
-        phase.completed_by_assignment = Some(assignment_id);
+        done_phases.push(phase_id.clone());
+    }
+    if let Some(roadmap) = mission.roadmap.as_mut() {
+        for phase_id in &done_phases {
+            if let Some(phase) = roadmap.phases.iter_mut().find(|p| &p.id == phase_id)
+                && phase.status != RoadmapPhaseStatus::Completed
+            {
+                phase.status = RoadmapPhaseStatus::Completed;
+                phase.completed_by_assignment = Some(assignment_id);
+            }
+        }
     }
     mission.metrics.assignments_completed += 1;
     if is_temporary {
@@ -3084,6 +3090,67 @@ mod tests {
             RoadmapPhaseStatus::Completed
         );
         assert_eq!(m.id, m.id.clone(), "identity unchanged");
+    }
+
+    #[test]
+    fn a_reported_phase_completion_reaches_the_roadmap_only_when_the_work_is_approved() {
+        let mut m = mission();
+        m.roadmap = Some(Roadmap {
+            documents: Vec::new(),
+            phases: vec![
+                RoadmapPhase {
+                    id: "p1".into(),
+                    title: "Phase 1".into(),
+                    ..RoadmapPhase::default()
+                },
+                RoadmapPhase {
+                    id: "p2".into(),
+                    title: "Phase 2".into(),
+                    ..RoadmapPhase::default()
+                },
+                RoadmapPhase {
+                    id: "p3".into(),
+                    title: "Phase 3".into(),
+                    ..RoadmapPhase::default()
+                },
+            ],
+        });
+        let p = policy();
+        go(&mut m, |_| Input::Start, &p, 1);
+        // The Coder says phase 1 and phase 2 are done but does not claim
+        // completion yet: the roadmap must not move on its word.
+        go(
+            &mut m,
+            |m| {
+                let mut t = turn(m, None, "d1");
+                t.phase_completions = vec!["p1".into(), "p2".into()];
+                Input::CoderTurnEnded(t)
+            },
+            &p,
+            2,
+        );
+        let phases = &m.roadmap.as_ref().unwrap().phases;
+        assert_eq!(phases[0].status, RoadmapPhaseStatus::InProgress);
+        assert_eq!(phases[1].status, RoadmapPhaseStatus::Pending);
+        // Claimed, verified, approved: both reported phases are done and the
+        // next assignment is phase 3.
+        go(
+            &mut m,
+            |m| Input::CoderTurnEnded(turn(m, Some(CompletionClaim::Complete), "d2")),
+            &p,
+            3,
+        );
+        go(
+            &mut m,
+            |m| Input::AdvisorReturned(advice(m, AdvisorVerdict::Proceed, &[], "d2")),
+            &p,
+            4,
+        );
+        let phases = &m.roadmap.as_ref().unwrap().phases;
+        assert_eq!(phases[0].status, RoadmapPhaseStatus::Completed);
+        assert_eq!(phases[1].status, RoadmapPhaseStatus::Completed);
+        assert_eq!(phases[2].status, RoadmapPhaseStatus::InProgress);
+        assert_eq!(m.current().unwrap().title, "Phase 3");
     }
 
     #[test]
