@@ -613,6 +613,18 @@ pub(crate) fn classify_unix_poll_revents(
     Ok((revents & (POLLIN | POLLHUP | POLLERR)) != 0)
 }
 
+/// Windows `PeekNamedPipe` error codes that mean the writer closed its end:
+/// `ERROR_BROKEN_PIPE` (109) and `ERROR_PIPE_NOT_CONNECTED` (233) are normal EOF.
+#[cfg(windows)]
+fn is_windows_pipe_eof_code(raw_os_error: Option<i32>) -> bool {
+    const ERROR_BROKEN_PIPE: i32 = 109;
+    const ERROR_PIPE_NOT_CONNECTED: i32 = 233;
+    matches!(
+        raw_os_error,
+        Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED)
+    )
+}
+
 #[cfg(windows)]
 pub fn read_pipe_interruptible<R: std::io::Read + std::os::windows::io::AsRawHandle>(
     mut pipe: R,

@@ -38,7 +38,41 @@ and [evidence index](docs/evidence/index.md) separate implementation checks,
 release-time records, and unverified claims. `.goshdocs-baseline.json` preserves
 historical findings; new documentation debt must not be added to it silently.
 
-## Current state: 2.4.2 (2026-12-20)
+## Current state: 3.0.0 release candidate (2026-12-21)
+
+See **3.0.0** in `CHANGELOG.md`. Branch `goshcoder-3.0`; not merged, not
+tagged, not published. The 2.4.x engine (`auto_config`, `auto_lifecycle`,
+`auto_runtime`, `auto_ui`, `decision`, `summarizer`, `presets`, `failover`,
+`mission_scope`, the ten-stage wizard and their tests) is gone. The
+unattended path is the mission engine: `mission.rs` (record), `orchestrator.rs`
+(pure controller, `step(mission, input, policy, now) -> Vec<Action>`),
+`mission_store.rs` (atomic record, checksummed journal, stale-lock
+replacement), `mission_runtime.rs` (dispatch, worker threads for Advisor and
+Lead through `advisor::Service::ask`, monitored verification, checkpoints,
+rotation, restart), `mission_cli.rs`, `mission_sidebar.rs`, `team.rs`,
+`briefs.rs`, `roadmap.rs`, `provider_failure.rs`, `migration.rs`,
+`file_lock.rs`, `setup_wizard.rs`. Design and the assessment of 2.4.x:
+`docs/architecture/goshcoder-3-design.md`.
+
+Build and test on Linux (WSL, Rust 1.100.1); the native Windows toolchain
+here is 1.99 without rustup, so the Windows binary is cross-compiled with
+`cargo zigbuild --target x86_64-pc-windows-gnu`. Acceptance assets live
+outside the repository and the production agent directory: a sanitized copy
+of the GoshDOS 2.4.x state (credentials removed, key-like strings redacted)
+and an isolated agent directory with a three-agent `team.json` for the live
+run. Production (`~/.goshcoder/agent`, the installed 2.4.3 binary, the live
+GoshDOS workspace) was not modified.
+
+What a maintainer should know: the controller is the place to add behavior;
+every lifecycle rule is a `step` test with a sequence of inputs. The runtime
+only carries actions out. Model replies are parsed leniently (`briefs.rs`)
+and never trusted: a completion claim goes to verification first. The
+interactive advisor stays out of mission turns through `set_mission_probe`.
+Budgets are checked before every dispatch; the Lead cannot raise them.
+
+<!-- acceptance pending: live and long-run results are added before handover -->
+
+### Previous state: 2.4.2 (2026-12-20)
 
 See **2.4.2**, **2.4.1**, and **2.4.0** in `CHANGELOG.md`. 2.4.2 is a narrowly scoped maintenance hotfix on top of `2.4.1` resolving the production lifecycle deadlock during unattended GoshDOS development where external Claude Code background jobs (`bg-18`, `bg-19`, `bg-20`) remained recorded as permanently active (`unmonitored-external`) and blocked independent advisor review, hardening exit, and Ralph continuation. Fixes: (1) unquoted `$(...)` lexing + stray comparison-operator guard in `src/advisor_policy.rs` eliminating the phantom `"="` job, explicit `set -o pipefail` reliable-exit support, and `same_check_signature` script-alias failure clearing; (2) `BackgroundJobStatus::Unverifiable`, fail-closed Claude Code `task_started`/`task_notification` + `TaskStop`/`KillShell` handling, trustworthy read-only reconciliation against transcripts, provider task outputs, and Windows+WSL process conflict checks (`src/background.rs`, `src/agents_claude.rs`, `src/runtime.rs`, `src/auto_runtime.rs`), live external job watching (`watch_live_external_job`), safe automatic GoshCoder-monitored verification reruns (`spawn_monitored_verification`), launch-epoch preservation and post-launch mutation staleness guards, and honest supersession without fabricating `completed`/`passed`; (3) Hardening foreground verification discipline, 2-turn unchanged-evidence anti-spin breaker (`lastHardeningContinuationFingerprint`), immediate post-approval advisor refresh for automatic Hardening -> Implementation exit & Ralph resumption, and documented `/auto jobs status|reconcile|recover` CLI/TUI commands (`src/auto_ui.rs`, `src/main.rs`). Verified via exact `v2.4.1` deadlock reproduction and live native Windows acceptance (real Claude Code + WSL QEMU verification + real Codex CLI advisor `#83 -> proceed` + automatic `Hardening -> Implementation | sustained` + Ralph `auto-task-1` resumed at `2/100` + real Muse Code sustained turn, production state untouched), bounded independent code review (PASS), `v242_` unit regressions, `cargo fmt`, `cargo clippy -D warnings`, `cargo audit`, full ordinary + hermetic test suites, and cross-platform CI.
 
