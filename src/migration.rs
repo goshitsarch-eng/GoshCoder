@@ -906,21 +906,40 @@ fn objective_from_task_file(path: &Path) -> Option<String> {
 /// A legacy boundary (an absolute, possibly verbatim-prefixed path) relative
 /// to the workspace; `None` when it is the workspace itself.
 fn relative_boundary(workspace: &Path, boundary: &str) -> Option<String> {
-    let cleaned = boundary.trim_start_matches(r"\\?\").replace('\\', "/");
-    let ws = fs::canonicalize(workspace)
-        .unwrap_or_else(|_| workspace.to_path_buf())
-        .to_string_lossy()
-        .trim_start_matches(r"\\?\")
-        .replace('\\', "/");
-    let rel = cleaned
-        .strip_prefix(&ws)
-        .map(|r| r.trim_start_matches('/').to_owned())
-        .unwrap_or(cleaned.clone());
-    if rel.is_empty() || rel.eq_ignore_ascii_case(&ws) {
-        None
-    } else {
-        Some(rel)
+    let plain = |path: &Path| {
+        PathBuf::from(
+            path.to_string_lossy()
+                .trim_start_matches(r"\\?\")
+                .to_owned(),
+        )
+    };
+    let slashed = |path: &Path| path.to_string_lossy().replace('\\', "/");
+    // The same directory can be spelled several ways (a symlink, a Windows
+    // short name), so compare the recorded and the resolved spellings.
+    // `strip_prefix` compares whole components: `ws-other` is not in `ws`.
+    let spellings = |path: &Path| {
+        let recorded = plain(path);
+        let resolved = recorded
+            .is_absolute()
+            .then(|| fs::canonicalize(&recorded).ok())
+            .flatten()
+            .map(|p| plain(&p));
+        [Some(recorded), resolved]
+    };
+    let roots = spellings(workspace);
+    let boundary = plain(Path::new(boundary));
+    for candidate in spellings(&boundary).iter().flatten() {
+        for root in roots.iter().flatten() {
+            if let Ok(rel) = candidate.strip_prefix(root) {
+                return (!rel.as_os_str().is_empty()).then(|| slashed(rel));
+            }
+            if slashed(candidate).eq_ignore_ascii_case(&slashed(root)) && cfg!(windows) {
+                return None;
+            }
+        }
     }
+    let rest = slashed(&boundary);
+    (!rest.is_empty()).then_some(rest)
 }
 
 /// Writes the preview. The legacy files stay. Refuses to overwrite an
@@ -1229,6 +1248,43 @@ mod tests {
         )
         .unwrap();
         (agent, workspace)
+    }
+
+    #[test]
+    fn a_boundary_beside_the_workspace_is_not_mistaken_for_one_inside_it() {
+        let root =
+            std::env::temp_dir().join(format!("goshcoder-boundary-{}", uuid::Uuid::now_v7()));
+        let ws = root.join("ws");
+        fs::create_dir_all(ws.join("src/deep")).unwrap();
+        fs::create_dir_all(root.join("ws-other")).unwrap();
+        let of = |p: &Path| relative_boundary(&ws, &p.to_string_lossy());
+        assert_eq!(of(&ws), None);
+        assert_eq!(of(&ws.join("src/deep")).as_deref(), Some("src/deep"));
+        assert_eq!(
+            of(&ws.join("not/yet/there")).as_deref(),
+            Some("not/yet/there")
+        );
+        let sibling = of(&root.join("ws-other")).unwrap();
+        assert!(sibling.ends_with("/ws-other"), "{sibling}");
+        assert_eq!(relative_boundary(&ws, "src").as_deref(), Some("src"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// macOS keeps its temporary directory behind a symlink and Windows has
+    /// 8.3 short names: the recorded spelling need not be the resolved one.
+    #[cfg(unix)]
+    #[test]
+    fn a_workspace_recorded_through_a_symlink_is_not_its_own_boundary() {
+        let root = std::env::temp_dir().join(format!("goshcoder-symlink-{}", uuid::Uuid::now_v7()));
+        fs::create_dir_all(root.join("real/ws/src")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("link")).unwrap();
+        let ws = root.join("link/ws");
+        let of = |p: &Path| relative_boundary(&ws, &p.to_string_lossy());
+        assert_eq!(of(&ws), None);
+        assert_eq!(of(&root.join("real/ws")), None);
+        assert_eq!(of(&ws.join("src")).as_deref(), Some("src"));
+        assert_eq!(of(&ws.join("missing")).as_deref(), Some("missing"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
