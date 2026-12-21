@@ -200,7 +200,7 @@ pub fn preview(
                         && !theirs.same_model_as(mine)
                     {
                         conflicts.push(format!(
-                            "profile `{other_name}` used {} for its {field} ({}); 3.0 has one {}: {} from `{name}`. Add it as a fallback with `goshcoder team` if you want it.",
+                            "profile `{other_name}` used {} for its {field} ({}); 3.0 has one {}: {} from `{name}`. Add it as a fallback in `goshcoder setup` (step 8) if you want it.",
                             theirs.reference(),
                             match field {
                                 "executor" => "Coder",

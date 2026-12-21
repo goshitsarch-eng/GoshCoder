@@ -5,18 +5,19 @@ For detailed technical handoff notes and earlier release history back to `0.7.0`
 
 ## Summary
 
-GoshCoder 2.4.3 is the current production reliability and maintenance release.
-It fixes the orchestration, mission-lineage, parent-mission restoration,
-`<promise>BLOCKED</promise>` triage, external-agent Git checkpoint, and
-Hardening verification defects identified from live production GoshDOS
-transcripts and native Windows runs so explicitly authorized Full Auto missions
-can sustain unattended engineering without unnecessary human pauses. GoshCoder
-2.4.2 resolved the 2.4.1 unmonitored external background-job deadlock, 2.4.1
-fixed the 2.4.0 workspace-state size regression, and 2.4.0 introduced the
-configuration wizard, portable configuration bundles, deterministic Git
-automation, provider failover, and mission scope authorization. Detailed
-user-facing behavior is in the [user guide](docs/guide.md),
-[Auto Mode guide](docs/auto-mode-guide.md), and [reference](docs/reference.md).
+GoshCoder 3.0.0 is a release candidate that has not been published. It
+replaces the 2.3.x and 2.4.x Auto Mode engine with a deterministic Rust engine
+around exactly three AI roles: a Coder that does the work, an Advisor that
+reviews it, and an Engineering Lead that settles disputes and directs
+recovery. Missions have a permanent identity, a durable record and journal,
+verification bound to the implementation it verified, local Git checkpoints,
+per-role fallbacks, coherent budgets, and human escalation only for genuine
+authorization decisions. The 2.4.x release stays installed as the rollback,
+and `goshcoder mission migrate` converts existing configuration and workspace
+state without modifying the 2.x files. User-facing behavior is in the
+[user guide](docs/guide.md), [mission guide](docs/mission-guide.md), and
+[reference](docs/reference.md); the design is in
+[docs/architecture/goshcoder-3-design.md](docs/architecture/goshcoder-3-design.md).
 
 ## Known issues
 
@@ -26,6 +27,48 @@ than repeated in every release entry. Automated `goshdocs check` CLI validation
 was not executed for 2.4.3 because the GoshDocs CLI is not installed on the
 release workstation; documentation updates were verified manually against the
 GoshDocs editorial and release rules.
+
+## [3.0.0] - 2026-12-21
+
+Unpublished release candidate. Rebuilds the autonomous engineering system
+around three AI roles and a deterministic engine, removing the decision
+engine, summarizer, engineering profiles, provider failover teams, mission
+scope machinery, and the probabilistic lifecycle that caused the production
+failures recorded in the GoshDOS mission history.
+
+### Added
+
+- **Mission engine (`src/orchestrator.rs`, `src/mission.rs`, `src/mission_store.rs`, `src/mission_runtime.rs`):** a pure controller turns the mission record and one input into deterministic actions; the runtime dispatches the Coder through the ordinary agent loop, consults the Advisor and Engineering Lead through the advisor service without tools, runs configured verification commands as monitored background jobs, checkpoints verified work, rotates sessions with a handover built from the record, recovers from classified provider failures with bounded retries and authorized fallbacks, and re-dispatches interrupted work on restart. Phases: Working, Verifying, Reviewing, Resolving dispute, Recovering, Awaiting human, Completed, Failed, Abandoned.
+- **Mission record and journal:** `missions/<workspace key>/mission.json` written atomically with a previous-version fallback, and an append-only checksummed `events.jsonl` holding every input, action, and the full Advisor and Lead texts. The mission's identity is a UUID v7 that never depends on a provider session; the full objective is kept untruncated.
+- **`team.json` (schema 3, `src/team.rs`):** the three roles with optional fallbacks, mission authorization defaults, budgets, Git permissions, review and verification settings, and bounds. A trusted project's `.goshcoder/team.json` may set roles and preferences but never widens budgets, Git permissions, or billing authorization. Validation refuses an Advisor or Lead that is the same model as the Coder.
+- **Nine-step team wizard (`src/setup_wizard.rs`):** Coder, Advisor, Engineering Lead, mission authorization, budgets, Git permissions, review and audits, fallbacks, review and save; `goshcoder setup` and `/setup`.
+- **Commands:** `goshcoder mission start|run|status|pause|resume|abandon|decide|archive|log|team|migrate`, `/mission`, `goshcoder git status|checkpoint|publish|authorize|revoke` on the mission runtime, and a headless `mission run` with turn and minute limits.
+- **Mission sidebar (`src/mission_sidebar.rs`):** the three roles with their models and live activity, phase and current assignment, verification jobs, Git checkpoints, and provider usage, built from the record and the activity tracker.
+- **Role briefs and reply parsers (`src/briefs.rs`):** structured Advisor verdicts (proceed, revise, escalate, authorization concern, unavailable) with blocking findings, structured Lead decisions (continue, alternative, corrective work, gather evidence, repeat verification, resolve dispute, recover, request human, stop), and Coder markers `<promise>COMPLETE</promise>`, `<promise>BLOCKED</promise>`, `<disagree>…</disagree>`, `<phase-complete>id</phase-complete>`.
+- **Migration from 2.3.x and 2.4.x (`src/migration.rs`):** `goshcoder mission migrate` previews the mapping of executor, advisor and arbitrator to Coder, Advisor and Lead, budgets, Git, audit cadence, scope defaults, the full objective recovered from Ralph files, unresolved blocking findings as the first assignment, accounting, inherited iterations, sessions, jobs and Git state, and lists every conflict between `auto.json` profiles and `advisor.json`. `--apply` writes `team.json` with a backup and the mission record, journals the legacy state, and leaves the 2.x files in place.
+- **Supporting modules:** deterministic provider failure classification (`src/provider_failure.rs`), roadmap parsing (`src/roadmap.rs`), and a cross-process configuration edit lock (`src/file_lock.rs`).
+- **Tests:** controller tests reproducing each confirmed production failure (objection pauses, repeated recovery, temporary assignment replacing the parent, lost loop identity, stale jobs, conflicting limits, repeated authorization requests, persistence recovery), and `tests/mission_e2e.rs`, which runs the real binary through objection, dispute, Lead decision, corrective work, monitored verification, approval, checkpoint, completion and a restart that keeps the mission's identity.
+
+### Removed
+
+- The decision engine (TypeSafe Jev), the summarizer and `HandoverV1`, engineering profiles, presets and portable configuration bundles, provider failover teams, mission scope authorization machinery, the 16-phase lifecycle and its transactional switching, specialist and auditor roles, structured audit-result tools, the ten-stage wizard, and the `goshcoder auto|config|failover|scope` commands with their `/auto`, `/config`, `/failover` and `/scope` slash commands and panels. `auto.json` is read only by the migration.
+- `-auto` session flag; the TypeSafe catalog provider; the Auto Mode guide (kept as a pointer to the mission guide).
+
+### Changed
+
+- The interactive advisor (`advisor.json`) leaves mission turns alone: a mission's Coder turns are reviewed by the mission's Advisor. The interactive advisor keeps reviewing the work you do yourself.
+- `goshcoder run` performs one turn; unattended work is a mission.
+- Audits are assignments reviewed by the Advisor; corrective work from an audit, a Lead decision, or a failed checkpoint is a temporary assignment that returns to the parent it interrupted.
+- Verification precedes review; a completion claim is never trusted on its own, and a passing verification is bound to the implementation digest it verified.
+- Source size: 440,618 lines across 79 modules in 2.4.3 to 245,126 lines across 80 modules; the Phase 2 commit alone removed 236,829 lines. The engine's lifecycle has 9 phases (16 before), its configuration 58 fields (277 before), and its runtime 12 shared-state fields (50 before).
+
+### Migration and operator action
+
+Run `goshcoder mission migrate` in each workspace to preview, then `--apply`. Set `verification.commands` in `team.json` (the migration warns when none is configured). The 2.x files and the 2.4.x binary are not modified; keep them until the migration is confirmed.
+
+### Verification
+
+<!-- acceptance pending: filled in from the acceptance runs before the release candidate is handed over -->
 
 ## [2.4.3] - 2026-12-21
 
