@@ -404,6 +404,10 @@ pub fn step(mission: &mut Mission, input: Input, policy: &Policy, now_ms: i64) -
 // ---------------------------------------------------------------------------
 // Dispatching
 
+/// Restarts that may find the same dispatch in flight before it counts as a
+/// failure of the role rather than of the process.
+const MAX_DISPATCH_RESTARTS: u32 = 3;
+
 fn issue(mission: &mut Mission, kind: DispatchKind, now_ms: i64, out: &mut Vec<Action>) {
     let role = kind.role();
     if let Some(request) = budget_block(mission, role) {
@@ -435,6 +439,7 @@ fn issue(mission: &mut Mission, kind: DispatchKind, now_ms: i64, out: &mut Vec<A
         kind,
         started_at_ms: now_ms,
         attempts: 0,
+        restarts: 0,
     };
     mission.inflight = Some(dispatch.clone());
     out.push(Action::Dispatch(dispatch));
@@ -446,8 +451,8 @@ fn resume_inflight(mission: &mut Mission, policy: &Policy, now_ms: i64, out: &mu
         begin_next(mission, policy, now_ms, out);
         return;
     };
-    dispatch.attempts += 1;
-    if dispatch.attempts > policy.max_dispatch_retries + 1 {
+    dispatch.restarts += 1;
+    if dispatch.restarts > MAX_DISPATCH_RESTARTS {
         // The same dispatch keeps dying with the process: treat it as a
         // failure of the role rather than retrying forever.
         let role = dispatch.kind.role();
@@ -465,8 +470,15 @@ fn resume_inflight(mission: &mut Mission, policy: &Policy, now_ms: i64, out: &mu
         );
         return;
     }
-    if let DispatchKind::CoderWork { resumed, .. } = &mut dispatch.kind {
-        *resumed = true;
+    // A dispatch the Coder never actually started is still a beginning.
+    if let DispatchKind::CoderWork {
+        assignment_id,
+        resumed,
+    } = &mut dispatch.kind
+    {
+        *resumed = mission
+            .assignment(*assignment_id)
+            .is_some_and(|a| a.coder_turns > 0);
     }
     dispatch.started_at_ms = now_ms;
     mission.inflight = Some(dispatch.clone());
@@ -1880,6 +1892,9 @@ fn lead_returned(
                         }
                         let resolved: Vec<u64> = a.open_blocking.iter().map(|f| f.id).collect();
                         a.open_blocking.clear();
+                        if !resolved.is_empty() {
+                            mission.metrics.advisor_objections_resolved += 1;
+                        }
                         for finding in &mut mission.findings {
                             if resolved.contains(&finding.id) {
                                 finding.status = FindingStatus::Resolved;
@@ -3315,11 +3330,12 @@ mod tests {
             panic!("expected dispatch, got {a:?}");
         };
         assert_eq!(after.id, before.id);
-        assert_eq!(after.attempts, 1);
-        assert!(matches!(
-            after.kind,
-            DispatchKind::CoderWork { resumed: true, .. }
-        ));
+        assert_eq!(after.restarts, 1);
+        assert_eq!(after.attempts, 0, "a restart is not a provider retry");
+        assert!(
+            matches!(after.kind, DispatchKind::CoderWork { resumed: false, .. }),
+            "no turn happened yet, so the Coder begins rather than continues"
+        );
         assert_eq!(m.id, id);
         // A stale result for an older dispatch is ignored.
         let a = go(

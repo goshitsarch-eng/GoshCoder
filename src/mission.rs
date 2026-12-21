@@ -740,17 +740,27 @@ pub enum DecisionTrigger {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LeadVerdict {
+    #[serde(rename = "continue")]
     ContinueCurrentApproach,
+    #[serde(rename = "alternative")]
     AdoptAlternativeApproach,
+    #[serde(rename = "corrective-work")]
     PerformCorrectiveWork,
+    #[serde(rename = "gather-evidence")]
     GatherAdditionalEvidence,
+    #[serde(rename = "repeat-verification")]
     RepeatVerification,
+    #[serde(rename = "resolve-dispute")]
     ResolveTechnicalDispute,
+    #[serde(rename = "recover")]
     RecoverOperationalFailure,
+    #[serde(rename = "request-human")]
     RequestHumanAuthorization,
+    #[serde(rename = "stop")]
     Stop,
     /// No usable decision arrived.
     #[default]
+    #[serde(rename = "unavailable")]
     Unavailable,
 }
 
@@ -1177,6 +1187,9 @@ pub struct Dispatch {
     /// How many times this exact dispatch was retried after a provider
     /// failure.
     pub attempts: u32,
+    /// How many times a restart found it in flight and re-issued it.
+    #[serde(default)]
+    pub restarts: u32,
 }
 
 // ---------------------------------------------------------------------------

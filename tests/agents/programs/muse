@@ -339,6 +339,12 @@ def run_turn(session, turn, text):
                      open(notes).read() if os.path.exists(notes) else "", stream=False)
             # A consultation may come in two steps; what was said in the
             # first still counts in the second.
+            if "you are the engineering lead" in lower:
+                say(session, turn, "## Decision\ncorrective-work\n\n## Rationale\nThe accent defect is real and small; fix it rather than argue.\n\n## Directives\n- Fold accents before slugging and add a test.\n\n## Advisor verifies\nyes\n")
+                return finish(session, turn)
+            if "you are the advisor" in lower:
+                say(session, turn, (lambda objecting: "## Verdict\n" + ("revise" if objecting else "proceed") + "\n\n## Findings\n" + ("- [blocking] Accented letters are not handled.\n" if objecting else "- [optional] Consider a shorter greeting.\n") + "\n## Summary\nRead the workspace as a consultation; nothing was changed.\n")("strip hyphens" in lower and not os.path.exists(os.path.join(info["cwd"], "accents.txt"))))
+                return finish(session, turn)
             info["said"] = info.get("said", "") + "\n" + lower
             said = info["said"]
             status = "revise" if "strip hyphens" in said and "accent" not in said else "proceed"
@@ -357,6 +363,28 @@ def run_turn(session, turn, text):
         if "sanitizer suite" in lower or info.get("campaign") == "sanitizer":
             info["campaign"] = "sanitizer"
             return sanitizer(session, turn, lower, info)
+        if "# mission:" in lower:
+            def mwrite(name, content):
+                with open(os.path.join(info["cwd"], name), "w") as handle:
+                    handle.write(content)
+                tool(session, turn, "write_file", {"path": name, "content": content}, "Wrote " + name, stream=False)
+
+            if "carry out engineering lead decision" in lower:
+                mwrite("accents.txt", "accents folded\n")
+                tool(session, turn, "shell", TESTS, "guest tests: 3 passed", callId="call_m1")
+                say(session, turn, "Folded accents before slugging as the Engineering Lead directed. <promise>COMPLETE</promise>")
+            elif "address the advisor's review" in lower:
+                mwrite("slug.txt", "slug\n")
+                tool(session, turn, "shell", TESTS, "guest tests: 3 passed", callId="call_m2")
+                say(session, turn, "Revised the slug routine; the tests pass. <promise>COMPLETE</promise>")
+            elif "begin the assignment" in lower:
+                mwrite("hello.txt", "hello\n")
+                tool(session, turn, "shell", TESTS, "guest tests: 3 passed", callId="call_m3")
+                say(session, turn, "Wrote hello.txt and ran the guest tests; finishing next turn.")
+            else:
+                tool(session, turn, "shell", TESTS, "guest tests: 3 passed", callId="call_m4")
+                say(session, turn, "Nothing is left to do. <promise>COMPLETE</promise>")
+            return finish(session, turn)
         if "guest tests" in lower or info.get("campaign"):
             info["campaign"] = True
             return campaign(session, turn, lower, info)
