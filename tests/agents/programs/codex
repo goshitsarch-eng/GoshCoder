@@ -126,6 +126,12 @@ def run_turn(thread, turn, text):
                 command(thread, turn, "cat notes.txt", open(notes).read() if os.path.exists(notes) else "")
             info["said"] = info.get("said", "") + "\n" + lower + "\n" + (info.get("instructions") or "").lower()
             said = info["said"]
+            if "you are the engineering lead" in lower:
+                say(thread, turn, "## Decision\ncorrective-work\n\n## Rationale\nThe accent defect is real and small; fix it rather than argue.\n\n## Directives\n- Fold accents before slugging and add a test.\n\n## Advisor verifies\nyes\n")
+                return finish(thread, turn)
+            if "you are the advisor" in lower:
+                say(thread, turn, (lambda objecting: "## Verdict\n" + ("revise" if objecting else "proceed") + "\n\n## Findings\n" + ("- [blocking] Accented letters are not handled.\n" if objecting else "- [optional] Consider a shorter greeting.\n") + "\n## Summary\nRead the workspace as a consultation; nothing was changed.\n")("strip hyphens" in lower and not os.path.exists(os.path.join(info["cwd"], "accents.txt"))))
+                return finish(thread, turn)
             if "independent technical arbitrator" in said or "arbitration brief" in said:
                 say(
                     thread,
@@ -151,6 +157,33 @@ def run_turn(thread, turn, text):
         # Work whose tests are run before its last file is written: the
         # first turn of it, being sent back to run them again, and the
         # second iteration of a loop on it.
+        if "# mission:" in lower:
+            def mwrite(name, content):
+                target = os.path.join(info["cwd"], name)
+                item = "patch_" + uuid.uuid4().hex[:8]
+                changes = [{"path": target, "kind": {"type": "add"}, "diff": "@@ -0,0 +1,1 @@\n+" + content.rstrip("\n")}]
+                notify(thread, turn, "item/started", item={"type": "fileChange", "id": item, "status": "inProgress", "changes": changes})
+                with open(target, "w") as handle:
+                    handle.write(content)
+                notify(thread, turn, "item/completed", item={"type": "fileChange", "id": item, "status": "completed", "changes": changes})
+
+            if "carry out engineering lead decision" in lower:
+                mwrite("accents.txt", "accents folded\n")
+                command(thread, turn, "sh guest-tests.sh", "guest tests: 3 passed")
+                say(thread, turn, "Folded accents before slugging as the Engineering Lead directed. <promise>COMPLETE</promise>")
+            elif "address the advisor's review" in lower:
+                mwrite("slug.txt", "slug\n")
+                command(thread, turn, "sh guest-tests.sh", "guest tests: 3 passed")
+                say(thread, turn, "Revised the slug routine; the tests pass. <promise>COMPLETE</promise>")
+            elif "begin the assignment" in lower:
+                mwrite("hello.txt", "hello\n")
+                command(thread, turn, "sh guest-tests.sh", "guest tests: 3 passed")
+                say(thread, turn, "Wrote hello.txt and ran the guest tests; finishing next turn.")
+            else:
+                command(thread, turn, "sh guest-tests.sh", "guest tests: 3 passed")
+                say(thread, turn, "Nothing is left to do. <promise>COMPLETE</promise>")
+            return finish(thread, turn)
+
         if "run it again" in lower or "guest tests" in lower:
             def write(name, content):
                 target = os.path.join(info["cwd"], name)

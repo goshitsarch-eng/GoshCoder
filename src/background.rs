@@ -1294,9 +1294,47 @@ impl BackgroundJobManager {
         executor: impl Into<String>,
         timeout_seconds: u64,
     ) -> Result<BackgroundJobRecord, String> {
-        if !is_safe_for_automatic_monitored_rerun(command) {
+        self.spawn_monitored_command(
+            workspace_root,
+            agent_dir,
+            command,
+            label,
+            session_id,
+            lifecycle_phase,
+            executor,
+            timeout_seconds,
+            true,
+        )
+    }
+
+    /// Runs one plain command (no shell: argv is split here, operators are
+    /// refused) to its exit under monitoring. With `require_allowlist` the
+    /// command must also be a recognized verification tool; a command the
+    /// operator configured explicitly in `team.json` needs no allowlist.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_monitored_command(
+        &self,
+        workspace_root: &Path,
+        agent_dir: &Path,
+        command: &str,
+        label: Option<String>,
+        session_id: impl Into<String>,
+        lifecycle_phase: impl Into<String>,
+        executor: impl Into<String>,
+        timeout_seconds: u64,
+        require_allowlist: bool,
+    ) -> Result<BackgroundJobRecord, String> {
+        if require_allowlist && !is_safe_for_automatic_monitored_rerun(command) {
             return Err(format!(
                 "command is not eligible for direct automatic monitored rerun: {command:?}"
+            ));
+        }
+        if command
+            .trim()
+            .contains(['\n', '\r', ';', '|', '&', '>', '<', '`', '$'])
+        {
+            return Err(format!(
+                "command contains shell operators and cannot be monitored as one process: {command:?}; configure one plain command per entry"
             ));
         }
         let argv = split_simple_argv(command)

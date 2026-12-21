@@ -1,0 +1,305 @@
+//! The real `goshcoder` binary running a 3.0 mission end to end against the
+//! stand-in agents in `tests/agents/programs`: a Coder that does the work, an
+//! Advisor that objects, a dispute the Engineering Lead settles, verification
+//! under GoshCoder's own monitoring, a local checkpoint, completion, and a
+//! restart in the middle that keeps the same mission.
+//!
+//! Hermetic: isolated `GOSHCODER_AGENT_DIR`, `HOME` and workspace; no
+//! provider credentials.
+#![cfg(unix)]
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::atomic::{AtomicU32, Ordering},
+};
+
+use serde_json::Value;
+
+static SEQ: AtomicU32 = AtomicU32::new(1);
+
+struct Sandbox {
+    root: PathBuf,
+    workspace: PathBuf,
+    agent_dir: PathBuf,
+    home: PathBuf,
+}
+
+impl Sandbox {
+    fn new(label: &str) -> Self {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "goshcoder-mission-e2e-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let workspace = root.join("workspace");
+        let agent_dir = root.join("agent");
+        let home = root.join("home");
+        for dir in [&workspace, &agent_dir, &home] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(
+            workspace.join("guest-tests.sh"),
+            "#!/bin/sh\necho 'guest tests: 3 passed'\nexit 0\n",
+        )
+        .unwrap();
+        fs::write(workspace.join("README.md"), "# demo\n").unwrap();
+        let sb = Self {
+            root,
+            workspace,
+            agent_dir,
+            home,
+        };
+        sb.git(&["init", "-q", "-b", "main"]);
+        sb.git(&["config", "user.email", "team@example.invalid"]);
+        sb.git(&["config", "user.name", "GoshCoder test"]);
+        sb.git(&["add", "."]);
+        sb.git(&["commit", "-q", "-m", "baseline"]);
+        sb
+    }
+
+    fn git(&self, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&self.workspace)
+            .env("HOME", &self.home)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    fn write_team(&self, verification: &[&str], git_mode: &str) {
+        let team = serde_json::json!({
+            "schemaVersion": 3,
+            "coder": {"provider": "claude-code", "model": "default", "reasoning": "high"},
+            "advisor": {"provider": "codex-cli", "model": "default"},
+            "lead": {"provider": "muse-code", "model": "default"},
+            "review": {"reviewEachAssignment": true, "maxRevisionRounds": 2, "auditEveryAssignments": 0},
+            "verification": {"commands": verification, "required": true, "timeoutSeconds": 120},
+            "git": {"mode": git_mode, "secretScanning": true},
+            "limits": {"maxDispatchRetries": 1, "retryBackoffSeconds": 1}
+        });
+        fs::write(
+            self.agent_dir.join("team.json"),
+            serde_json::to_string_pretty(&team).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> (bool, String, String) {
+        let stand_ins = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agents/programs");
+        let path = std::env::join_paths(std::iter::once(stand_ins).chain(std::env::split_paths(
+            &std::env::var_os("PATH").unwrap_or_default(),
+        )))
+        .unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_goshcoder"));
+        cmd.args(args)
+            .current_dir(&self.workspace)
+            .env("PATH", path)
+            .env("HOME", &self.home)
+            .env("GOSHCODER_AGENT_DIR", &self.agent_dir)
+            .env("TMPDIR", &self.root)
+            .env("BROWSER", "true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for var in [
+            "OPENROUTER_API_KEY",
+            "OPENAI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "ANTHROPIC_AUTH_TOKEN",
+            "GEMINI_API_KEY",
+            "GOOGLE_API_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "AWS_SECRET_ACCESS_KEY",
+            "AWS_REGION",
+            "AWS_PROFILE",
+            "GOSHCODER_MUSE_BIN",
+            "GOSHCODER_CLAUDE_BIN",
+        ] {
+            cmd.env_remove(var);
+        }
+        let out = cmd.output().expect("run goshcoder");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    }
+
+    fn mission_record(&self) -> Value {
+        let missions = self.agent_dir.join("missions");
+        let dir = fs::read_dir(&missions)
+            .expect("missions dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.is_dir())
+            .expect("one workspace mission dir");
+        let text = fs::read_to_string(dir.join("mission.json")).expect("mission.json");
+        serde_json::from_str(&text).expect("valid mission json")
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn python_and_git_here() -> bool {
+    let ok = |program: &str| {
+        Command::new(program)
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    };
+    ok("python3") && ok("git")
+}
+
+#[test]
+fn mission_runs_through_dispute_verification_checkpoint_and_completion() {
+    if !python_and_git_here() {
+        eprintln!("skipped: python3 or git missing");
+        return;
+    }
+    let sb = Sandbox::new("full");
+    sb.write_team(&["sh guest-tests.sh"], "local-checkpoints");
+    let (ok, out, err) = sb.run(&[
+        "mission",
+        "start",
+        "--objective",
+        "Create a slug helper that must strip hyphens, and write hello.txt.",
+    ]);
+    assert!(ok, "mission start failed: {out}\n{err}");
+    assert!(out.contains("started"), "{out}");
+
+    let (ok, out, err) = sb.run(&["mission", "run", "--max-turns", "12"]);
+    assert!(ok, "mission run failed: {out}\n{err}");
+    assert!(
+        out.contains("ended: Completed"),
+        "run output:\n{out}\n{err}"
+    );
+
+    let record = sb.mission_record();
+    assert_eq!(record["phase"], "completed", "{record}");
+    let metrics = &record["metrics"];
+    assert_eq!(metrics["humanRequests"], 0, "no human was asked: {metrics}");
+    assert!(
+        metrics["disputes"].as_u64().unwrap() >= 1,
+        "a dispute happened: {metrics}"
+    );
+    assert_eq!(
+        metrics["disputesResolvedAutonomously"], metrics["disputes"],
+        "every dispute was settled by the Lead: {metrics}"
+    );
+    assert!(metrics["leadDecisions"].as_u64().unwrap() >= 1, "{metrics}");
+    assert!(
+        metrics["advisorReviews"].as_u64().unwrap() >= 3,
+        "{metrics}"
+    );
+    assert!(
+        metrics["verificationRuns"].as_u64().unwrap() >= 3,
+        "{metrics}"
+    );
+    assert!(metrics["checkpoints"].as_u64().unwrap() >= 1, "{metrics}");
+    // The Lead's decision was carried out and verified by the Advisor.
+    let decisions = record["decisions"].as_array().unwrap();
+    assert!(
+        decisions
+            .iter()
+            .any(|d| d["verdict"] == "corrective-work" && d["advisorVerifies"] == true),
+        "{decisions:?}"
+    );
+    let reviews = record["reviews"].as_array().unwrap();
+    assert!(
+        reviews
+            .iter()
+            .any(|r| r["purpose"] == "decision-verification" && r["verdict"] == "proceed"),
+        "{reviews:?}"
+    );
+    // The work is on disk and committed.
+    for file in ["hello.txt", "slug.txt", "accents.txt"] {
+        assert!(sb.workspace.join(file).is_file(), "{file} missing");
+    }
+    let log = sb.git(&["log", "--oneline"]);
+    assert!(
+        log.lines().count() >= 2,
+        "a checkpoint commit exists:\n{log}"
+    );
+    // The journal holds the full Advisor and Lead texts.
+    let (ok, log_out, _) = sb.run(&["mission", "log", "200"]);
+    assert!(ok);
+    assert!(log_out.contains("advisor-reply"), "{log_out}");
+    assert!(log_out.contains("lead-reply"), "{log_out}");
+    // Status reads back without touching anything.
+    let (ok, status, _) = sb.run(&["mission", "status"]);
+    assert!(ok);
+    assert!(status.contains("Phase: Completed"), "{status}");
+}
+
+#[test]
+fn restart_mid_mission_keeps_identity_and_finishes() {
+    if !python_and_git_here() {
+        eprintln!("skipped: python3 or git missing");
+        return;
+    }
+    let sb = Sandbox::new("restart");
+    sb.write_team(&["sh guest-tests.sh"], "manual");
+    let (ok, _, err) = sb.run(&[
+        "mission",
+        "start",
+        "--objective",
+        "Write hello.txt and finish.",
+    ]);
+    assert!(ok, "{err}");
+    let first = sb.mission_record();
+    let id = first["id"].as_str().unwrap().to_owned();
+    assert!(!id.is_empty());
+
+    // One Coder turn, then the process ends with work recorded.
+    let (ok, out, err) = sb.run(&["mission", "run", "--max-turns", "1"]);
+    assert!(ok, "{out}\n{err}");
+    let mid = sb.mission_record();
+    assert_eq!(mid["id"], id);
+    assert_ne!(mid["phase"], "completed");
+    assert_eq!(mid["metrics"]["coderTurns"], 1);
+
+    // A new process picks up the same mission and completes it.
+    let (ok, out, err) = sb.run(&["mission", "run", "--max-turns", "12"]);
+    assert!(ok, "{out}\n{err}");
+    assert!(out.contains("ended: Completed"), "{out}");
+    let done = sb.mission_record();
+    assert_eq!(done["id"], id, "identity survived the restart");
+    assert_eq!(done["metrics"]["humanRequests"], 0);
+    assert_eq!(
+        done["metrics"]["disputes"], 0,
+        "no objection without the trigger word"
+    );
+    assert!(done["metrics"]["coderTurns"].as_u64().unwrap() >= 2);
+    assert!(sb.workspace.join("hello.txt").is_file());
+    // Manual Git: the team committed nothing.
+    let log = sb.git(&["log", "--oneline"]);
+    assert_eq!(log.lines().count(), 1, "{log}");
+}
+
+#[test]
+fn start_refuses_without_a_complete_team_and_status_says_so() {
+    let sb = Sandbox::new("noteam");
+    let (ok, out, err) = sb.run(&["mission", "start", "--objective", "anything"]);
+    assert!(!ok, "{out}");
+    assert!(
+        err.contains("not configured") || out.contains("not configured"),
+        "{out}\n{err}"
+    );
+    let (ok, out, _) = sb.run(&["mission", "status"]);
+    assert!(ok);
+    assert!(out.contains("No mission"), "{out}");
+}

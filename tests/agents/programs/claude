@@ -203,6 +203,14 @@ def main():
             message(PLAN)
             return result()
         if consult:
+            # GoshCoder 3.0 three-model missions: the Engineering Lead and the
+            # Advisor answer in the engine's formats.
+            if "you are the engineering lead" in lower:
+                message("## Decision\ncorrective-work\n\n## Rationale\nThe accent defect is real and small; fix it rather than argue.\n\n## Directives\n- Fold accents before slugging and add a test.\n\n## Advisor verifies\nyes\n")
+                return result()
+            if "you are the advisor" in lower:
+                message((lambda objecting: "## Verdict\n" + ("revise" if objecting else "proceed") + "\n\n## Findings\n" + ("- [blocking] Accented letters are not handled.\n" if objecting else "- [optional] Consider a shorter greeting.\n") + "\n## Summary\nRead the workspace as a consultation; nothing was changed.\n")("strip hyphens" in lower and not os.path.exists(os.path.join(cwd, "accents.txt"))))
+                return result()
             if os.environ.get("FAKE_CLAUDE_RATE_LIMIT"):
                 say({
                     "type": "rate_limit_event",
@@ -245,6 +253,37 @@ def main():
         # Work whose tests are run before its last file is written: the
         # first turn of it, being sent back to run them again, and the
         # second iteration of a loop on it.
+        if "# mission:" in lower:
+            # A GoshCoder 3.0 mission brief: scripted work for the Coder seat.
+            def mwrite(name, content):
+                call = "toolu_" + uuid.uuid4().hex[:10]
+                message(tool={"id": call, "name": "Write", "input": {"file_path": os.path.join(cwd, name), "content": content}})
+                with open(os.path.join(cwd, name), "w") as handle:
+                    handle.write(content)
+                tool_result(call, "File written.")
+
+            def mtests():
+                call = "toolu_" + uuid.uuid4().hex[:10]
+                message(tool={"id": call, "name": "Bash", "input": {"command": "sh guest-tests.sh"}})
+                tool_result(call, "guest tests: 3 passed")
+
+            if "carry out engineering lead decision" in lower:
+                mwrite("accents.txt", "accents folded\n")
+                mtests()
+                message("Folded accents before slugging as the Engineering Lead directed. <promise>COMPLETE</promise>")
+            elif "address the advisor's review" in lower:
+                mwrite("slug.txt", "slug\n")
+                mtests()
+                message("Revised the slug routine; the tests pass. <promise>COMPLETE</promise>")
+            elif "begin the assignment" in lower:
+                mwrite("hello.txt", "hello\n")
+                mtests()
+                message("Wrote hello.txt and ran the guest tests; finishing next turn.")
+            else:
+                mtests()
+                message("Nothing is left to do. <promise>COMPLETE</promise>")
+            return result()
+
         if "run it again" in lower or "guest tests" in lower:
             def write(name, content):
                 call = "toolu_" + uuid.uuid4().hex[:10]

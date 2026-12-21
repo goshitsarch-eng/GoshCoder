@@ -43,7 +43,10 @@ pub mod mcp_client;
 pub mod mcp_config;
 pub mod mcp_http;
 pub mod mcp_manager;
+pub mod migration;
 pub mod mission;
+pub mod mission_cli;
+pub mod mission_runtime;
 pub mod mission_scope;
 pub mod mission_store;
 pub mod mistral;
@@ -153,6 +156,7 @@ fn subcommand_help(args: &[String]) -> Option<String> {
                     | "prompts"
                     | "ralph"
                     | "auth"
+                    | "mission"
                     | "auto"
                     | "setup"
                     | "config"
@@ -205,6 +209,7 @@ fn subcommand_help(args: &[String]) -> Option<String> {
   delete <name>        Delete a loop
 "
         .to_owned(),
+        "mission" => mission_cli::HELP.to_owned(),
         "auto" => "Usage: goshcoder auto <subcommand>
 
   status                       Show Auto Mode state, active profile, and budgets
@@ -312,6 +317,7 @@ Usage:
   goshcoder omni <subcommand>        Manage an OmniRoute gateway
   goshcoder aperture <subcommand>    Manage Tailscale Aperture
   goshcoder ralph <subcommand>       Manage Ralph loops
+  goshcoder mission <subcommand>     Start, inspect and operate the three-model engineering mission
   goshcoder auto <subcommand>        Configure or inspect Intelligent Auto Mode (Jev)
   goshcoder setup [flags]            Interactive 10-stage configuration wizard
   goshcoder config <subcommand>      Validate, export, import, or roll back configurations
@@ -714,6 +720,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         Some("trust") => trust_command(&args[1..]),
         Some("mcp") => mcp_config::command(&args[1..]),
         Some("ralph") => ralph_cli::command(&args[1..]),
+        Some("mission") => mission_cli::command(&args[1..]),
         Some("auto") => auto_command(&args[1..]),
         Some("setup") => setup_command(&args[1..]),
         Some("config") => config_command(&args[1..]),
@@ -739,6 +746,7 @@ fn unknown_command_message(command: &str) -> String {
         "omni",
         "aperture",
         "ralph",
+        "mission",
         "auto",
         "setup",
         "config",
@@ -2975,6 +2983,12 @@ fn event_loop(
     } else if prepared.runtime.resumed() && prepared.auto.should_auto_reconcile_on_startup() {
         start_auto_job(&mut view, prepared, AutoJobKind::StartupReconcile);
     }
+    if prepared.mission.is_active() {
+        prepared.mission.restart(mission_ctx(prepared));
+        for notice in prepared.mission.drain_notices() {
+            append_view_message(&mut view, MessageRole::Notice, notice);
+        }
+    }
 
     // Rebuilding the view only happens when state/activity changed or a timer
     // tick is due. Passive waits (slow providers, advisor, Jev, background
@@ -3032,6 +3046,32 @@ fn event_loop(
             .is_some_and(setup_wizard::SetupWizard::poll_background)
         {
             dirty = true;
+        }
+        if prepared.mission.has_mission() {
+            if prepared.mission.pump(mission_ctx(prepared)) {
+                dirty = true;
+            }
+            for notice in prepared.mission.drain_notices() {
+                append_view_message(&mut view, MessageRole::Notice, notice);
+                dirty = true;
+            }
+            if !view.turn_pending
+                && !app.streaming
+                && view.auto_job.is_none()
+                && view.advisor_job.is_none()
+                && view.pending_btw_thread.is_none()
+                && let Some(pending) = prepared.mission.take_coder_dispatch()
+            {
+                begin_interactive_message(
+                    &mut view,
+                    prepared.runtime.agent().clone(),
+                    prepared.runtime.notice_sender(),
+                    turn_sender.clone(),
+                    pending.message,
+                    &pending.activity,
+                );
+                dirty = true;
+            }
         }
         let has_running_bg = prepared.background.has_running();
         let wizard_busy = app
@@ -3641,6 +3681,9 @@ fn drain_background_job_events(
     }
     let mut completed_any = false;
     for ev in &events {
+        prepared.mission.background_event(ev, mission_ctx(prepared));
+    }
+    for ev in &events {
         append_view_message(
             view,
             MessageRole::Notice,
@@ -3961,6 +4004,7 @@ fn drain_interactive_events(
         view.turn_pending = false;
         view.recent_tool.clear();
         let turn_failed = result.is_err();
+        let turn_error = result.as_ref().err().cloned();
         if let Err(error) = result {
             append_view_message(view, MessageRole::Error, error);
         }
@@ -3973,7 +4017,15 @@ fn drain_interactive_events(
             },
             "",
         );
-        if prepared.auto.is_active() {
+        if prepared.mission.is_active() {
+            prepared.mission.coder_turn_ended(
+                mission_ctx(prepared),
+                turn_failed,
+                turn_error.as_deref(),
+            );
+            view.activity = "Ready".to_owned();
+            view.activity_since = None;
+        } else if prepared.auto.is_active() {
             // Run post-turn audit ingestion, mandatory advisor review, Jev checkpoint,
             // and phase continuation OFF the UI thread so the TUI stays 100% responsive!
             start_auto_job(view, prepared, AutoJobKind::PostTurn { turn_failed });
@@ -7041,6 +7093,13 @@ struct AutoPostTurnOutcome {
 
 /// Records completed-turn telemetry in Auto Mode and delegates deterministically
 /// to the unified [`auto_runtime::AutoRuntime::reconcile_lifecycle`] path.
+fn mission_ctx(prepared: &runtime::PreparedSession) -> mission_runtime::Ctx<'_> {
+    mission_runtime::Ctx {
+        session: Some(&prepared.runtime),
+        advisor: Some(&prepared.advisor),
+    }
+}
+
 fn run_auto_post_turn(
     prepared: &runtime::PreparedSession,
     _catalog: &catalog::Catalog,
@@ -9897,6 +9956,13 @@ fn dispatch_runtime_slash_command<'a>(
         "/auto" => {
             let outcome = auto_ui::dispatch_command(prepared, rest, fullscreen);
             finish_auto_outcome(app, view, prepared, outcome);
+            CommandDispatch::Handled
+        }
+        "/mission" => {
+            match mission_cli::slash(prepared, rest) {
+                Ok(text) => append_view_message(view, MessageRole::Notice, text),
+                Err(error) => append_view_message(view, MessageRole::Error, error),
+            }
             CommandDispatch::Handled
         }
         "/setup" | "/settings" => {

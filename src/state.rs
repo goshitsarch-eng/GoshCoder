@@ -1547,6 +1547,11 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
         true,
     ),
     (
+        "/mission",
+        "Start, inspect and operate the engineering mission",
+        true,
+    ),
+    (
         "/auto",
         "Configure or inspect Intelligent Auto Mode (Jev)",
         true,

@@ -207,6 +207,8 @@ pub struct PreparedSession {
     pub background: crate::background::BackgroundJobManager,
     /// Optional Auto Mode intelligent orchestration runtime (Manual / off by default).
     pub auto: crate::auto_runtime::AutoRuntime,
+    /// The 3.0 three-model engine for this workspace.
+    pub mission: crate::mission_runtime::MissionRuntime,
     /// The model advisor: gates, the `consult_advisor` tool and the
     /// session's advisory history. Declared before the agent runtime so its
     /// event subscription and prompt applier are released first.
@@ -2021,6 +2023,17 @@ pub fn prepare_session_with_advisor(
         .collect();
     let startup_advisor_gates =
         advisor.hardening_gate_observation_for_hardening(&[], true, &attached_sids, 0);
+    let mission = crate::mission_runtime::MissionRuntime::open(
+        &agent_dir,
+        &cwd,
+        resource_paths.trust_project,
+        catalog.clone(),
+        runtime.agent().responder(),
+        activity.clone(),
+        background.clone(),
+        runtime.notice_sender(),
+        config.auto_read_only,
+    );
     let auto = crate::auto_runtime::AutoRuntime::new_with_startup_owner_guard(
         agent_dir,
         project_root,
@@ -2482,17 +2495,37 @@ pub fn prepare_session_with_advisor(
     // follow-ups, interactive workers, and merged dispatches) passes scope & block checks!
     {
         let auto_send_guard = auto.clone();
+        let mission_send_guard = mission.clone();
         runtime
             .agent()
             .set_before_executor_send(Some(Arc::new(move |pending, cancel| {
+                // A 3.0 mission owns its own dispatches; the 2.x gate has
+                // nothing to say about them.
+                if mission_send_guard.is_active() {
+                    let mut logical: Vec<(usize, llm::Message)> =
+                        pending.originating_turn_users.clone();
+                    logical.extend(pending.existing_trailing_users.iter().cloned());
+                    return Ok(crate::agent::ValidatedSendBinding {
+                        auth_fingerprint: String::new(),
+                        trailing_users_digest: crate::agent::trailing_users_digest(
+                            &pending.session_id,
+                            &logical,
+                        ),
+                        validated_user_entries: Vec::new(),
+                    });
+                }
                 auto_send_guard.authorize_pending_executor_messages(pending, cancel)
             })));
         // R10-01 + R11-02: Install per-provider-request admission & executor/audit/specialist
         // budget gate so mission scope/policy changes AND post-tool continuations inside a
         // single turn are atomically enforced immediately before `responder(...)`!
         let auto_req_budget = auto.clone();
+        let mission_req_guard = mission.clone();
         runtime.agent().set_before_provider_request(Some(Arc::new(
             move |model, auth, expected_binding, session_id, _cancel| {
+                if mission_req_guard.is_active() {
+                    return Ok(crate::agent::ExecutorRequestLease::noop());
+                }
                 auto_req_budget.check_and_reserve_executor_request_with_binding(
                     model,
                     auth,
@@ -2506,6 +2539,7 @@ pub fn prepare_session_with_advisor(
         activity,
         background,
         auto,
+        mission,
         advisor,
         btw,
         ralph,
@@ -2741,6 +2775,7 @@ impl Drop for PreparedSession {
             ralph_rt.set_prompt_context_provider(None);
             ralph_rt.set_blocked_handler(None);
         }
+        self.mission.cancel_inflight_work();
         self.auto.clear_live_snapshot();
         if let Some(desktop) = self.desktop.take() {
             desktop.close();

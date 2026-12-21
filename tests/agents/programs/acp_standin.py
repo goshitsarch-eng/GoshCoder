@@ -317,6 +317,12 @@ def run_prompt(request, session, text):
                 with open(target, "w") as handle:
                     handle.write("fixed\n")
                 update(session, sessionUpdate="tool_call_update", toolCallId=call, status="completed", content=diff)
+            if "you are the engineering lead" in lower:
+                say(session, "## Decision\ncorrective-work\n\n## Rationale\nThe accent defect is real and small; fix it rather than argue.\n\n## Directives\n- Fold accents before slugging and add a test.\n\n## Advisor verifies\nyes\n")
+                return end()
+            if "you are the advisor" in lower:
+                say(session, (lambda objecting: "## Verdict\n" + ("revise" if objecting else "proceed") + "\n\n## Findings\n" + ("- [blocking] Accented letters are not handled.\n" if objecting else "- [optional] Consider a shorter greeting.\n") + "\n## Summary\nRead the workspace as a consultation; nothing was changed.\n")("strip hyphens" in lower and not os.path.exists(os.path.join(info["cwd"], "accents.txt"))))
+                return end()
             info["said"] = info.get("said", "") + "\n" + lower
             said = info["said"]
             status = "revise" if "strip hyphens" in said and "accent" not in said else "proceed"
@@ -330,6 +336,42 @@ def run_prompt(request, session, text):
         # Work whose tests are run before its last file is written: the
         # first turn of it, being sent back to run them again, and the
         # second iteration of a loop on it.
+        if "# mission:" in lower:
+            def mwrite(name, content):
+                target = os.path.join(info["cwd"], name)
+                call = "call_" + uuid.uuid4().hex[:8]
+                diff = [{"type": "diff", "path": target, "oldText": "", "newText": content}]
+                update(session, sessionUpdate="tool_call", toolCallId=call, title="Write " + name, kind="edit",
+                       status="pending", locations=[{"path": target}], content=diff,
+                       rawInput={"file_path": target, "content": content})
+                with open(target, "w") as handle:
+                    handle.write(content)
+                update(session, sessionUpdate="tool_call_update", toolCallId=call, status="completed", content=diff)
+
+            def mtests():
+                call = "call_" + uuid.uuid4().hex[:8]
+                update(session, sessionUpdate="tool_call", toolCallId=call, title="sh guest-tests.sh", kind="execute",
+                       status="pending", rawInput={"command": "sh guest-tests.sh"})
+                update(session, sessionUpdate="tool_call_update", toolCallId=call, status="completed",
+                       content=text_content("guest tests: 3 passed"))
+
+            if "carry out engineering lead decision" in lower:
+                mwrite("accents.txt", "accents folded\n")
+                mtests()
+                say(session, "Folded accents before slugging as the Engineering Lead directed. <promise>COMPLETE</promise>")
+            elif "address the advisor's review" in lower:
+                mwrite("slug.txt", "slug\n")
+                mtests()
+                say(session, "Revised the slug routine; the tests pass. <promise>COMPLETE</promise>")
+            elif "begin the assignment" in lower:
+                mwrite("hello.txt", "hello\n")
+                mtests()
+                say(session, "Wrote hello.txt and ran the guest tests; finishing next turn.")
+            else:
+                mtests()
+                say(session, "Nothing is left to do. <promise>COMPLETE</promise>")
+            return end()
+
         if "run it again" in lower or "guest tests" in lower:
             def write(name, content):
                 target = os.path.join(info["cwd"], name)
