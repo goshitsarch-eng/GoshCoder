@@ -9337,3 +9337,77 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }
+
+// ---------------------------------------------------------------------------
+// GoshCoder 3.0: one question to one model
+
+/// Which seat a 3.0 question is asked from. Both are read-only; the
+/// Engineering Lead seat uses the arbitrator preflight, which refuses providers
+/// that cannot be held to reading.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AskRole {
+    Advisor,
+    Lead,
+}
+
+/// What one question returned.
+#[derive(Clone, Debug)]
+pub struct AskReply {
+    pub text: String,
+    pub usage: llm::Usage,
+    pub duration: Duration,
+    pub attempts: u32,
+    pub target: AdvisorRef,
+    pub model_name: String,
+    pub mechanism: AuthMechanism,
+    pub billing: Billing,
+    pub truncated: bool,
+    pub notes: Vec<String>,
+}
+
+impl Service {
+    /// Sends one system prompt and one user message to `target`, with no
+    /// tools, and returns the text. Retries and fallbacks are the caller's:
+    /// the 3.0 controller decides them from the failure class.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ask(
+        &self,
+        target: &AdvisorRef,
+        role: AskRole,
+        system_prompt: &str,
+        user_message: &str,
+        response_tokens: u32,
+        timeout: Duration,
+        session_id: &str,
+        cancellation: &agent::CancellationToken,
+        progress: &dyn Fn(String),
+    ) -> Result<AskReply, Failure> {
+        let turns = [Turn::User(user_message)];
+        let request = AdvisoryRequest {
+            role: match role {
+                AskRole::Advisor => ConsultRole::Advisor,
+                AskRole::Lead => ConsultRole::Arbitrator,
+            },
+            system_prompt,
+            turns: &turns,
+            response_tokens,
+            timeout,
+            retries: 0,
+            retry_on_timeout: false,
+            session_id,
+        };
+        let reply = self.send(target, &request, cancellation, progress)?;
+        Ok(AskReply {
+            text: reply.text,
+            usage: reply.usage,
+            duration: reply.duration,
+            attempts: reply.attempts,
+            target: reply.target,
+            model_name: reply.model_name,
+            mechanism: reply.mechanism,
+            billing: reply.billing,
+            truncated: reply.truncated,
+            notes: reply.notes,
+        })
+    }
+}
