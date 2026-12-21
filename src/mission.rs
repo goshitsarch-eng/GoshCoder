@@ -1039,10 +1039,11 @@ pub struct Accounting {
 
 impl Accounting {
     pub fn total_metered_usd(&self) -> f64 {
+        // Folded from +0.0: `Iterator::sum` on floats starts from -0.0 and
+        // would print an empty ledger as "$-0.0000".
         self.roles
             .values()
-            .map(|usage| usage.metered_cost_usd)
-            .sum()
+            .fold(0.0, |total, usage| total + usage.metered_cost_usd)
     }
 
     pub fn total_calls(&self) -> u64 {
@@ -1483,6 +1484,14 @@ pub fn fingerprint(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_empty_ledger_totals_a_positive_zero() {
+        let total = crate::mission::Accounting::default().total_metered_usd();
+        assert_eq!(total, 0.0);
+        assert!(total.is_sign_positive());
+        assert_eq!(format!("${total:.4}"), "$0.0000");
+    }
+
     use super::*;
 
     #[test]

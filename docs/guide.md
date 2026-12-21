@@ -69,6 +69,10 @@ goshcoder setup --project
 goshcoder setup --edit
 ```
 
+![Team setup wizard, step 1 of 9: the Coder, with its model, reasoning effort and metered-charge setting](screenshots/wizard-step1-coder.png)
+
+![The model picker over installed coding agents and configured providers, with billing shown per model](screenshots/wizard-model-picker.png)
+
 Basic mode shows the decisions every team needs. Advanced mode adds the per-role limits and the bounds on autonomous behavior that rarely change. `--project` edits `.goshcoder/team.json` inside a trusted repository, which may set roles and preferences but never widens budgets, Git permissions, or billing authorization. `--edit` opens on the review step of an existing configuration. `/setup` and `/settings` open the same wizard from an interactive session.
 
 The nine steps are:

@@ -322,3 +322,61 @@ development; a sanitized copy is the fixture.
    tests; live three-model acceptance; unattended workload; metrics.
 
 Each step is verified before the next is integrated.
+
+## Implementation status and measurements
+
+Implemented on branch `goshcoder-3.0` in three commits: the engine core
+(`169bf43`), the runtime wiring, CLI, migration and end-to-end test
+(`ae44d08`), and the removal of the 2.x engine with the wizard, sidebar and
+Git commands (`a0c8b23`, followed by a small Windows build fix). The
+measurements below compare the 2.4.3 tree (`631603d`) with the release
+candidate.
+
+| Measure | 2.4.3 | 3.0.0 | Method |
+| --- | --- | --- | --- |
+| Rust source lines (`src/*.rs`) | 440,618 | 245,126 | `cat src/*.rs \| wc -l` |
+| Modules | 79 | 80 | files in `src/` |
+| AI roles | 8 (executor, advisor, arbitrator, decision engine, summarizer, specialist, auditor, hardening executor) | 3 | role enums |
+| Lifecycle phases | 16 (plus an 11-state stage machine) | 9 | phase enums |
+| Configuration fields | 277 (`auto.json` v2) | 58 (`team.json` v3) | `pub` fields of the settings types |
+| Shared-state fields in the engine runtime | 50 `Mutex` fields | 12 | `grep -c "Mutex<"` on the runtime module |
+| Persisted file families for unattended work | 10 | 3 (record, journal, lock) plus `team.json` | store modules |
+| Top-level CLI commands | 29 | 25 | dispatch arms |
+| Integration test suites | 12 | 4 | `tests/*.rs` |
+| Unit tests | 1,621 | 1,246 | `#[test]` count |
+
+The GoshDOS production state, sanitized and migrated on an isolated copy,
+went from a 763,384-byte 2.4.x state file to a 44,752-byte mission record;
+the 767-kilobyte journal keeps the complete legacy state as its first event.
+
+### Decisions taken during implementation
+
+- **Version string.** The manifest carries `3.0.0`, not `3.0.0-rc.1`: the
+  version-format test and the installers assume a plain `x.y.z`, and the
+  release-candidate status is a documentation statement. Nothing is tagged
+  or published.
+- **Interactive advisor and missions.** The interactive advisor in
+  `advisor.json` still exists for ordinary sessions. During a mission it is
+  told, through a probe installed by the runtime, that the engine owns the
+  Coder's turns, so it never reviews or pauses them. The mission's Advisor
+  and Lead are configured only in `team.json`.
+- **Provider failure classification and roadmap parsing** were kept from
+  2.4.x as pure functions in their own modules (`provider_failure.rs`,
+  `roadmap.rs`); everything around them (failover teams, scope digests) was
+  removed.
+- **Cross-process configuration edits** use one OS file lock
+  (`file_lock.rs`) in place of the five-rank lock hierarchy.
+- **Windows pipe handling.** The Windows-only `PeekNamedPipe` EOF classifier
+  is now `#[cfg(windows)]`; it had been visible on Linux only through a
+  test-cfg alias whose tests were removed with the old engine.
+- **Dead code removed, not silenced.** Every item the compiler reported as
+  unused after the removal was deleted rather than allowed, including test
+  helpers and the agent bridge's audit read-only plumbing.
+
+### What remains outside the engine
+
+The agent bridge, provider adapters, catalog, sessions, planner, Ralph
+loops, MCP, gateways and the interactive advisor are unchanged in substance.
+The `advisor_runtime` module lost its profile overrides, lifecycle phase,
+accounting journal, audit approvals, hardening gates and standoff-resume
+paths (2,390 lines) but keeps its interactive gates, tracker and arbitration.

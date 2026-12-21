@@ -116,7 +116,12 @@ The mission's budget is the one the human set: an optional total metered spend
 and optional per-role call and spend limits. Subscription and coding-agent
 logins are never metered, and a role may not incur metered charges unless its
 `meteredAllowed` is true. The Lead cannot raise budgets. Reaching a budget
-pauses the mission safely and reports it.
+pauses the mission safely and reports it. A `maxSpendUsd` of `0` authorizes
+no metered spending: a model marked `meteredAllowed` is refused (its role
+moves to an unmetered fallback when one is configured, otherwise the mission
+asks you), while a team on subscriptions or coding-agent logins runs under it
+without a limit. No `maxSpendUsd` at all means no metered limit; the
+validator warns when a role may incur charges without one.
 
 Bounds on autonomous behavior (Coder turns per assignment, idle turns,
 verification failures, identical recovery attempts, dispatch retries) are
@@ -137,6 +142,12 @@ Run the wizard:
 ```sh
 goshcoder setup
 ```
+
+![Step 4 of 9: mission authorization with the scope policy, roadmap files, workspace boundaries and exclusions](screenshots/wizard-step4-authorization.png)
+
+![Step 7 of 9: review and audits, with the managed verification command](screenshots/wizard-step7-review-audits.png)
+
+![Step 9 of 9: review and save, showing the three roles, the validation result and the destination file](screenshots/wizard-step9-review.png)
 
 Its nine steps are the Coder, the Advisor, the Engineering Lead, mission
 authorization, budgets, Git permissions, review and audits, fallbacks, and

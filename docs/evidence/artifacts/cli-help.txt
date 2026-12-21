@@ -1,98 +1,95 @@
-GoshCoder CLI verification, 2026-12-19
-Binary: target/debug/goshcoder.exe (cargo build --locked --bin goshcoder)
+GoshCoder CLI verification, 2026-12-21
+Binary: goshcoder.exe 3.0.0 release candidate, cross-compiled from branch goshcoder-3.0 with cargo zigbuild --release --locked --target x86_64-pc-windows-gnu, run on native Windows 11 with an isolated GOSHCODER_AGENT_DIR
 
-===== goshcoder version =====
-goshcoder 2.4.1
+$ goshcoder help
+GoshCoder - a Rust coding agent
 
-===== goshcoder setup --help =====
-Usage: goshcoder setup [flags]
+Usage:
+  goshcoder                         Start fullscreen interactive chat
+  goshcoder [chat flags]            Start chat without typing the subcommand
+  goshcoder run [flags] <prompt>    Run a single prompt
+  goshcoder chat [flags]            Interactive session (slash commands, /help)
+  goshcoder providers                List providers and credential status
+  goshcoder models [provider]        List available models
+  goshcoder auth <subcommand>        Manage credentials
+  goshcoder omni <subcommand>        Manage an OmniRoute gateway
+  goshcoder aperture <subcommand>    Manage Tailscale Aperture
+  goshcoder ralph <subcommand>       Manage Ralph loops
+  goshcoder mission <subcommand>     Start, inspect and operate the three-model engineering mission
+  goshcoder setup [flags]            Interactive nine-step team setup wizard
+  goshcoder git <subcommand>         Deterministic Git checkpointing and verified publication
+  goshcoder sessions [subcommand]    List, inspect, export, import, or remove sessions
+  goshcoder prompts <subcommand>     Manage prompt templates
+  goshcoder trust [off|status] [dir] Load a workspace's own SYSTEM.md, prompts, skills
+  goshcoder mcp <subcommand>         List, add, or remove your MCP servers
+  goshcoder version                  Print the version
 
-Interactive 10-stage configuration wizard for GoshCoder engineering teams,
-providers, Auto Mode, Git automation, provider failover, and budgets.
+`run` and `chat` speak `openai-completions`, `openai-responses`,
+`azure-openai-responses`, `anthropic-messages`, `google-generative-ai`,
+`google-vertex`, `mistral-conversations`, `bedrock-converse-stream`, and the
+OmniRoute prompt-tools adapter, each with an API key. Gateways:
+`omni setup` or OMNIROUTE_URL for OmniRoute, `aperture onboarding` for
+Tailscale Aperture. They also run a coding agent you have installed and
+signed in to (Claude Code, Codex, GitHub Copilot CLI, Grok Build, Kimi Code
+CLI, Mistral Vibe, OpenCode, Devin, Antigravity, Kiro, Muse Code):
+`goshcoder providers` shows which, and `-m claude-code/default` uses one.
+Type /help inside chat for the slash commands.
 
-Flags:
-  --advanced        Show all advanced TAIE, audit, Git, failover, and budget settings
-  --project         Edit project-scoped configuration (<repo>/.goshcoder/auto.json)
-  --edit            Jump straight into editing existing engineering team profiles
-  -C <dir>          Workspace directory to inspect for Git & project settings
+$ goshcoder mission
+Usage: goshcoder mission <subcommand> [options]
 
-===== goshcoder config --help =====
-Usage: goshcoder config <subcommand> [options]
+  status                         Team, mission phase, assignment, progress, findings, accounting
+  run [--max-turns <n>]          Drive the mission headlessly until it ends, pauses or needs the human
+  start (--objective <text> | --objective-file <path>) [--roadmap <path>]... [--policy <policy>]
+        [--exclude <text>]... [--git manual|local-checkpoints|verified-publish] [--budget <usd>]
+        [--title <text>] [--notes <file>]
+                                 Start a mission; the next `goshcoder` session in this workspace runs it
+  pause [note]                   Hold the mission; in-flight work stops, nothing is lost
+  resume                         Continue a paused mission
+  abandon [note]                 End the mission without completing it
+  decide <request-id> <approve|deny|direct|abandon> [--note <text>]
+                                 Answer an outstanding human request
+  archive                        Move a finished mission to the archive
+  log [count]                    Show the most recent journal events
+  team                           Show the configured Coder, Advisor and Engineering Lead
+  migrate [--apply] [--force] [--legacy-state <file>]
+                                 Preview (or apply) the migration from 2.3.x/2.4.x configuration and state
 
-  validate [--json]              Validate merged global + project configuration
-  export [--scope <scope>] [--profile <name>] [path]
-                                 Export a secret-free portable configuration bundle
-                                 (scopes: global, project, team, preset, profile)
-  import <path> [--project] [--dry-run] [--yes]
-                                 Validate, preview diff, and import a portable bundle
-                                 (never silently authorizes billing or Git destinations)
-  backups [--project]            List recoverable atomic configuration backups
-  rollback <backup-path> [--project] [--yes]
-                                 Roll back configuration from a saved backup
+Policies: strict-task-scope, approved-roadmap-progression,
+approved-roadmap-with-bounded-improvements, ask-before-material-expansion.
 
-===== goshcoder git --help =====
+$ goshcoder git help
 Usage: goshcoder git <subcommand> [options]
 
   status                         Show Git automation mode, authorization, checkpoints, and publication
   checkpoint [message] [--allow-unverified]
                                  Create a deterministic local checkpoint for agent-owned changes
   publish [--dry-run]            Publish verified commits to the explicitly authorized remote
-  authorize --remote <name> --branch <branch> [--project] [--allow-hardening-ff] [--local-only]
+  authorize --remote <name> --branch <branch> [--project] [--local-only]
                                  Explicitly authorize this repository/remote/branch for automation
   revoke [--project]             Revoke automated remote publication for this repository
 
-===== goshcoder failover --help =====
-Usage: goshcoder failover <subcommand> [options]
+$ goshcoder setup --help
+Usage: goshcoder setup [flags]
 
-  status                         Show failover strategy, temporary team, and provider availability
-  test [role] [class]            Simulate provider failure (non-mutating) and preview failover plan
-                                 (roles: executor, advisor, arbitrator, summarizer, jev)
-                                 (classes: exhaustion, rate-limit, outage, auth-expired, budget)
-  approve                        Approve a pending recommendation-with-approval replacement team
-  restore                        Safely restore the original configured engineering team
+Interactive nine-step team wizard: Coder, Advisor, Engineering Lead, mission
+authorization, budgets, Git permissions, review and audits, fallbacks, and
+review and save. Writes team.json.
 
-===== goshcoder scope --help =====
-Usage: goshcoder scope <subcommand> [options]
+Flags:
+  --advanced        Show the bounds and per-role limits that rarely change
+  --project         Edit the trusted project's team.json (<repo>/.goshcoder/team.json)
+  --edit            Open on the review step of the existing configuration
+  -C <dir>          Workspace directory to inspect for Git and project settings
 
-  status [--json]                Show authorized mission scope, roadmap integrity, and pending decisions
-  authorize [--roadmap <path>]... [--policy <policy>] [--objective <text>]... [--phase <title>]... [--exclude <text>]...
-                                 Explicitly authorize a mission roadmap and pin document digests
-  decide <approve-action|approve-phase|approve-roadmap|reject|pause> [--note <text>]
-                                 Persist an explicit user decision on a pending scope clarification
-  policy <strict-task-scope|approved-roadmap-progression|approved-roadmap-with-bounded-improvements|ask-before-material-expansion>
-                                 Update mission scope autonomy policy for this workspace
+$ goshcoder ralph
+goshcoder.exe : error: usage: ralph start|list|status|resume|stop|complete|archive|delete
+At line:1 char:802
++ ... lp"), @("ralph"), @("version"))) { $text = (& $exe @args 2>&1 | Out-S ...
++                                                 ~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (error: usage: r...|archive|delete:String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
 
-===== goshcoder auto --help =====
-Usage: goshcoder auto <subcommand>
-
-  status                       Show Auto Mode state, active profile, and budgets
-  on | assisted | full | off   Switch operating mode (Manual is default)
-  profiles [list|add|rm|export|import ...]
-                               Manage reusable engineering profiles (--thinking,
-                               --advisor-thinking, --arbitrator-thinking,
-                               --advisor-fallback, --allow-arbitrator-substitute)
-  rubric [list|add|rm ...]     Inspect or edit classification rubrics
-  audit [status|recover|submit <file.json>]
-                               Inspect audit status, recover 2.3.1 audit state,
-                               or submit a validated structured audit result
-  test [prompt]                Test Jev & summarizer connectivity, or dry-run a prompt
-  shadow [max-prompts]         Shadow-evaluate recent session prompts (no mutations)
-  history [count]              Show recent Auto Mode decision history
-  explain [id]                 Explain a recorded orchestration decision
-  pause [reason] | resume      Pause or resume automatic transitions
-  override <p|phase:X|clear>   Pin explicit profile/phase override over Jev
-  set <key> <value>            Set a global Auto Mode setting
-  unset <key>                  Remove a global Auto Mode setting
-  reset [state|config]         Reset workspace lifecycle state or global config
-
-===== goshcoder ralph --help =====
-Usage: goshcoder ralph <subcommand>
-
-  start <name> <task>  Start a loop; the next chat session here picks it up
-  list [--archived]    Loops in this workspace
-  status [name]        Progress of a loop (the active one without a name)
-  resume <name>        Resume a paused loop at its next iteration
-  stop [name]          Pause a loop (alias: pause)
-  complete [name]      Mark a loop finished (alias: finish)
-  archive <name>       Archive a loop that is not active
-  delete <name>        Delete a loop
+$ goshcoder version
+goshcoder 3.0.0

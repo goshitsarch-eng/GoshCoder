@@ -58,6 +58,7 @@ failures recorded in the GoshDOS mission history.
 
 - The interactive advisor (`advisor.json`) leaves mission turns alone: a mission's Coder turns are reviewed by the mission's Advisor. The interactive advisor keeps reviewing the work you do yourself.
 - `goshcoder run` performs one turn; unattended work is a mission.
+- A metered budget of `0` authorizes no metered spending: models marked `meteredAllowed` are refused before dispatch and a team on subscriptions or coding-agent logins runs without a limit. `team.json` tolerates a UTF-8 byte-order mark.
 - Audits are assignments reviewed by the Advisor; corrective work from an audit, a Lead decision, or a failed checkpoint is a temporary assignment that returns to the parent it interrupted.
 - Verification precedes review; a completion claim is never trusted on its own, and a passing verification is bound to the implementation digest it verified.
 - Source size: 440,618 lines across 79 modules in 2.4.3 to 245,126 lines across 80 modules; the Phase 2 commit alone removed 236,829 lines. The engine's lifecycle has 9 phases (16 before), its configuration 58 fields (277 before), and its runtime 12 shared-state fields (50 before).
