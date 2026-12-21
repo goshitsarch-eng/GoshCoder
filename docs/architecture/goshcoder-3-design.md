@@ -326,9 +326,9 @@ Each step is verified before the next is integrated.
 ## Implementation status and measurements
 
 Implemented on branch `goshcoder-3.0` in three commits: the engine core
-(`169bf43`), the runtime wiring, CLI, migration and end-to-end test
-(`ae44d08`), and the removal of the 2.x engine with the wizard, sidebar and
-Git commands (`a0c8b23`, followed by a small Windows build fix). The
+(`909b344`), the runtime wiring, CLI, migration and end-to-end test
+(`9fc8eb9`), and the removal of the 2.x engine with the wizard, sidebar and
+Git commands (`ac2e2f2`, followed by a small Windows build fix). The
 measurements below compare the 2.4.3 tree (`631603d`) with the release
 candidate.
 

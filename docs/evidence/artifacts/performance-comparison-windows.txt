@@ -3,7 +3,7 @@ GoshCoder 3.0.0 release candidate against the installed 2.4.3: native Windows co
 Hardware: AMD Ryzen 5 7430U (6 cores / 12 threads), 15.4 GB RAM, SSD
 OS: Windows 11 Pro 10.0.26300
 Binaries: 2.4.3 = %LOCALAPPDATA%\Programs\goshcoder\goshcoder.exe (installed release, read-only)
-          3.0.0 = goshcoder.exe cross-compiled from branch goshcoder-3.0 at 81331fb with
+          3.0.0 = goshcoder.exe cross-compiled from branch goshcoder-3.0 at 6beda75 with
                   cargo zigbuild --release --locked --target x86_64-pc-windows-gnu (Rust 1.100.1, zig linker)
 Configuration: each binary ran with its own empty, isolated GOSHCODER_AGENT_DIR; no providers configured;
                no network use; the WSL build jobs were finished and the live mission had not started.

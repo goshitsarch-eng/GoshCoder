@@ -11,7 +11,7 @@ state: verified
 subject:
   project: GoshCoder
   version: 3.0.0 (unpublished release candidate) against 2.4.3
-  commit: 81331fb
+  commit: 6beda75
   platform: Windows 11 Pro 10.0.26300, AMD Ryzen 5 7430U, 15.4 GB RAM, SSD
 date: "2026-12-21"
 evidence:
@@ -23,7 +23,7 @@ evidence:
       (medians); start `goshcoder chat -fullscreen=false -no-session` with
       redirected streams and read WorkingSet64 after 8 s; Get-Item for sizes
     date: "2026-12-21"
-    commit: 81331fb
+    commit: 6beda75
     hardware: AMD Ryzen 5 7430U (6 cores, 12 threads), 15.4 GB RAM, SSD
     os: Windows 11 Pro 10.0.26300
     software_version: GoshCoder 3.0.0 release candidate (cross-compiled, x86_64-pc-windows-gnu, Rust 1.100.1) against the installed GoshCoder 2.4.3 (MSVC build)

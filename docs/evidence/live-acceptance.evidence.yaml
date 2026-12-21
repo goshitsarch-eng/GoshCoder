@@ -13,7 +13,7 @@ state: partially-implemented
 subject:
   project: GoshCoder
   version: 3.0.0 (unpublished release candidate)
-  commit: 81331fb
+  commit: 6beda75
   platform: Windows 11 Pro 10.0.26300 (binary cross-compiled with cargo zigbuild)
 date: "2026-12-21"
 evidence:
@@ -25,7 +25,7 @@ evidence:
       Three specific agent versions on one machine. Real model behavior is
       not reproducible; disputes and failures are whatever the models
       produce, not scripted. The first start hit the zero-budget defect
-      fixed in 81331fb and was abandoned; the recorded run started on the
+      fixed in 6beda75 and was abandoned; the recorded run started on the
       fixed binary.
 notes: >-
   The Engineering Lead was not consulted live: no dispute arose and none

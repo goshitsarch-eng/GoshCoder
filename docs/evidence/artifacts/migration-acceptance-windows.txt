@@ -1,6 +1,6 @@
 GoshCoder 3.0.0 release candidate: migration acceptance on a sanitized copy of the GoshDOS production state
 Date: 2026-12-21. Platform: native Windows 11. Binary: goshcoder.exe 3.0.0 cross-built from branch goshcoder-3.0
-(commit 7d26de3 for this run), executed from an isolated copy with GOSHCODER_AGENT_DIR pointing at the fixture.
+(commit 394bcb1 for this run), executed from an isolated copy with GOSHCODER_AGENT_DIR pointing at the fixture.
 
 Fixture (outside the repository and the production agent directory):
   %TEMP%\goshcoder-3-acceptance\agent      copy of ~/.goshcoder/agent without auth.json; advisor account label replaced;

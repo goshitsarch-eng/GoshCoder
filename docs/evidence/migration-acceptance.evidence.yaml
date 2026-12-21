@@ -13,7 +13,7 @@ state: verified
 subject:
   project: GoshCoder
   version: 3.0.0 (unpublished release candidate)
-  commit: 7d26de3
+  commit: 394bcb1
   platform: Windows 11 amd64 (binary cross-compiled with cargo zigbuild)
 date: "2026-12-21"
 evidence:

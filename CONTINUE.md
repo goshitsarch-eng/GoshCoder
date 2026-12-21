@@ -75,7 +75,7 @@ Acceptance at handover (details in the engineering report and
 and native Windows; the live three-agent mission completed two phases with
 verification, review and checkpoints before the host stopped it for memory
 pressure; the eight-hour run was not performed; the complete suite passes,
-ordinary and hermetic, at `4b328ef`.
+ordinary and hermetic, at `c029dc8`.
 
 Next: resume the live mission in the acceptance
 workspace with `goshcoder mission run --max-minutes 510`; the record resumes

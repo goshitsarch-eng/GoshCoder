@@ -1,7 +1,7 @@
 # Live three-model acceptance on native Windows
 
 Date: 2026-12-21. Binary: GoshCoder 3.0.0 release candidate, cross-compiled
-from branch `goshcoder-3.0` (81331fb) with `cargo zigbuild --release
+from branch `goshcoder-3.0` (6beda75) with `cargo zigbuild --release
 --locked --target x86_64-pc-windows-gnu`, run on Windows 11 Pro 10.0.26300.
 
 ## Setup
@@ -28,7 +28,7 @@ The first `mission start … --budget 0` paused at once with human request #2
 "Budget exhausted: the authorized metered budget of $0.00 is spent
 ($-0.0000 recorded)". Two defects: a zero limit with nothing spent was read
 as exhausted, and the empty ledger printed as negative zero. Fixed in
-81331fb (controller rule, runtime refusal of metered models at a zero
+6beda75 (controller rule, runtime refusal of metered models at a zero
 budget, positive-zero sum, plus a BOM-tolerant `team.json` loader found by
 the same start). The mission was abandoned and archived; the run below
 started on the fixed binary.

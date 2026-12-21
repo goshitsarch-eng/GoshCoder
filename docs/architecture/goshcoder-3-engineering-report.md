@@ -90,12 +90,12 @@ All on Linux (WSL 2, Rust 1.100.1); records in `docs/evidence/`.
 
 | Check | Result |
 | --- | --- |
-| `cargo test --locked --all-targets` at the Phase 2 tree | 1,241 unit tests passed, 2 failed (a version-format test and a lock-count bound; both fixed in `a0c8b23` and passing alone); integration suites 30 + 25 + 2 + 3 passed |
-| `cargo clippy --locked --all-targets -- -D warnings` | clean at `a0c8b23`, `7d26de3`, `81331fb` and `4b328ef` |
+| `cargo test --locked --all-targets` at the Phase 2 tree | 1,241 unit tests passed, 2 failed (a version-format test and a lock-count bound; both fixed in `ac2e2f2` and passing alone); integration suites 30 + 25 + 2 + 3 passed |
+| `cargo clippy --locked --all-targets -- -D warnings` | clean at `ac2e2f2`, `394bcb1`, `6beda75` and `c029dc8` |
 | `cargo fmt --all -- --check`, `cargo audit` | clean; audit reports no vulnerabilities and three allowed yanked-crate warnings inherited from 2.4.3 |
-| After `81331fb` | 37 unit tests of the changed modules and the mission_e2e suite passed |
-| All suites at `4b328ef`, ordinary and hermetic | 1,247 unit tests passed in each pass; integration suites 30 + 25 + 2 + 3 passed in each pass |
-| Known sensitivity | two timing-dependent tests failed when four suites ran at once and passed 5 of 5 alone; see `docs/evidence/artifacts/cargo-test-linux-4b328ef.txt` |
+| After `6beda75` | 37 unit tests of the changed modules and the mission_e2e suite passed |
+| All suites at `c029dc8`, ordinary and hermetic | 1,247 unit tests passed in each pass; integration suites 30 + 25 + 2 + 3 passed in each pass |
+| Known sensitivity | two timing-dependent tests failed when four suites ran at once and passed 5 of 5 alone; see `docs/evidence/artifacts/cargo-test-linux-c029dc8.txt` |
 
 `tests/mission_e2e.rs` runs the real binary against the stand-in agents in
 `tests/agents/programs/` and exercises: Coder completion claim, Advisor
@@ -145,7 +145,7 @@ roadmap, managed verification through the workspace's test suite.
 
 The first `mission start` exposed a defect: a $0 budget with nothing spent
 was treated as exhausted and the mission asked the human at once (fixed in
-`81331fb`). On the fixed binary, `goshcoder mission run` ran headlessly for
+`6beda75`). On the fixed binary, `goshcoder mission run` ran headlessly for
 about 28 minutes before the host stopped it for memory pressure. In that
 time the Coder implemented phases 1 and 2; each claim was verified by the
 managed command, reviewed by the Advisor (proceed, four non-blocking
@@ -220,7 +220,7 @@ compared.
   `mission status` counting a roadmap phase complete as soon as the Coder
   emitted `<phase-complete>`, before verification and review. The fix
   (record the marker on the assignment; move the roadmap when that
-  assignment finishes) is committed in `4b328ef` with a controller test.
+  assignment finishes) is committed in `c029dc8` with a controller test.
 
 ## 6. Not verified, and why
 

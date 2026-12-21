@@ -2,7 +2,7 @@ schema_version: "1"
 id: goshcoder-cargo-tests-2026-12-21
 claim: >-
   On Linux (WSL 2, Rust 1.100.1) the 3.0.0 release candidate at commit
-  4b328ef passes 1,247 unit tests and all four integration suites
+  c029dc8 passes 1,247 unit tests and all four integration suites
   (aperture_core 30, driven_agents 25, mcp_servers 2, mission_e2e 3), both
   ordinary and with the hermeticity probe variables set, and clippy with
   warnings denied and rustfmt are clean.
@@ -10,12 +10,12 @@ state: verified
 subject:
   project: GoshCoder
   version: 3.0.0 (unpublished release candidate)
-  commit: 4b328ef
+  commit: c029dc8
   platform: Linux x86_64 (WSL 2 on Windows 11)
 date: "2026-12-21"
 evidence:
   - type: test
-    path: artifacts/cargo-test-linux-4b328ef.txt
+    path: artifacts/cargo-test-linux-c029dc8.txt
     command: cargo test --locked, run per suite, ordinary and hermetic
     result: 1247-unit-passed-0-failed; integration 60 passed; both passes
     environment: WSL 2 Ubuntu, Rust 1.100.1, 12 CPUs, 7 GB RAM
@@ -23,7 +23,7 @@ evidence:
       Linux only. Suites were invoked separately. Two timing-dependent tests
       failed when four suites ran concurrently and passed 5 of 5 alone.
   - type: test
-    path: artifacts/cargo-test-linux-a0c8b23.txt
+    path: artifacts/cargo-test-linux-ac2e2f2.txt
     command: cargo test --locked --all-targets
     result: 1241-passed-2-failed-fixed-before-commit; integration suites 60 passed
     environment: WSL 2 Ubuntu, Rust 1.100.1, 12 CPUs, 7 GB RAM
@@ -33,7 +33,7 @@ evidence:
       not available; the Windows binary is cross-compiled and was exercised
       through the acceptance runs, not through cargo test.
   - type: test
-    path: artifacts/cargo-test-linux-81331fb-targeted.txt
+    path: artifacts/cargo-test-linux-6beda75-targeted.txt
     command: >-
       cargo clippy --locked --all-targets -- -D warnings;
       cargo test --locked --bin goshcoder -- orchestrator::tests:: mission::tests:: team::tests:: mission_cli:: migration::;
@@ -53,4 +53,4 @@ history:
   - from: verified
     to: verified
     date: "2026-12-21"
-    reason: Re-recorded for the 3.0.0 release candidate on Linux; the complete rerun at 4b328ef passed.
+    reason: Re-recorded for the 3.0.0 release candidate on Linux; the complete rerun at c029dc8 passed.

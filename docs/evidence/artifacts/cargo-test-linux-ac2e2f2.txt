@@ -1,14 +1,14 @@
 GoshCoder 3.0.0 release candidate: full test run on Linux, 2026-12-21
-Tree: the Phase 2 working tree immediately before commit a0c8b23 (manifest still read 3.0.0-rc.1)
+Tree: the Phase 2 working tree immediately before commit ac2e2f2 (manifest still read 3.0.0-rc.1)
 Environment: WSL 2 Ubuntu on Windows 11, Rust 1.100.1, 12 CPUs, 7 GB RAM, CARGO_TARGET_DIR outside the checkout
 Command: cargo test --locked --all-targets
 
 unittests src/main.rs
 test result: FAILED. 1241 passed; 2 failed; 3 ignored; 0 measured; 0 filtered out; finished in 9.15s
   failed: advisor_runtime::tests::r31_p0_02b_reentrant_catalog_env_lookup_during_advisor_reconfig_never_deadlocks
-          (asserted at least 5 catalog lookups; the removed profile transitions made 3 the correct bound; fixed in a0c8b23, passes)
+          (asserted at least 5 catalog lookups; the removed profile transitions made 3 the correct bound; fixed in ac2e2f2, passes)
   failed: tests::help_and_version_are_non_interactive
-          (requires a plain x.y.z version; the manifest was changed from 3.0.0-rc.1 to 3.0.0 in a0c8b23, passes)
+          (requires a plain x.y.z version; the manifest was changed from 3.0.0-rc.1 to 3.0.0 in ac2e2f2, passes)
 tests/aperture_core.rs
 test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
 tests/driven_agents.rs
@@ -18,9 +18,9 @@ test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 tests/mission_e2e.rs
 test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.69s
 
-Also at a0c8b23: cargo clippy --locked --all-targets -- -D warnings: clean. cargo fmt --all -- --check: clean.
+Also at ac2e2f2: cargo clippy --locked --all-targets -- -D warnings: clean. cargo fmt --all -- --check: clean.
 cargo audit: no vulnerabilities; 3 allowed warnings (yanked serde 1.0.229 and serde_derive 1.0.229, inherited from the 2.4.3 lockfile).
 
-Not repeated: a complete rerun of this command after the two follow-up commits (7d26de3, 81331fb) was
+Not repeated: a complete rerun of this command after the two follow-up commits (394bcb1, 6beda75) was
 stopped by the host while the system was low on memory and has not been run again. See
-cargo-test-linux-81331fb-targeted.txt for what was run after the final code commit.
+cargo-test-linux-6beda75-targeted.txt for what was run after the final code commit.
