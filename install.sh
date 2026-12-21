@@ -243,7 +243,8 @@ install_from_source() {
 
 	info "compiling (this takes a minute)"
 	ver=$(cd "$srcdir" && git describe --tags --exact-match --match 'v*' 2>/dev/null ||
-		printf '2.4.2-dev+%s' "$(cd "$srcdir" && git rev-parse --short HEAD 2>/dev/null || echo unknown)")
+		printf '%s-dev+%s' "$(sed -n 's/^version = "\(.*\)"/\1/p' "$srcdir/Cargo.toml" | head -n 1)" \
+			"$(cd "$srcdir" && git rev-parse --short HEAD 2>/dev/null || echo unknown)")
 	if ! ( cd "$srcdir" && CARGO_TARGET_DIR="$TMPDIR_CREATED/cargo-target" \
 		GOSHCODER_VERSION="$ver" cargo build --release --locked --bin "$BINARY" ); then
 		die "build failed; rustup installs the toolchain rust-toolchain.toml pins on first use"

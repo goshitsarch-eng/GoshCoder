@@ -328,7 +328,7 @@ impl Workspace {
     /// Builds the `edit` tool.
     pub fn edit_tool(&self) -> agent::Tool {
         let workspace = self.clone();
-        agent::Tool::new(
+        let mut tool = agent::Tool::new(
             "edit",
             "Edit",
             // pi's schema and wording (`core/tools/edit.ts`). The legacy
@@ -373,7 +373,9 @@ impl Workspace {
                     })
                     .map_err(|error| error.to_string())
             },
-        )
+        );
+        tool.prepare_arguments = Some(std::sync::Arc::new(prepare_edit_arguments));
+        tool
     }
 
     /// Builds the legacy `list` alias. It is not included in [`Self::all`];
@@ -598,6 +600,7 @@ impl Workspace {
         // permissions from ONE opened file handle (or represent expected absence explicitly so
         // `write_file_atomic` uses atomic `create_new(true)` instead of overwriting an externally
         // created file!).
+        self.check_mutation_target(&relative, &abs_path)?;
         let target_snap = read_single_handle_pre_mutation(&abs_path, None)?;
         let pre_existed = target_snap.existed();
         let pre_fingerprint = target_snap.pre_fingerprint().to_owned();
@@ -642,6 +645,7 @@ impl Workspace {
         let display = self.display(&relative);
         let _mutation = FILE_MUTATIONS.acquire(self.mutation_key(&relative), cancellation)?;
         let abs_path = self.root.join(&relative);
+        self.check_mutation_target(&relative, &abs_path)?;
         // R8-16 + R9-12: Read BOTH pre-edit content/fingerprint, inode identity, AND inherited
         // permissions from ONE opened File handle so concurrent replacements/chmod races fail closed!
         let (bytes, target_snap) =
@@ -770,6 +774,7 @@ impl Workspace {
         let mut matches = 0usize;
         let mut limit_reached = false;
         let mut skipped_large = 0usize;
+        let mut skipped_hard = 0usize;
         let candidate_notice = candidate_truncation_notice(candidates.truncated);
         'files: for candidate in candidates.files {
             check_cancelled(cancellation)?;
@@ -819,8 +824,16 @@ impl Workspace {
                 if index % 256 == 0 {
                     check_cancelled(cancellation)?;
                 }
-                if !expression.is_match(line, cancellation)? {
-                    continue;
+                match expression.is_match(line, cancellation) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    // One line too long to search (a minified bundle) does
+                    // not lose what the other files have.
+                    Err(_) => {
+                        check_cancelled(cancellation)?;
+                        skipped_hard += 1;
+                        continue 'files;
+                    }
                 }
                 if matches >= match_limit {
                     // Only another match proves the limit cut results off.
@@ -862,6 +875,11 @@ impl Workspace {
             notices.push(format!(
                 "{skipped_large} file(s) over {} were not searched; use bash (rg or grep) for them",
                 format_size(MAX_SEARCH_FILE_BYTES)
+            ));
+        }
+        if skipped_hard > 0 {
+            notices.push(format!(
+                "{skipped_hard} file(s) have a line too long for this pattern and were not searched to the end; use bash (rg or grep) for them"
             ));
         }
         let notice = if notices.is_empty() {
@@ -1064,22 +1082,29 @@ impl Workspace {
         let path = Path::new(requested);
         let relative = if path.is_absolute() {
             // Canonicalize an existing absolute path first so `root/link`
-            // cannot disguise an outside target. For a new path, lexical
-            // prefix validation is followed by checked parent creation.
-            if let Ok(canonical) = canonicalize(path) {
-                canonical
-                    .strip_prefix(&self.root)
-                    .map_err(|_| {
-                        ToolError::new(format!("path {requested} is outside the workspace"))
-                    })?
-                    .to_path_buf()
-            } else {
-                path.strip_prefix(&self.root)
-                    .map_err(|_| {
-                        ToolError::new(format!("path {requested} is outside the workspace"))
-                    })?
-                    .to_path_buf()
-            }
+            // cannot disguise an outside target. A new path is resolved as
+            // far as it exists: the root is canonical, and the directory a
+            // model was told it works in may be written another way.
+            let outside = || ToolError::new(format!("path {requested} is outside the workspace"));
+            let mut existing = path;
+            let mut missing = Vec::new();
+            let canonical = loop {
+                if let Ok(canonical) = canonicalize(existing) {
+                    break canonical;
+                }
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Err(outside());
+                };
+                missing.push(name);
+                existing = parent;
+            };
+            missing
+                .iter()
+                .rev()
+                .fold(canonical, |path, name| path.join(name))
+                .strip_prefix(&self.root)
+                .map_err(|_| outside())?
+                .to_path_buf()
         } else {
             path.to_path_buf()
         };
@@ -1088,6 +1113,23 @@ impl Workspace {
                 "path {requested} is outside the workspace: {error}"
             ))
         })
+    }
+
+    /// Refuses, before it is opened, a target that is reached through a
+    /// symlink or is not a file: what a link outside points at is not read,
+    /// and opening a pipe would wait for its other end.
+    fn check_mutation_target(&self, relative: &Path, absolute: &Path) -> Result<()> {
+        let Ok(metadata) = fs::symlink_metadata(absolute) else {
+            return Ok(());
+        };
+        self.existing_path(relative)?;
+        if !metadata.is_file() {
+            return Err(ToolError::new(format!(
+                "{} is not a regular file",
+                self.display(relative)
+            )));
+        }
+        Ok(())
     }
 
     /// Checks an existing path and rejects every symlinked component.
@@ -1509,7 +1551,10 @@ impl Workspace {
                                 if matches!(
                                     error.kind(),
                                     io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied
-                                ) =>
+                                ) || (cfg!(windows)
+                                    // ERROR_INVALID_FUNCTION and
+                                    // ERROR_NOT_SUPPORTED: exFAT, FAT32.
+                                    && matches!(error.raw_os_error(), Some(1 | 50))) =>
                             {
                                 // R10-12 (Round 18): Exotic filesystem without hard-link support:
                                 // re-verify staged handle identity AND exact `expected_staged_fp`
@@ -1619,6 +1664,15 @@ impl Workspace {
                 pre_fingerprint,
                 identity,
             } => {
+                // Windows replaces no read-only file, and the copy staged for
+                // it would be read-only as well and stay behind.
+                #[cfg(windows)]
+                if permissions.readonly() {
+                    return Err(ToolError::new(format!(
+                        "{} is read-only",
+                        destination.display()
+                    )));
+                }
                 for attempt in 0..32_u32 {
                     // R24-P1-11: On Unix, stage `Present` replacements inside an exclusively
                     // created `0o700` per-operation staging directory so happy-path `RENAME_EXCHANGE`
@@ -1885,11 +1939,11 @@ impl Workspace {
             if entry.is_empty() {
                 continue;
             }
-            let entry = std::str::from_utf8(entry).map_err(|_| {
-                ToolError::new(
-                    "git returned a non-UTF-8 candidate path, which this text tool cannot display",
-                )
-            })?;
+            // A name this text tool cannot show is left out, as in a
+            // directory without git.
+            let Ok(entry) = std::str::from_utf8(entry) else {
+                continue;
+            };
             let relative = normalize_relative(Path::new(entry))
                 .map_err(|_| ToolError::new("git returned an unsafe candidate path"))?;
             if relative == Path::new(".") {
@@ -1916,6 +1970,8 @@ impl Workspace {
             files.push(relative);
         }
         files.sort();
+        // A file in conflict is in the index once for each side.
+        files.dedup();
         Ok(Some(Candidates { files, truncated }))
     }
 
@@ -4418,6 +4474,36 @@ struct AppliedEdits {
     replacements: Vec<TextReplacement>,
 }
 
+/// Puts the other forms [`edit_arguments`] takes into the one the schema
+/// describes, which is what a call is checked against before it runs.
+fn prepare_edit_arguments(mut arguments: BTreeMap<String, Value>) -> BTreeMap<String, Value> {
+    let mut edits = match arguments.get("edits") {
+        Some(Value::String(text)) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Array(items)) => items,
+            Ok(object @ Value::Object(_)) => vec![object],
+            _ => return arguments,
+        },
+        Some(Value::Array(items)) => items.clone(),
+        Some(object @ Value::Object(_)) => vec![object.clone()],
+        Some(Value::Null) | None => Vec::new(),
+        Some(_) => return arguments,
+    };
+    for (old, new) in [("oldText", "newText"), ("old_text", "new_text")] {
+        if arguments.get(old).is_some_and(Value::is_string)
+            && arguments.get(new).is_some_and(Value::is_string)
+        {
+            let old_text = arguments.remove(old);
+            let new_text = arguments.remove(new);
+            edits.push(json!({ "oldText": old_text, "newText": new_text }));
+            break;
+        }
+    }
+    if !edits.is_empty() {
+        arguments.insert("edits".to_owned(), Value::Array(edits));
+    }
+    arguments
+}
+
 /// pi's `prepareEditArguments` plus `validateEditInput`: `edits` may arrive as
 /// an array, a JSON string of one, or a single object, and the legacy
 /// top-level `oldText`/`newText` (or GoshCoder's earlier `old_text`/
@@ -5898,13 +5984,19 @@ pub struct GlobPattern {
 #[derive(Clone, Debug)]
 enum GlobToken {
     Literal(char),
+    /// `[abc]`, `[a-z]`, or with `negated` `[!abc]`.
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
     One,
     Star,
     GlobStar,
     GlobStarSlash,
 }
 
-/// Compiles `*`, `**`, `**/`, `?`, and `{a,b}` glob syntax.
+/// Compiles `*`, `**`, `**/`, `?`, `[a-z]`, and `{a,b}` glob syntax. Brackets
+/// match themselves as well: `app/[id]/page.tsx` is a file's name.
 pub fn compile_glob(pattern: &str) -> Result<GlobPattern> {
     if pattern.chars().count() > MAX_GLOB_PATTERN_CHARS {
         return Err(ToolError::new(format!(
@@ -5915,7 +6007,13 @@ pub fn compile_glob(pattern: &str) -> Result<GlobPattern> {
     let mut expanded = Vec::new();
     expand_glob_braces(&normalized, &mut expanded)?;
     Ok(GlobPattern {
-        alternatives: expanded.iter().map(|text| tokenize_glob(text)).collect(),
+        alternatives: expanded
+            .iter()
+            .flat_map(|text| {
+                let literal = text.contains('[').then(|| tokenize_glob(text, false));
+                std::iter::once(tokenize_glob(text, true)).chain(literal)
+            })
+            .collect(),
         basename_too: !normalized.contains('/'),
     })
 }
@@ -5981,7 +6079,34 @@ fn split_top_level_commas(body: &str) -> Vec<&str> {
     parts
 }
 
-fn tokenize_glob(pattern: &str) -> Vec<GlobToken> {
+/// Reads the class that begins at `open`, and says where it ends.
+fn glob_class(characters: &[char], open: usize) -> Option<(GlobToken, usize)> {
+    let mut index = open + 1;
+    let negated = matches!(characters.get(index), Some('!' | '^'));
+    if negated {
+        index += 1;
+    }
+    let first = index;
+    let mut ranges = Vec::new();
+    loop {
+        let from = *characters.get(index)?;
+        if from == ']' && index > first {
+            return Some((GlobToken::Class { negated, ranges }, index + 1));
+        }
+        if characters.get(index + 1) == Some(&'-')
+            && let Some(&to) = characters.get(index + 2)
+            && to != ']'
+        {
+            ranges.push((from, to));
+            index += 3;
+        } else {
+            ranges.push((from, from));
+            index += 1;
+        }
+    }
+}
+
+fn tokenize_glob(pattern: &str, classes: bool) -> Vec<GlobToken> {
     let characters = pattern.chars().collect::<Vec<_>>();
     let mut tokens = Vec::new();
     let mut index = 0usize;
@@ -6003,6 +6128,10 @@ fn tokenize_glob(pattern: &str) -> Vec<GlobToken> {
             '?' => {
                 index += 1;
                 tokens.push(GlobToken::One);
+            }
+            '[' if classes && let Some((class, end)) = glob_class(&characters, index) => {
+                index = end;
+                tokens.push(class);
             }
             literal => {
                 index += 1;
@@ -6042,8 +6171,17 @@ fn glob_tokens_match(tokens: &[GlobToken], name: &str) -> bool {
             if !*active {
                 continue;
             }
-            match tokens[index] {
-                GlobToken::Literal(expected) if expected == character => {
+            match &tokens[index] {
+                GlobToken::Literal(expected) if *expected == character => {
+                    add_glob_closure(tokens, &mut next, index + 1);
+                }
+                GlobToken::Class { negated, ranges }
+                    if character != '/'
+                        && *negated
+                            != ranges
+                                .iter()
+                                .any(|(from, to)| (*from..=*to).contains(&character)) =>
+                {
                     add_glob_closure(tokens, &mut next, index + 1);
                 }
                 GlobToken::One if character != '/' => {
@@ -7033,6 +7171,30 @@ mod tests {
             .filter_map(|block| block.plain_text())
             .collect::<Vec<_>>()
             .join("\n"))
+    }
+
+    #[test]
+    fn glob_classes_match_and_bracketed_names_still_do() {
+        let glob = |pattern: &str, name: &str| compile_glob(pattern).unwrap().is_match(name);
+        assert!(glob("*.[jt]s", "a.ts"));
+        assert!(!glob("*.[jt]s", "a.rs"));
+        assert!(glob("*.[!a-m]s", "a.rs"));
+        assert!(glob("app/[id]/page.tsx", "app/[id]/page.tsx"));
+    }
+
+    #[test]
+    fn edit_accepts_the_forms_models_send() {
+        for arguments in [
+            json!({"path": "a", "oldText": "x", "newText": "y"}),
+            json!({"path": "a", "old_text": "x", "new_text": "y"}),
+            json!({"path": "a", "edits": "[{\"oldText\":\"x\",\"newText\":\"y\"}]"}),
+            json!({"path": "a", "edits": {"oldText": "x", "newText": "y"}}),
+        ] {
+            let arguments = serde_json::from_value(arguments).unwrap();
+            let prepared = prepare_edit_arguments(arguments);
+            assert_eq!(prepared["edits"], json!([{"oldText": "x", "newText": "y"}]));
+            assert_eq!(prepared.len(), 2);
+        }
     }
 
     #[test]

@@ -952,24 +952,37 @@ pub fn apply(
     now_ms: i64,
 ) -> Result<Vec<String>, String> {
     let mut done = Vec::new();
-    let team_path = team::global_path(agent_dir);
-    let backup = team::save_file(&team_path, &preview.team).map_err(|e| e.to_string())?;
-    done.push(format!(
-        "Wrote {}{}",
-        team_path.display(),
-        backup
-            .map(|b| format!(" (previous saved as {})", b.display()))
-            .unwrap_or_default()
-    ));
-    if let Some(mission) = &preview.mission {
-        let store = MissionStore::new(agent_dir, workspace);
-        let _lock = store.lock().map_err(|e| e.to_string())?;
+    let store = MissionStore::new(agent_dir, workspace);
+    // Refused before anything is written: a migration that does not happen
+    // leaves the team as it was too.
+    let _lock = if preview.mission.is_some() {
+        let lock = store.lock().map_err(|e| e.to_string())?;
         if store.exists() && !force {
             return Err(format!(
                 "a 3.0 mission already exists at {}; pass --force to replace it (the existing record is archived first)",
                 store.dir().display()
             ));
         }
+        Some(lock)
+    } else {
+        None
+    };
+    if preview.sources.auto_json.is_some() || preview.sources.advisor_json.is_some() {
+        let team_path = team::global_path(agent_dir);
+        let backup = team::save_file(&team_path, &preview.team).map_err(|e| e.to_string())?;
+        done.push(format!(
+            "Wrote {}{}",
+            team_path.display(),
+            backup
+                .map(|b| format!(" (previous saved as {})", b.display()))
+                .unwrap_or_default()
+        ));
+    } else {
+        done.push(
+            "Left team.json as it is: no auto.json or advisor.json to take a team from.".to_owned(),
+        );
+    }
+    if let Some(mission) = &preview.mission {
         if let Ok(Some(existing)) = store.load() {
             let archived = store
                 .archive(&existing.mission)

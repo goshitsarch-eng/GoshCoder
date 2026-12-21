@@ -226,9 +226,16 @@ impl LineBuffer {
         let before = display(&self.text[..self.cursor]);
         let after = display(&self.text[self.cursor..]);
         let width = width.max(2);
-        let mut start = 0;
-        while before[start..].width() >= width {
-            start = next_boundary(&before, start);
+        // From the cursor back, so that a long paste is not measured whole at
+        // every key.
+        let mut start = before.len();
+        let mut used = 0;
+        for (index, grapheme) in before.grapheme_indices(true).rev() {
+            used += grapheme.width();
+            if used >= width {
+                break;
+            }
+            start = index;
         }
         let shown_before = &before[start..];
         let mut shown = shown_before.to_owned();

@@ -409,10 +409,12 @@ fn read_document(file: &Path) -> Result<Option<Map<String, Value>>, String> {
             MAX_CONFIG_BYTES >> 10
         ));
     }
+    // PowerShell puts a byte order mark before what it writes as UTF-8.
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(Some(Map::new()));
     }
-    match serde_json::from_slice::<Value>(&bytes) {
+    match serde_json::from_slice::<Value>(bytes) {
         Ok(Value::Object(document)) => Ok(Some(document)),
         Ok(_) => Err(format!("{} is not a JSON object.", file.display())),
         Err(error) => Err(format!("{} is not valid JSON: {error}", file.display())),

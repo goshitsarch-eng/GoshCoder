@@ -353,7 +353,6 @@ pub struct FullOverrideSnapshot {
     task_base: Option<(u64, Option<String>)>,
     standoff: Option<String>,
     was_substituted: bool,
-    pending_standoff_arbitration: Option<PendingStandoffArbitration>,
     accounting_log_id: String,
 }
 
@@ -365,45 +364,6 @@ impl FullOverrideSnapshot {
         }
         self.history.len()
     }
-}
-
-/// Preserved standoff dispute context saved when arbitration fails due to
-/// arbitrator provider unavailability so a validated replacement arbitrator can
-/// directly resume arbitration against the exact dispute and evidence (S07).
-#[derive(Clone, Default, Serialize, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
-struct PendingStandoffArbitration {
-    request: Request,
-    last_record: Record,
-    context: SessionContext,
-    decision: String,
-    rounds: u32,
-    dispute_kind_hint: Option<DisputeKind>,
-    standoff_brief_text: String,
-    task: u64,
-    session_id: String,
-    review_purpose: String,
-    is_hardening: bool,
-    /// R6-12: Immutable evidence bindings captured at original consultation/dispute creation.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    audit_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    audit_stage: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    audit_revision: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    audit_content_hash: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    hardening_resolution_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    implementation_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    auto_task_id: Option<u64>,
-    /// R10-07 (Round 15): Lossless preservation of unknown top-level fields so canonical
-    /// dispute equality (`canonical_pending_standoff_eq`) never drops extension tags across
-    /// serialization boundaries.
-    #[serde(flatten)]
-    extra_fields: BTreeMap<String, serde_json::Value>,
 }
 
 impl Record {
@@ -928,7 +888,6 @@ struct State {
     /// Key: `"{target_lower}|{category}|{evidence}"` -> `(failed_at_ms, reason)`.
     unavailable_cooldowns: BTreeMap<String, (i64, String)>,
     /// Preserved standoff arbitration dispute awaiting replacement arbitrator execution (S07).
-    pending_standoff_arbitration: Option<PendingStandoffArbitration>,
     /// B03: Canonical `(mode, kind, oid, path_bytes)` implementation digest captured
     /// when passing verification started and verified unchanged on completion.
     verified_implementation_digest: Option<String>,
@@ -1058,39 +1017,6 @@ struct AdvisorAccountingLedger {
     /// that survives rollback snapshots (preventing resurrection of already-sequenced consultations),
     /// clones in O(1) on snapshot/sync, and prunes `seq <= hwm` whenever `active_rollback_snapshots == 0`!
     assigned_journal_seqs: Arc<BTreeMap<String, u64>>,
-}
-
-/// Verifies COMPLETE canonical typed equality between two serialized
-/// `PendingStandoffArbitration` JSON values covering every operative field (R10-07).
-pub fn canonical_pending_standoff_eq(a: &serde_json::Value, b: &serde_json::Value) -> bool {
-    let Ok(pa) = serde_json::from_value::<PendingStandoffArbitration>(a.clone()) else {
-        return false;
-    };
-    let Ok(pb) = serde_json::from_value::<PendingStandoffArbitration>(b.clone()) else {
-        return false;
-    };
-    let Ok(ca) = serde_json::to_value(&pa) else {
-        return false;
-    };
-    let Ok(cb) = serde_json::to_value(&pb) else {
-        return false;
-    };
-    if ca != cb {
-        return false;
-    }
-    if let (Some(oa), Some(ob)) = (a.as_object(), b.as_object()) {
-        for (k, va) in oa {
-            if ca.get(k).is_none() && ob.get(k) != Some(va) {
-                return false;
-            }
-        }
-        for (k, vb) in ob {
-            if cb.get(k).is_none() && oa.get(k) != Some(vb) {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn extract_failed_attempt_usages(
@@ -1446,7 +1372,6 @@ impl AdvisorRuntime {
                     standoff: None,
                     was_substituted: false,
                     unavailable_cooldowns: BTreeMap::new(),
-                    pending_standoff_arbitration: None,
                     verified_implementation_digest: None,
                     active_review_evidence: None,
                     mission_scope_brief: None,
@@ -2038,7 +1963,6 @@ impl AdvisorRuntime {
             task_base: state.task_base.clone(),
             standoff: state.standoff.clone(),
             was_substituted: state.was_substituted,
-            pending_standoff_arbitration: state.pending_standoff_arbitration.clone(),
             accounting_log_id: state.accounting_log_id.clone(),
         }
     }
@@ -2156,7 +2080,6 @@ impl AdvisorRuntime {
             state.task_base = snap.task_base;
             state.standoff = snap.standoff;
             state.was_substituted = snap.was_substituted;
-            state.pending_standoff_arbitration = snap.pending_standoff_arbitration;
             state.accounting_log_id = snap.accounting_log_id;
         }
         self.core.cancel_active();
@@ -2677,52 +2600,6 @@ impl AdvisorRuntime {
     ) -> bool {
         self.positive_approval_id_for_current_evidence(require_advisor, required_content_or_rev)
             .is_some()
-    }
-
-    /// Returns true if a failed standoff arbitration is currently awaiting retry
-    /// on a validated replacement arbitrator (S07).
-    pub fn has_pending_standoff_arbitration(&self) -> bool {
-        lock(&self.core.state)
-            .pending_standoff_arbitration
-            .is_some()
-    }
-
-    /// Exports the preserved standoff arbitration dispute as durable JSON so it
-    /// survives process restarts until resolved on a validated replacement arbitrator (S07).
-    pub fn export_pending_standoff_arbitration(&self) -> Option<serde_json::Value> {
-        let state = lock(&self.core.state);
-        state
-            .pending_standoff_arbitration
-            .as_ref()
-            .and_then(|p| serde_json::to_value(p).ok())
-    }
-
-    /// Clears the in-memory pending standoff arbitration dispute AFTER the caller has
-    /// durably committed the arbitration outcome (or rejected a stale dispute) (R6-12).
-    pub fn clear_pending_standoff_arbitration(&self) {
-        lock(&self.core.state).pending_standoff_arbitration = None;
-    }
-
-    /// R10-07: Conditional CAS clear of the in-memory pending standoff arbitration dispute:
-    /// clears ONLY when the live in-memory dispute still canonically equals `expected_json`,
-    /// ensuring stale cleanup or losing a durable CAS can NEVER wipe a concurrently installed
-    /// newer advisor-side dispute B!
-    pub fn clear_pending_standoff_arbitration_if_matches(
-        &self,
-        expected_json: &serde_json::Value,
-    ) -> bool {
-        let mut state = lock(&self.core.state);
-        let matches = state
-            .pending_standoff_arbitration
-            .as_ref()
-            .and_then(|p| serde_json::to_value(p).ok())
-            .is_some_and(|live| canonical_pending_standoff_eq(&live, expected_json));
-        if matches {
-            state.pending_standoff_arbitration = None;
-            true
-        } else {
-            false
-        }
     }
 
     /// Clears unavailable-advisor consultation cooldowns (e.g. when the user
@@ -3302,9 +3179,21 @@ impl AdvisorRuntime {
         lock(&self.core.state).tracker.paused().map(str::to_owned)
     }
 
-    /// Lifts a pause so the consultation can be tried again.
+    /// Lifts a pause so the consultation can be tried again, now rather than
+    /// when the wait after a failure is over.
     pub fn retry_after_pause(&self) {
-        lock(&self.core.state).tracker.resume();
+        let mut state = lock(&self.core.state);
+        state.unavailable_cooldowns.clear();
+        state.tracker.resume();
+    }
+
+    /// A mission's Coder starts a new assignment: the checks and changes of
+    /// the last one no longer count.
+    pub fn begin_assignment(&self) {
+        let mut state = lock(&self.core.state);
+        state.tracker.begin_assignment();
+        state.digest = Digest::default();
+        state.tree = None;
     }
 
     /// Returns the exact consultation `Record` for an open `Status::Escalate` objection
@@ -5244,13 +5133,21 @@ impl Core {
             // Git is asked outside the session's lock.
             let candidates = generated_candidates(&lock(&core.state).tracker, &name, &arguments);
             let generated = generated_paths(&core.cwd, candidates);
+            // A mission has its own reviews and its own stops. Asked before
+            // the state is locked: the answer needs the mission's lock.
+            let mission = core.mission_is_running();
             let decision = {
                 let mut state = lock(&core.state);
                 state.tracker.set_planning(planning);
                 for path in &generated {
                     state.tracker.mark_generated(path);
                 }
-                state.tracker.before_tool(&name, &arguments)
+                if mission {
+                    state.tracker.note_ungated(&name, &arguments);
+                    Decision::Allow
+                } else {
+                    state.tracker.before_tool(&name, &arguments)
+                }
             };
             match decision {
                 Decision::Allow => {}
@@ -5901,6 +5798,14 @@ impl Core {
         {
             let mut active = lock(&self.active);
             if active.is_some() {
+                drop(active);
+                {
+                    // Nothing was sent, so nothing is used up.
+                    let mut state = lock(&self.state);
+                    if state.session_generation == generation {
+                        state.tracker.refund_failed_request();
+                    }
+                }
                 return Err(refuse(Failure::new(
                     FailureKind::Unsupported,
                     "Another consultation is already in progress. Wait for it to finish.",
@@ -7295,8 +7200,9 @@ impl Core {
                     if state.session_generation != generation {
                         (None, false)
                     } else {
-                        let precondition_ok = state.pending_standoff_arbitration.is_none()
-                            && state.standoff.as_deref() == Some(standoff_brief_text);
+                        // The dispute it was asked about is still the one that is open.
+                        let precondition_ok =
+                            state.standoff.as_deref() == Some(standoff_brief_text);
                         if !precondition_ok {
                             (None, true)
                         } else {
@@ -7598,9 +7504,8 @@ impl Core {
                 }
                 let recorded_in_state = {
                     // R10-04 B + R10-07 (Round 16): Recheck `session_generation` INSIDE `Core.state`,
-                    // publish arbitration failure totals + record atomically, mark `journaling_in_flight`,
-                    // and on `ResumedDispute` failure PRESERVE the canonical `pending_standoff_arbitration`
-                    // (retaining all unknown `extra_fields`) instead of overwriting it!
+                    // publish arbitration failure totals + record atomically and mark
+                    // `journaling_in_flight`.
                     let mut state = lock(&self.state);
                     if state.session_generation != generation {
                         false
@@ -7629,64 +7534,19 @@ impl Core {
                             .insert(record.accounting_id.clone());
                         state.arbitration_failures.push(record.clone());
                         state.last_arbitration_failure = Some(record.clone());
-                        let is_hardening = false;
-                        let candidate_pending = PendingStandoffArbitration {
-                            request: request.clone(),
-                            last_record: last_record.clone(),
-                            context: context.clone(),
-                            decision: decision.to_owned(),
-                            rounds,
-                            dispute_kind_hint,
-                            standoff_brief_text: standoff_brief_text.to_owned(),
-                            task,
-                            session_id: session_id.to_owned(),
-                            review_purpose: last_record.review_purpose.clone().unwrap_or_else(
-                                || {
-                                    if is_hardening {
-                                        "hardening-review".to_owned()
-                                    } else {
-                                        "audit-review".to_owned()
-                                    }
-                                },
+                        let pause_msg = match settings.arbitrator.on_unavailable {
+                            ArbitratorUnavailable::Pause => format!(
+                                "Arbitration could not complete ({}): {}. Pausing for your decision.",
+                                failure.kind.as_str(),
+                                failure.message
                             ),
-                            is_hardening,
-                            audit_id: last_record.audit_id.clone(),
-                            audit_stage: last_record.audit_stage,
-                            audit_revision: last_record.audit_revision,
-                            audit_content_hash: last_record.audit_content_hash.clone(),
-                            hardening_resolution_digest: last_record
-                                .hardening_resolution_digest
-                                .clone(),
-                            implementation_digest: last_record.implementation_digest.clone(),
-                            auto_task_id: last_record.auto_task_id,
-                            extra_fields: BTreeMap::new(),
+                            ArbitratorUnavailable::Escalate => format!(
+                                "Arbitration unavailable ({}): {}. Escalated directly to you.",
+                                failure.kind.as_str(),
+                                failure.message
+                            ),
                         };
-                        let can_write_pending = match state.pending_standoff_arbitration.as_ref() {
-                            None => true,
-                            Some(existing) => serde_json::to_value(existing)
-                                .ok()
-                                .zip(serde_json::to_value(&candidate_pending).ok())
-                                .is_some_and(|(a, b)| canonical_pending_standoff_eq(&a, &b)),
-                        };
-                        if can_write_pending {
-                            // Only a fresh standoff installs a newly constructed candidate.
-                            if state.pending_standoff_arbitration.is_none() {
-                                state.pending_standoff_arbitration = Some(candidate_pending);
-                            }
-                            let pause_msg = match settings.arbitrator.on_unavailable {
-                                ArbitratorUnavailable::Pause => format!(
-                                    "Arbitration could not complete ({}): {}. Pausing for your decision.",
-                                    failure.kind.as_str(),
-                                    failure.message
-                                ),
-                                ArbitratorUnavailable::Escalate => format!(
-                                    "Arbitration unavailable ({}): {}. Escalated directly to you.",
-                                    failure.kind.as_str(),
-                                    failure.message
-                                ),
-                            };
-                            state.tracker.pause_for_provider(pause_msg);
-                        }
+                        state.tracker.pause_for_provider(pause_msg);
                         true
                     }
                 };
@@ -8642,11 +8502,22 @@ fn untracked_output(cwd: &Path, path: &str, untracked: bool, asked: &mut GitAnsw
 fn read_workspace(cwd: &Path, base: Option<&str>, exclude: Option<&str>) -> Observed {
     let Some(status) = bounded_git(
         cwd,
-        &["status", "--porcelain=v1", "--untracked-files=normal"],
+        &[
+            "-c",
+            "core.quotepath=off",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=normal",
+        ],
         32 * 1024,
     ) else {
         return Observed::default();
     };
+    // Status names files from the top of the repository; everything here is
+    // read from where the session works, which may be below it.
+    let prefix = bounded_git(cwd, &["rev-parse", "--show-prefix"], 4096)
+        .map(|prefix| prefix.trim_end_matches(['\r', '\n']).to_owned())
+        .unwrap_or_default();
     let excluded = |path: &str| {
         // The bookkeeping of the tools at work (a Ralph loop's task file,
         // an agent's notes) is not the project: a change to it is not a
@@ -8678,7 +8549,17 @@ fn read_workspace(cwd: &Path, base: Option<&str>, exclude: Option<&str>) -> Obse
             continue;
         };
         let path = raw.trim().trim_matches('"');
+        let path = match path.strip_prefix(prefix.as_str()) {
+            Some(inside) => inside,
+            // New files elsewhere in the repository are not this session's.
+            None if code == "??" => continue,
+            None => path,
+        };
         if code == "??" {
+            if path.is_empty() {
+                // The session's own directory is new as a whole.
+                continue;
+            }
             if let Some(dir) = path.strip_suffix('/') {
                 if advisor::is_secret_path(dir)
                     || excluded(dir)

@@ -790,6 +790,10 @@ fn segments_at(command: &str, depth: usize) -> Vec<Segment> {
         embedded: Vec<String>,
         /// Open unquoted script-block braces (`{ … }`).
         block_depth: usize,
+        /// Where in `out` each open `( … )` began.
+        groups: Vec<usize>,
+        /// Where the last closed `( … )` began and ended in `out`.
+        last_group: Option<(usize, usize)>,
         depth: usize,
     }
     impl Lexer {
@@ -879,6 +883,8 @@ fn segments_at(command: &str, depth: usize) -> Vec<Segment> {
         substitution: false,
         embedded: Vec::new(),
         block_depth: 0,
+        groups: Vec::new(),
+        last_group: None,
         depth,
     };
     let mut index = 0;
@@ -1127,10 +1133,27 @@ fn segments_at(command: &str, depth: usize) -> Vec<Segment> {
                     // operator, and nothing is before it to put there.)
                     let before = lexer.out.len();
                     lexer.flush_segment(Join::Background);
-                    if lexer.out.len() > before
-                        && let Some(last) = lexer.out.last_mut()
-                    {
-                        last.detached = true;
+                    let mut start = if lexer.out.len() > before {
+                        Some(before)
+                    } else {
+                        // `( … ) &`: the group went before the sign.
+                        lexer
+                            .last_group
+                            .filter(|(start, end)| *end == before && start < end)
+                            .map(|(start, _)| start)
+                    };
+                    // The shell puts the whole `a && b | c` list there and
+                    // reports success at once, whatever becomes of it.
+                    while let Some(at) = start.filter(|at| {
+                        *at > 0
+                            && matches!(lexer.out[*at - 1].join, Join::And | Join::Or | Join::Pipe)
+                    }) {
+                        start = Some(at - 1);
+                    }
+                    if let Some(start) = start {
+                        for segment in &mut lexer.out[start..] {
+                            segment.detached = true;
+                        }
                     }
                     index += 1;
                 }
@@ -1236,10 +1259,12 @@ fn segments_at(command: &str, depth: usize) -> Vec<Segment> {
                     lexer.current.invokes = true;
                 }
                 lexer.flush_segment(Join::Then);
+                lexer.groups.push(lexer.out.len());
                 index += 1;
             }
             ')' => {
                 lexer.flush_segment(Join::Then);
+                lexer.last_group = lexer.groups.pop().map(|start| (start, lexer.out.len()));
                 index += 1;
             }
             '>' => {
@@ -2749,7 +2774,6 @@ const READERS: &[&str] = &[
     "wc",
     "ls",
     "dir",
-    "tree",
     "stat",
     "file",
     "du",
@@ -2766,7 +2790,6 @@ const READERS: &[&str] = &[
     "cut",
     "tr",
     "jq",
-    "xxd",
     "diff",
     "cmp",
     "comm",
@@ -2792,9 +2815,7 @@ const READERS: &[&str] = &[
     "which",
     "whereis",
     "where",
-    "date",
     "whoami",
-    "hostname",
     "sha256sum",
     "sha1sum",
     "sha512sum",
@@ -2875,11 +2896,22 @@ fn looks_up_only_at(command: &str, depth: usize) -> bool {
         || shell.detached
         || shell.risk.is_some()
         || shell.signature.is_some()
+        // A substitution in a here-document, or deeper than is followed, is
+        // run without having been looked at.
+        || (command.contains("<<") && (command.contains("$(") || command.contains('`')))
+        || command.matches("$(").count() > 3
     {
         return false;
     }
     segments(command).iter().all(|segment| {
         if segment.detached || segment.invokes {
+            return false;
+        }
+        // `NAME=value program`: some names make a reader run something else.
+        if segment.words.len() > 1
+            && !segment.quoted.first().copied().unwrap_or(false)
+            && is_assignment(&segment.words[0])
+        {
             return false;
         }
         let Some(command) = simple(segment) else {
@@ -2928,8 +2960,10 @@ fn looks_up_only_at(command: &str, depth: usize) -> bool {
             // `sort -o file` writes a file in place.
             "sort" => !command.args.iter().any(|word| {
                 word == "-o"
-                    || word == "--output"
-                    || word.starts_with("--output=")
+                    // Long options may be cut short: `--outp`, `--compress-prog`,
+                    // which names a program to run.
+                    || word.starts_with("--o")
+                    || word.starts_with("--co")
                     || (word.starts_with('-') && !word.starts_with("--") && word[1..].contains('o'))
             }),
             // `rg --pre=<cmd>` runs an arbitrary preprocessor.
@@ -2945,6 +2979,15 @@ fn looks_up_only_at(command: &str, depth: usize) -> bool {
                         && !word.starts_with("--")
                         && word[1..].contains(['o', 'O']))
             }),
+            // A second operand is the file it writes.
+            "uniq" => {
+                command
+                    .args
+                    .iter()
+                    .filter(|word| !word.starts_with('-'))
+                    .count()
+                    <= 1
+            }
             program => READERS.contains(&program),
         }
     })
@@ -2984,6 +3027,7 @@ fn git_reads_only(command: &Simple<'_>) -> bool {
             "--output" | "--ext-diff" | "--textconv" | "--open-files-in-pager"
         ) || word.starts_with("--output=")
             || word.starts_with("--open-files-in-pager=")
+            || (sub == Some("grep") && word.starts_with("-O"))
         {
             return false;
         }
@@ -3205,7 +3249,9 @@ fn reports_exit(from: &[Segment], errexit: bool, pipefail: bool) -> bool {
     };
     match (first.join, rest) {
         (Join::End, _) | (_, []) => true,
-        (Join::And, _) => reports_exit(rest, errexit, pipefail),
+        // `set -e` does not leave when a command before the last of an `&&`
+        // list fails, so what follows the list hides the failure.
+        (Join::And, _) => reports_exit(rest, false, pipefail),
         (Join::Pipe, _) if pipefail => reports_exit(rest, errexit, pipefail),
         (Join::Then, _) if errexit => reports_exit(rest, errexit, pipefail),
         // `check || exit 1`: a failure leaves with one, a success goes on.
@@ -4190,6 +4236,18 @@ impl Tracker {
         }
     }
 
+    /// New work that did not come from the user begins: a mission's next
+    /// assignment. What was run and changed for the last one says nothing
+    /// about it.
+    pub fn begin_assignment(&mut self) {
+        self.task = Task {
+            number: self.task.number + 1,
+            ..Task::default()
+        };
+        self.paused = None;
+        self.pause_owner = PauseOwner::None;
+    }
+
     /// The user said something in this task. That can change what is
     /// required, and it is how a disagreement between the two models, or a
     /// question the advisor escalated, gets settled: by the user.
@@ -4771,6 +4829,14 @@ impl Tracker {
         is_error: bool,
         output: &str,
     ) {
+        self.note_ungated(name, arguments);
+        self.after_tool(name, arguments, is_error, output);
+    }
+
+    /// Counts a call that goes ahead without asking the policy: one a coding
+    /// agent has made already, or one of a mission's Coder, whose work the
+    /// mission has reviewed itself.
+    pub fn note_ungated(&mut self, name: &str, arguments: &BTreeMap<String, Value>) {
         let call = self.classify(name, arguments);
         let changes_files = match &call {
             Call::Edit { paths } => {
@@ -4780,7 +4846,6 @@ impl Tracker {
             _ => false,
         };
         self.admit_call(&call, changes_files);
-        self.after_tool(name, arguments, is_error, output);
     }
 
     /// Whether a write to this path (already as the workspace sees it) is
@@ -5070,7 +5135,37 @@ impl Tracker {
                 })
                 .map(|(old_sig, _)| old_sig.clone())
                 .collect();
-            for old_sig in matching_prior {
+            // `build && test` failed as one line, and each part has passed on
+            // its own since: the line has nothing left to say.
+            let now = epoch;
+            let passes_now: Vec<&str> = self
+                .task
+                .checks
+                .iter()
+                .filter(|(_, check)| {
+                    check.passed && check.verifies && check.reliable && check.epoch == now
+                })
+                .map(|(passed, _)| passed.as_str())
+                .chain(std::iter::once(signature.as_str()))
+                .collect();
+            let made_up: Vec<String> = self
+                .task
+                .checks
+                .iter()
+                .filter(|(old_sig, check)| {
+                    !check.passed
+                        && *old_sig != &signature
+                        && old_sig.contains(" && ")
+                        && !matching_prior.contains(old_sig)
+                        && old_sig.split(" && ").all(|part| {
+                            passes_now
+                                .iter()
+                                .any(|passed| same_check_signature(passed, part))
+                        })
+                })
+                .map(|(old_sig, _)| old_sig.clone())
+                .collect();
+            for old_sig in matching_prior.into_iter().chain(made_up) {
                 self.task.checks.remove(&old_sig);
                 self.task.failures.remove(&old_sig);
                 if self.task.regression.as_deref() == Some(old_sig.as_str()) {
@@ -6777,6 +6872,51 @@ mod tests {
                 gates.clone()
             }
             other => panic!("expected a block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_list_or_group_put_in_the_background_reports_nothing() {
+        for command in [
+            "(cargo test) &",
+            "cargo test && echo done &",
+            "cargo build && cargo test > log 2>&1 &",
+            "cargo test 2>&1 | tee t.log &",
+        ] {
+            let mut tracker = Tracker::new(Rules::inactive(), Limits::default());
+            let arguments = BTreeMap::from([("command".to_owned(), Value::from(command))]);
+            tracker.observe_call("bash", &arguments, false, "");
+            assert!(!tracker.has_fresh_passing_check(), "{command}");
+        }
+    }
+
+    #[test]
+    fn errexit_does_not_cover_an_and_list() {
+        assert!(!analyze_shell("set -e; cargo test && echo ok; echo done").exit_reliable);
+        assert!(analyze_shell("set -e; cargo test; echo done").exit_reliable);
+        assert!(analyze_shell("cargo build && cargo test").exit_reliable);
+    }
+
+    #[test]
+    fn readers_that_write_or_run_are_not_readers() {
+        for command in [
+            "uniq a.txt src/b.txt",
+            "xxd -r in src/b.bin",
+            "tree -o src/x",
+            "git grep -Osh pat",
+            "sort --compress-program=./x f",
+            "GIT_EXTERNAL_DIFF=./x git diff",
+            "cat <<EOF\n$(touch x)\nEOF",
+        ] {
+            assert!(!looks_up_only(command), "{command}");
+        }
+        for command in [
+            "uniq a.txt",
+            "sort -r f",
+            "git grep pat",
+            "cat a.txt | wc -l",
+        ] {
+            assert!(looks_up_only(command), "{command}");
         }
     }
 

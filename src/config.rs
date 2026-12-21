@@ -673,8 +673,11 @@ pub fn ensure_agent_dir() -> io::Result<PathBuf> {
 }
 
 fn user_home() -> Option<PathBuf> {
+    // Set but empty is not set: a home of nothing would put credentials in
+    // whatever directory GoshCoder was started in.
     env::var_os("HOME")
-        .or_else(|| env::var_os("USERPROFILE"))
+        .filter(|home| !home.is_empty())
+        .or_else(|| env::var_os("USERPROFILE").filter(|home| !home.is_empty()))
         .map(PathBuf::from)
 }
 

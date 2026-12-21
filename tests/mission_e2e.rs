@@ -10,9 +10,11 @@
 
 use std::{
     fs,
+    io::{BufRead, BufReader},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicU32, Ordering},
+    time::{Duration, Instant},
 };
 
 use serde_json::Value;
@@ -92,7 +94,7 @@ impl Sandbox {
         .unwrap();
     }
 
-    fn run(&self, args: &[&str]) -> (bool, String, String) {
+    fn command(&self, args: &[&str]) -> Command {
         let stand_ins = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/agents/programs");
         let path = std::env::join_paths(std::iter::once(stand_ins).chain(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),
@@ -125,7 +127,11 @@ impl Sandbox {
         ] {
             cmd.env_remove(var);
         }
-        let out = cmd.output().expect("run goshcoder");
+        cmd
+    }
+
+    fn run(&self, args: &[&str]) -> (bool, String, String) {
+        let out = self.command(args).output().expect("run goshcoder");
         (
             out.status.success(),
             String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -288,6 +294,69 @@ fn restart_mid_mission_keeps_identity_and_finishes() {
     // Manual Git: the team committed nothing.
     let log = sb.git(&["log", "--oneline"]);
     assert_eq!(log.lines().count(), 1, "{log}");
+}
+
+#[test]
+fn a_second_process_pauses_the_one_that_runs_the_mission() {
+    if !python_and_git_here() {
+        eprintln!("skipped: python3 or git missing");
+        return;
+    }
+    let sb = Sandbox::new("pause");
+    sb.write_team(&["sh guest-tests.sh"], "manual");
+    let (ok, _, err) = sb.run(&[
+        "mission",
+        "start",
+        "--objective",
+        "Write hello.txt and finish.",
+    ]);
+    assert!(ok, "{err}");
+    let id = sb.mission_record()["id"].clone();
+
+    // The Coder takes its time, and is paused from another terminal.
+    let mut running = sb
+        .command(&["mission", "run", "--max-turns", "12"])
+        .env("FAKE_CLAUDE_DELAY", "3")
+        .spawn()
+        .expect("run the mission");
+    let mut output = BufReader::new(running.stdout.take().unwrap()).lines();
+    assert!(
+        output.any(|line| line.unwrap().contains("[coder] turn 1")),
+        "the run never reached a Coder turn"
+    );
+    let (ok, out, err) = sb.run(&["mission", "pause", "from elsewhere"]);
+    assert!(ok, "{out}\n{err}");
+    assert!(out.contains("Sent to the GoshCoder session"), "{out}");
+    let rest = std::thread::spawn(move || output.map_while(Result::ok).collect::<Vec<_>>());
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while running.try_wait().unwrap().is_none() {
+        if Instant::now() > deadline {
+            let _ = running.kill();
+            panic!("the paused run did not end");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let rest = rest.join().unwrap();
+    assert!(
+        rest.iter()
+            .any(|line| line.contains("paused by the operator")),
+        "{rest:?}"
+    );
+    let paused = sb.mission_record();
+    assert_eq!(paused["id"], id);
+    assert_eq!(paused["pausedByOperator"], true, "{paused}");
+    assert_ne!(paused["phase"], "completed");
+
+    // A decision nobody asked for is an error, and changes nothing.
+    let (ok, out, err) = sb.run(&["mission", "decide", "999", "approve"]);
+    assert!(!ok, "{out}\n{err}");
+
+    let (ok, _, err) = sb.run(&["mission", "resume"]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = sb.run(&["mission", "run", "--max-turns", "12"]);
+    assert!(ok, "{out}\n{err}");
+    assert!(out.contains("ended: Completed"), "{out}\n{err}");
+    assert_eq!(sb.mission_record()["id"], id);
 }
 
 #[test]

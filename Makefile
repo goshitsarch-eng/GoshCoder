@@ -12,7 +12,8 @@ TARGET_DIR ?= $(CURDIR)/target
 # A tagged build reports the tag; an untagged one reports the development
 # revision, so a local binary never claims to be a published release.
 VERSION ?= $(shell git describe --tags --exact-match --match 'v*' 2>/dev/null \
-	|| printf '2.4.2-dev+%s' "$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)")
+	|| printf '%s-dev+%s' "$$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)" \
+		"$$(git rev-parse --short HEAD 2>/dev/null || echo unknown)")
 
 # Release archives are named without the tag's leading "v", which is what both
 # installers derive from a release tag.

@@ -1785,7 +1785,14 @@ pub fn prepare_review_document(markdown: &str) -> ReviewDocument {
             kind: ReviewLineKind::Paragraph,
             indent: review_indent(text),
         };
-        if let Some(language) = trimmed.strip_prefix("```") {
+        // Every line of a diff begins with its own mark, so only a fence at
+        // the very start of one ends it: ` ```rust` is a line of the file.
+        let fence = if diff_code {
+            text.strip_prefix("```")
+        } else {
+            trimmed.strip_prefix("```")
+        };
+        if let Some(language) = fence {
             if !in_code {
                 in_code = true;
                 diff_code = language.trim().eq_ignore_ascii_case("diff");
@@ -1856,23 +1863,18 @@ fn parse_review_task(trimmed: &str) -> Option<(&str, bool)> {
             return Some((display.trim(), false));
         }
     }
-    let (marker, body) = parse_review_numbered(trimmed)?;
+    let (_, body) = parse_review_numbered(trimmed)?;
     let body = body.strip_prefix('[')?;
     let bytes = body.as_bytes();
-    if bytes.get(1).is_none()
-        || bytes.get(2) != Some(&b']')
-        || !bytes.get(3).is_some_and(u8::is_ascii_whitespace)
+    let mark = *bytes.first()?;
+    if !matches!(mark, b' ' | b'x' | b'X')
+        || bytes.get(1) != Some(&b']')
+        || !bytes.get(2).is_some_and(u8::is_ascii_whitespace)
     {
         return None;
     }
-    let completed = matches!(bytes[1], b'x' | b'X');
-    matches!(bytes[1], b' ' | b'x' | b'X')
-        .then_some((body[4..].trim(), completed))
-        .filter(|(display, _)| !display.is_empty())
-        .or_else(|| {
-            let _ = marker;
-            None
-        })
+    let display = body[3..].trim();
+    (!display.is_empty()).then_some((display, mark != b' '))
 }
 
 fn parse_bullet(trimmed: &str) -> Option<&str> {
@@ -3134,7 +3136,7 @@ impl TextCollector {
         fetcher: Arc<dyn UrlTextFetcher>,
     ) -> CollectionResult<Self> {
         let requested = root.as_ref();
-        let root = fs::canonicalize(requested).map_err(|source| CollectionError::Io {
+        let root = crate::tools::canonicalize(requested).map_err(|source| CollectionError::Io {
             action: "resolve workspace",
             path: requested.to_path_buf(),
             source,
@@ -3666,6 +3668,13 @@ mod tests {
             content: vec![llm::ContentBlock::text(text)],
             ..llm::AssistantMessage::default()
         }
+    }
+
+    #[test]
+    fn numbered_tasks_are_read_by_their_mark() {
+        assert_eq!(parse_review_task("1. [x] Do it"), Some(("Do it", true)));
+        assert_eq!(parse_review_task("2. [ ] Later"), Some(("Later", false)));
+        assert_eq!(parse_review_task("3. [ax] text"), None);
     }
 
     #[test]

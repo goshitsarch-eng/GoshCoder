@@ -2102,9 +2102,6 @@ impl Recorder {
             if writer.read_only() {
                 return Err(SessionError::ReadOnly.into());
             }
-            if !writer.recording() {
-                return Err(writer_error(writer));
-            }
             let result = writer.append(entry).map(Some);
             let report = result.as_ref().err().is_some_and(recording_failure);
             let next_meta = RecorderMeta::from_writer(Some(writer));
@@ -2181,9 +2178,6 @@ impl Recorder {
             if writer.read_only() {
                 return Err(SessionError::ReadOnly.into());
             }
-            if !writer.recording() {
-                return Err(writer_error(writer));
-            }
             let result = append_compaction_idempotent_checked(
                 writer,
                 expected_leaf_id,
@@ -2226,9 +2220,6 @@ impl Recorder {
             };
             if writer.read_only() {
                 return Err(SessionError::ReadOnly.into());
-            }
-            if !writer.recording() {
-                return Err(writer_error(writer));
             }
             let result = operation(writer);
             let report = result.as_ref().err().is_some_and(recording_failure);
@@ -2322,13 +2313,6 @@ impl Recorder {
                 format!("recording stopped: {error} (the conversation is still in memory)"),
             );
         }
-    }
-}
-
-fn writer_error(writer: &Writer) -> SessionRuntimeError {
-    match writer.degraded() {
-        Some(reason) => SessionError::Degraded(reason.to_owned()).into(),
-        None => SessionError::Closed.into(),
     }
 }
 

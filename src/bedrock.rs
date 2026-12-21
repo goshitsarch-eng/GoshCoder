@@ -364,7 +364,7 @@ impl fmt::Display for EventStreamError {
         match self {
             Self::Io(error) => write!(formatter, "event stream: {error}"),
             Self::TruncatedPrelude => {
-                formatter.write_str("event stream: truncated message prelude")
+                formatter.write_str("event stream terminated: truncated message prelude")
             }
             Self::PreludeCrcMismatch { got, expected } => write!(
                 formatter,
@@ -381,7 +381,10 @@ impl fmt::Display for EventStreamError {
                 "event stream: headers length {headers} exceeds message length {message}"
             ),
             Self::TruncatedBody(error) => {
-                write!(formatter, "event stream: truncated message body: {error}")
+                write!(
+                    formatter,
+                    "event stream terminated: truncated message body: {error}"
+                )
             }
             Self::MessageCrcMismatch { got, expected } => write!(
                 formatter,
@@ -623,7 +626,11 @@ impl<R: Read> EventStreamReader<R> {
             Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => {
                 return Err(EventStreamError::TruncatedPrelude);
             }
-            Err(error) => return Err(EventStreamError::Io(error)),
+            Err(error) => {
+                return Err(EventStreamError::Io(
+                    crate::providers::describe_body_read_error(error),
+                ));
+            }
         }
 
         let total_length =
@@ -651,7 +658,9 @@ impl<R: Read> EventStreamReader<R> {
 
         let mut remaining = vec![0_u8; total_length - prelude.len()];
         if let Err(error) = self.reader.read_exact(&mut remaining) {
-            return Err(EventStreamError::TruncatedBody(error));
+            return Err(EventStreamError::TruncatedBody(
+                crate::providers::describe_body_read_error(error),
+            ));
         }
         let expected_message_crc = u32::from_be_bytes(
             remaining[remaining.len() - 4..]
@@ -1159,22 +1168,14 @@ fn container_credentials(
 /// `SessionToken`). The command runs through the platform shell, as the AWS
 /// CLI and SDKs run it.
 fn process_credentials(command: &str, profile: &str) -> Result<AwsCredentials, BedrockError> {
-    let output = if cfg!(windows) {
-        crate::process::detach_console(&mut std::process::Command::new("cmd"))
-            .args(["/C", command])
-            .stdin(std::process::Stdio::null())
-            .output()
-    } else {
-        std::process::Command::new("sh")
-            .args(["-c", command])
-            .stdin(std::process::Stdio::null())
-            .output()
-    }
-    .map_err(|error| {
-        BedrockError::Message(format!(
-            "credential_process for AWS profile {profile:?} could not start: {error}"
-        ))
-    })?;
+    let output = crate::process::detach_console(&mut crate::process::shell_command(command))
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|error| {
+            BedrockError::Message(format!(
+                "credential_process for AWS profile {profile:?} could not start: {error}"
+            ))
+        })?;
     if !output.status.success() {
         return Err(BedrockError::Message(format!(
             "credential_process for AWS profile {profile:?} failed with {}",
@@ -2864,7 +2865,7 @@ impl BedrockStreamer {
             } else {
                 BedrockError::Provider(stream::ProviderError {
                     status: 0,
-                    message: error.to_string(),
+                    message: crate::providers::describe_send_error(&error),
                     ..stream::ProviderError::default()
                 })
             }
@@ -2872,7 +2873,10 @@ impl BedrockStreamer {
         if !response.status().is_success() {
             let status = response.status().as_u16();
             let headers = response_headers(response.headers());
-            let body = read_bounded_body(&mut response, MAX_PROVIDER_ERROR_BODY_CHARS + 1)?;
+            // The status decides what happens next; a body that breaks off
+            // must not hide it.
+            let body = read_bounded_body(&mut response, MAX_PROVIDER_ERROR_BODY_CHARS + 1)
+                .unwrap_or_default();
             return Err(BedrockError::Provider(stream::ProviderError {
                 status,
                 headers,

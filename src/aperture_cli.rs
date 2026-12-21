@@ -490,12 +490,18 @@ fn onboarding_at<R: BufRead, W: Write>(
             let should_check_gateway_models = !check_answer.trim().eq_ignore_ascii_case("n");
             for provider in mapped {
                 if checked.get(&provider.id).copied().unwrap_or(false) {
-                    upstream_providers.push(aperture::ProxiedProviderConfig {
-                        id: provider.id,
-                        gateway_id: provider.gateway_id,
-                        should_check_gateway_models,
-                        ..aperture::ProxiedProviderConfig::default()
-                    });
+                    // What was set for it before is kept.
+                    let mut entry = resolved
+                        .upstream_providers
+                        .iter()
+                        .find(|known| known.id == provider.id)
+                        .cloned()
+                        .unwrap_or_default();
+                    entry.id = provider.id;
+                    entry.gateway_id = provider.gateway_id;
+                    entry.enabled = Default::default();
+                    entry.should_check_gateway_models = should_check_gateway_models;
+                    upstream_providers.push(entry);
                 }
             }
         }
@@ -569,6 +575,13 @@ fn onboarding_at<R: BufRead, W: Write>(
         return Ok("Aperture onboarding cancelled.".to_owned());
     }
 
+    // A capability that is off keeps its providers for when it is on again.
+    if !proxy_enabled {
+        upstream_providers.clone_from(&resolved.upstream_providers);
+    }
+    if !dedicated_enabled {
+        dedicated_providers.clone_from(&resolved.dedicated_providers);
+    }
     let mut updated = existing;
     updated.base_url = gateway;
     updated.onboarding_done = Some(true);
@@ -866,10 +879,7 @@ fn apply_setting(configuration: &mut aperture::Config, key: &str, value: &str) -
             return Ok(());
         }
         "connectors.discoveryTools" => {
-            configuration
-                .connectors
-                .get_or_insert_with(aperture::ConnectorsConfig::default)
-                .discovery_tools = Some(parse_setting_bool(value)?);
+            configuration.connectors_mut().discovery_tools = Some(parse_setting_bool(value)?);
             return Ok(());
         }
         _ => {}

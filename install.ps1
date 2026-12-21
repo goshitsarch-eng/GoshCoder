@@ -91,8 +91,20 @@ function Resolve-LatestVersion {
             -MaximumRedirection 0 -ErrorAction SilentlyContinue -UseBasicParsing
         $location = $response.Headers['Location']
     } catch {
-        $location = $_.Exception.Response.Headers['Location']
+        # Windows PowerShell and PowerShell 7 keep the headers in different types.
+        $location = $null
+        $failed = $_.Exception.PSObject.Properties['Response']
+        if ($failed -and $failed.Value) {
+            $headers = $failed.Value.Headers
+            if ($headers -is [System.Net.WebHeaderCollection]) {
+                $location = $headers['Location']
+            } else {
+                $location = [string] $headers.Location
+            }
+        }
     }
+    # PowerShell 7 gives a list of values, which -match would only filter.
+    $location = [string] ($location | Select-Object -First 1)
     if ($location -and $location -match '/tag/(?<tag>[^/]+)$') { return $Matches['tag'] }
     return $null
 }
@@ -172,6 +184,10 @@ function Install-FromRelease {
 function Install-FromSource {
     param([string] $Workdir, [string] $Tag = '')
 
+    # git and cargo report progress on stderr, which Windows PowerShell would
+    # take for a failure. What failed is told by $LASTEXITCODE below.
+    $ErrorActionPreference = 'Continue'
+
     if (-not (Test-Command 'cargo')) {
         Stop-WithError 'building from source needs Rust stable; install it from https://rustup.rs/'
     }
@@ -205,7 +221,8 @@ function Install-FromSource {
         if ($LASTEXITCODE -ne 0 -or -not $ver) {
             $short = & git rev-parse --short HEAD 2>$null
             if (-not $short) { $short = 'unknown' }
-            $ver = "2.4.2-dev+$short"
+            $base = (Select-String -Path './Cargo.toml' -Pattern '^version = "(.*)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+            $ver = "$base-dev+$short"
         }
         $oldTarget = $env:CARGO_TARGET_DIR
         $oldVersion = $env:GOSHCODER_VERSION

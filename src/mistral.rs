@@ -479,7 +479,7 @@ pub(crate) fn consume_mistral_conversations(
         {
             emitter.message_mut().response_id = id.to_owned();
         }
-        if let Some(usage) = chunk.get("usage") {
+        if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
             apply_mistral_usage(&mut emitter.message_mut().usage, usage);
         }
 
@@ -554,7 +554,27 @@ pub(crate) fn consume_mistral_conversations(
         for raw_call in raw_calls {
             close_mistral_content(emitter, &mut text_index, &mut thinking_index)?;
             let index = raw_call.get("index").and_then(Value::as_i64).unwrap_or(0);
-            let key = if let Some(key) = tool_call_keys_by_index.get(&index) {
+            // A new id together with a name is another call, even under an
+            // index already used or left out.
+            let new_call = raw_call
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty() && *id != "null")
+                .filter(|_| {
+                    raw_call
+                        .get("function")
+                        .and_then(|function| function.get("name"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|name| !name.is_empty())
+                });
+            let known = tool_call_keys_by_index.get(&index).filter(|key| {
+                let held = key.rsplit_once(':').map_or(key.as_str(), |(id, _)| id);
+                new_call.is_none_or(|id| {
+                    id == held
+                        || held == derive_mistral_tool_call_id(&format!("toolcall:{index}"), 0)
+                })
+            });
+            let key = if let Some(key) = known {
                 key.clone()
             } else {
                 let mut id = raw_call

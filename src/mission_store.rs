@@ -42,6 +42,11 @@ const RECORD: &str = "mission.json";
 const PREVIOUS: &str = "mission.json.prev";
 const JOURNAL: &str = "events.jsonl";
 const LOCK: &str = "store.lock";
+/// Held, as an operating-system file lock, by the one process that runs the
+/// mission. The system releases it however that process ends.
+const DRIVER: &str = "driver.lock";
+/// Operator commands for the process that runs the mission.
+const COMMANDS: &str = "commands";
 const ARCHIVE: &str = "archive";
 
 /// The stable key for a workspace: its canonical path hashed, so renaming the
@@ -234,6 +239,16 @@ impl MissionStore {
                     let holder = fs::read_to_string(&path)
                         .ok()
                         .and_then(|text| text.trim().parse::<u32>().ok());
+                    // Created a moment ago and its owner's id not in it yet.
+                    let being_written = holder.is_none()
+                        && fs::metadata(&path)
+                            .and_then(|m| m.modified())
+                            .ok()
+                            .and_then(|at| at.elapsed().ok())
+                            .is_some_and(|age| age < std::time::Duration::from_secs(5));
+                    if being_written {
+                        return Err(StoreError::Locked { path });
+                    }
                     match holder {
                         Some(pid)
                             if pid != std::process::id()
@@ -251,6 +266,98 @@ impl MissionStore {
             }
         }
         Err(StoreError::Locked { path })
+    }
+
+    /// Claims the right to run this workspace's mission. `None` when another
+    /// process, or another session in this one, holds it. Dropping the file
+    /// gives it up.
+    pub fn try_drive(&self) -> Result<Option<File>> {
+        fs::create_dir_all(&self.dir)?;
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.dir.join(DRIVER))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(fs::TryLockError::WouldBlock) => Ok(None),
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    /// Leaves an operator command for the process that runs the mission.
+    pub fn send_command(&self, command: &Value) -> Result<()> {
+        let dir = self.dir.join(COMMANDS);
+        fs::create_dir_all(&dir)?;
+        // Version 7 ids sort by time, so commands are taken in order.
+        let name = uuid::Uuid::now_v7().to_string();
+        let temp = dir.join(format!("{name}.tmp"));
+        {
+            let mut file = File::create(&temp)?;
+            file.write_all(&serde_json::to_vec(command)?)?;
+            file.sync_all()?;
+        }
+        fs::rename(&temp, dir.join(format!("{name}.json")))?;
+        Ok(())
+    }
+
+    /// Takes the commands other processes left, oldest first.
+    pub fn take_commands(&self) -> Vec<Value> {
+        let Ok(entries) = fs::read_dir(self.dir.join(COMMANDS)) else {
+            return Vec::new();
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|e| e == "json"))
+            .collect();
+        paths.sort();
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let bytes = fs::read(&path).ok()?;
+                // Taken once: a file that cannot be removed is not acted on.
+                fs::remove_file(&path).ok()?;
+                serde_json::from_slice(&bytes).ok()
+            })
+            .collect()
+    }
+
+    /// Reads the record and changes nothing on disk, for a session that does
+    /// not run the mission: what looks torn may be another process's write in
+    /// progress.
+    pub fn view(&self) -> Result<Option<Mission>> {
+        let current = self.record_path();
+        match read_record(&current) {
+            Ok(Some(mission)) => Ok(Some(mission)),
+            other => match read_record(&self.dir.join(PREVIOUS)) {
+                Ok(Some(mission)) => Ok(Some(mission)),
+                Ok(None) | Err(_) => match other {
+                    Ok(_) => Ok(None),
+                    Err(error) => Err(StoreError::Unreadable {
+                        path: current,
+                        detail: error.to_string(),
+                    }),
+                },
+            },
+        }
+    }
+
+    /// When the record on disk last changed.
+    pub fn record_modified(&self) -> Option<std::time::SystemTime> {
+        fs::metadata(self.record_path()).ok()?.modified().ok()
+    }
+
+    /// Moves the record's journal position past everything already written.
+    /// A process that died between an append and the save leaves the record
+    /// behind the journal, and a reused number would later read back as the
+    /// older event.
+    pub fn sync_journal_seq(&self, mission: &mut Mission) {
+        if let Ok(events) = self.read_events(mission.journal_seq)
+            && let Some(last) = events.iter().map(|event| event.seq).max()
+        {
+            mission.journal_seq = mission.journal_seq.max(last);
+        }
     }
 
     /// Loads the record, falling back to the previous version if the current
@@ -370,12 +477,10 @@ impl MissionStore {
         let file = File::open(&path)?;
         let reader = BufReader::new(file);
         let mut events = Vec::new();
-        for line in reader.lines() {
+        for line in reader.split(b'\n') {
             let line = line?;
-            if line.trim().is_empty() {
-                continue;
-            }
-            let Ok(event) = serde_json::from_str::<JournalEvent>(&line) else {
+            // A damaged line, even one that is not text, hides only itself.
+            let Ok(event) = serde_json::from_slice::<JournalEvent>(&line) else {
                 continue;
             };
             if event.verify() && event.seq > after {
@@ -521,6 +626,63 @@ mod tests {
         ));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn one_driver_at_a_time_and_commands_reach_it_in_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "goshcoder-driver-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
+        let store = MissionStore::at(&dir);
+        let driver = store.try_drive().unwrap().expect("nobody drives yet");
+        assert!(store.try_drive().unwrap().is_none(), "held");
+        drop(driver);
+        assert!(store.try_drive().unwrap().is_some(), "free again");
+        for n in 0..3 {
+            store.send_command(&serde_json::json!({ "n": n })).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let got: Vec<i64> = store
+            .take_commands()
+            .iter()
+            .map(|c| c["n"].as_i64().unwrap())
+            .collect();
+        assert_eq!(got, vec![0, 1, 2]);
+        assert!(store.take_commands().is_empty(), "taken once");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_record_behind_its_journal_catches_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "goshcoder-journal-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
+        let store = MissionStore::at(&dir);
+        let mut mission = Mission::new("/w", "x", 1);
+        for n in 0..3 {
+            store
+                .append_event(&mut mission, "k", serde_json::json!(n), n)
+                .unwrap();
+        }
+        // A line that is not text does not hide the ones after it.
+        {
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(store.journal_path())
+                .unwrap();
+            file.write_all(b"\xff\xfe\n").unwrap();
+        }
+        store
+            .append_event(&mut mission, "k", serde_json::json!(9), 9)
+            .unwrap();
+        mission.journal_seq = 1;
+        store.sync_journal_seq(&mut mission);
+        assert_eq!(mission.journal_seq, 4);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -584,8 +584,8 @@ pub(crate) fn read_secret(prompt: &str) -> io::Result<String> {
                     ));
                 }
                 KeyCode::Char(character)
-                    if !key.modifiers.contains(KeyModifiers::CONTROL)
-                        && !key.modifiers.contains(KeyModifiers::ALT) =>
+                    // AltGr arrives as Ctrl+Alt on Windows.
+                    if crate::state::is_text_input(character, key.modifiers) =>
                 {
                     secret.push(character);
                 }

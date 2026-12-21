@@ -7,7 +7,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-DOCUMENTS = ("docs/auto-mode-guide.md", "docs/guide.md")
+DOCUMENTS = ("docs/guide.md",)
+ROLES = ("coder", "advisor", "lead")
 
 
 def check_document(relative_path):
@@ -17,38 +18,22 @@ def check_document(relative_path):
         raise ValueError(f"{relative_path}: no JSON example found")
     for index, block in enumerate(blocks, 1):
         data = json.loads(block)
-        if "version" not in data:
+        if "schemaVersion" not in data:
             continue
-        if data["version"] != 2:
+        if data["schemaVersion"] != 3:
             raise ValueError(
-                f"{relative_path}: block {index} uses schema {data['version']}, expected 2"
+                f"{relative_path}: block {index} uses schema {data['schemaVersion']}, expected 3"
             )
-        profiles = data.get("profiles", {})
-        if not isinstance(profiles, dict):
-            raise ValueError(f"{relative_path}: block {index} has invalid profiles")
-        references = []
-        for section, key in (
-            ("audit", "auditProfile"),
-            ("audit", "hardeningProfile"),
-            ("audit", "returnProfile"),
-            ("escalation", "specialistProfile"),
-            ("decision", "conservativeFallbackProfile"),
-        ):
-            value = data.get(section, {}).get(key)
-            if value:
-                references.append((f"{section}.{key}", value))
-        for name, profile in profiles.items():
-            for fallback in profile.get("fallbackProfiles", []):
-                references.append((f"profiles.{name}.fallbackProfiles", fallback))
-        missing = [f"{field}={value}" for field, value in references if value not in profiles]
+        missing = [
+            role
+            for role in ROLES
+            if not (data.get(role, {}).get("provider") and data[role].get("model"))
+        ]
         if missing:
             raise ValueError(
-                f"{relative_path}: block {index} has unresolved references: {', '.join(missing)}"
+                f"{relative_path}: block {index} names no model for: {', '.join(missing)}"
             )
-        print(
-            f"{relative_path}: block {index}: valid schema v2 JSON; "
-            f"profiles={sorted(profiles)}; unresolved references=0"
-        )
+        print(f"{relative_path}: block {index}: valid schema v3 team file")
 
 
 def main():

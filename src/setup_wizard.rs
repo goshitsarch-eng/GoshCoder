@@ -457,6 +457,48 @@ impl SetupWizard {
         self.draft != self.original
     }
 
+    /// The engine reads role limits from the budget; one removed here must
+    /// not go on being enforced from there.
+    fn mirror_limits(&mut self, role: Role) {
+        let limits = self.draft.role(role).primary.limits.clone();
+        if limits.max_calls.is_none() && limits.max_spend_usd.is_none() {
+            self.draft.budget.roles.remove(&role);
+        } else {
+            self.draft.budget.roles.insert(role, limits);
+        }
+    }
+
+    /// Turns to the other team.json. Each file is edited as itself: what was
+    /// loaded from one is never saved over the other.
+    fn switch_scope(&mut self) {
+        if self.is_dirty() {
+            self.status_notice = Some((
+                RowTone::Warn,
+                "Save or discard the changes to this file first; the other team.json is edited separately."
+                    .to_owned(),
+            ));
+            return;
+        }
+        let scope = match self.scope {
+            WizardScope::Global => WizardScope::Project,
+            WizardScope::Project => WizardScope::Global,
+        };
+        let project = self
+            .workspace
+            .as_deref()
+            .filter(|_| scope == WizardScope::Project);
+        match team::load_for_editing(&self.agent_dir, project) {
+            Ok(settings) => {
+                self.scope = scope;
+                self.original = settings.clone();
+                self.draft = settings;
+            }
+            Err(error) => {
+                self.status_notice = Some((RowTone::Bad, error.to_string()));
+            }
+        }
+    }
+
     pub fn is_busy(&self) -> bool {
         self.discovery_in_progress
     }
@@ -849,10 +891,7 @@ impl SetupWizard {
             }
             RowAction::ToggleScope => {
                 if self.workspace.is_some() && self.project_trusted {
-                    self.scope = match self.scope {
-                        WizardScope::Global => WizardScope::Project,
-                        WizardScope::Project => WizardScope::Global,
-                    };
+                    self.switch_scope();
                 } else {
                     self.status_notice = Some((
                         RowTone::Warn,
@@ -1041,15 +1080,7 @@ impl SetupWizard {
                             .get(picker.thinking_idx)
                             .cloned()
                             .unwrap_or_default();
-                        let metered = !crate::agents::is_agent_provider(&item.provider)
-                            && matches!(
-                                item.billing_kind,
-                                Some(
-                                    crate::advisor::BillingKind::ApiUsage
-                                        | crate::advisor::BillingKind::Gateway
-                                )
-                            );
-                        chosen = Some(RoleModel {
+                        let mut model = RoleModel {
                             provider: item.provider.clone(),
                             model: item.model_id.clone(),
                             reasoning: if thinking == "off" {
@@ -1057,10 +1088,24 @@ impl SetupWizard {
                             } else {
                                 thinking
                             },
-                            auth: None,
-                            metered_allowed: metered,
                             ..RoleModel::default()
-                        });
+                        };
+                        // Before discovery has finished the list does not say
+                        // how a model is paid for; the credential does.
+                        model.metered_allowed = !crate::agents::is_agent_provider(&item.provider)
+                            && match item.billing_kind {
+                                Some(kind) => matches!(
+                                    kind,
+                                    crate::advisor::BillingKind::ApiUsage
+                                        | crate::advisor::BillingKind::Gateway
+                                        | crate::advisor::BillingKind::CloudAccount
+                                ),
+                                None => crate::mission_runtime::billing_of(&self.catalog, &model)
+                                    .is_some_and(|billing| {
+                                        crate::mission_runtime::is_metered(&billing)
+                                    }),
+                            };
+                        chosen = Some(model);
                         close = true;
                     }
                 }
@@ -1266,10 +1311,12 @@ impl SetupWizard {
         };
         match target {
             TextTarget::RoleCalls(role) => {
-                self.draft.role_mut(role).primary.limits.max_calls = optional_u64(trimmed)?
+                self.draft.role_mut(role).primary.limits.max_calls = optional_u64(trimmed)?;
+                self.mirror_limits(role);
             }
             TextTarget::RoleSpend(role) => {
-                self.draft.role_mut(role).primary.limits.max_spend_usd = optional_f64(trimmed)?
+                self.draft.role_mut(role).primary.limits.max_spend_usd = optional_f64(trimmed)?;
+                self.mirror_limits(role);
             }
             TextTarget::RotateAt(role) => {
                 self.draft.role_mut(role).primary.rotate_at_context_percent =
@@ -1667,7 +1714,7 @@ impl SetupWizard {
             match git.mode {
                 GitMode::Manual => "The team never runs Git; you commit.",
                 GitMode::LocalCheckpoints => "Verified work is committed locally after each assignment; nothing is pushed.",
-                GitMode::VerifiedPublish => "Verified work is committed and published to an explicitly authorized remote and branch.",
+                GitMode::VerifiedPublish => "Verified work is committed; `goshcoder git publish` sends it to an explicitly authorized remote and branch.",
             },
             RowTone::Normal,
             true,
@@ -2720,7 +2767,12 @@ pub fn run_standalone_wizard(
     } else {
         WizardScope::Global
     };
-    let existing = team::load_file(&scope_path(initial))?.unwrap_or_default();
+    let existing = team::load_for_editing(
+        &agent_dir,
+        workspace
+            .as_deref()
+            .filter(|_| initial == WizardScope::Project),
+    )?;
     let mut wizard = SetupWizard::new(
         Arc::clone(&catalog),
         agent_dir.clone(),

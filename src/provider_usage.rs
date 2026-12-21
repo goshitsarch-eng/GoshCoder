@@ -334,13 +334,13 @@ pub struct MeteredModelDelta {
 pub struct ProviderUsageInput {
     pub auto_mode_active: bool,
     pub configured_targets: Vec<ConfiguredProviderTarget>,
-    /// Persisted task-scoped budgets from `PersistedAutoState` (zeroed when Manual).
+    /// What the mission has recorded for each role (zeroed without one).
     pub persisted_budgets: BudgetSnapshot,
     /// Live unwatermarked metered deltas in the active session NOT yet committed to `persisted_budgets`.
     pub pending_task_deltas: Vec<MeteredModelDelta>,
     /// All metered deltas belonging strictly to the current active session (for session vs task clarity).
     pub current_session_deltas: Vec<MeteredModelDelta>,
-    /// Configured `budgets.totalTask.maxSpendUsd`, if set.
+    /// The team's metered spending limit, if set.
     pub configured_task_budget_usd: Option<f64>,
     /// Current wall-clock epoch milliseconds for live countdowns & freshness checks.
     pub now_ms: i64,

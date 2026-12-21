@@ -227,6 +227,8 @@ pub struct App {
     pub team_hint: String,
     history_index: Option<usize>,
     draft: String,
+    /// What was half typed when a question took the composer.
+    set_aside: Option<String>,
     quit_armed_at: Option<Instant>,
 }
 
@@ -435,6 +437,7 @@ impl App {
             team_hint: String::new(),
             history_index: None,
             draft: String::new(),
+            set_aside: None,
             quit_armed_at: None,
         }
     }
@@ -793,7 +796,7 @@ impl App {
             }
         }
 
-        if self.sidebar_overlay || self.sidebar_focused {
+        if self.prompt.is_none() && (self.sidebar_overlay || self.sidebar_focused) {
             return self.handle_sidebar_key(key);
         }
 
@@ -1073,6 +1076,24 @@ impl App {
             }
         }
         self.insert(&sanitized);
+    }
+
+    /// Puts a question in the composer. What was being typed there is set
+    /// aside, so that it is neither read as the answer nor lost.
+    pub fn ask(&mut self, prompt: ComposerPrompt) {
+        if self.prompt.is_none() && !self.input.is_empty() {
+            self.set_aside = Some(std::mem::take(&mut self.input));
+        }
+        self.clear_input();
+        self.prompt = Some(prompt);
+    }
+
+    /// Takes the question away and gives the composer back as it was.
+    pub fn end_prompt(&mut self) {
+        if self.prompt.take().is_some() {
+            let draft = self.set_aside.take().unwrap_or_default();
+            self.set_input(&draft);
+        }
     }
 
     pub fn set_input(&mut self, input: &str) {
@@ -1588,29 +1609,19 @@ fn subcommand_suggestions(input: &str) -> Option<Vec<Suggestion>> {
     type Word = (&'static str, &'static str, bool);
     const GATEWAYS: &[(&str, &[Word])] = &[
         (
-            "/config ",
+            "/mission ",
             &[
+                ("status", "Show where the mission is", true),
                 (
-                    "validate",
-                    "Validate merged global + project configuration",
-                    true,
-                ),
-                (
-                    "export",
-                    "Export secret-free portable configuration bundle",
+                    "start",
+                    "Start a mission: /mission start <objective>",
                     false,
                 ),
-                (
-                    "import",
-                    "Preview or import a portable configuration bundle",
-                    false,
-                ),
-                ("backups", "List recoverable configuration backups", true),
-                (
-                    "rollback",
-                    "Roll back to a saved configuration backup",
-                    false,
-                ),
+                ("pause", "Pause the mission and take over", true),
+                ("resume", "Go on with a paused mission", true),
+                ("decide", "Answer a decision the mission waits for", false),
+                ("abandon", "End the mission", false),
+                ("help", "Show every mission command", true),
             ],
         ),
         (
@@ -1641,68 +1652,6 @@ fn subcommand_suggestions(input: &str) -> Option<Vec<Suggestion>> {
                     "Revoke automated remote publication for this repository",
                     true,
                 ),
-            ],
-        ),
-        (
-            "/failover ",
-            &[
-                (
-                    "status",
-                    "Show failover policy, active replacement team, and provider availability",
-                    true,
-                ),
-                (
-                    "test",
-                    "Simulate role failure and preview eligible failover plan",
-                    true,
-                ),
-                (
-                    "approve",
-                    "Approve a pending recommendation-with-approval failover team",
-                    true,
-                ),
-                (
-                    "restore",
-                    "Restore the original configured engineering team safely",
-                    true,
-                ),
-            ],
-        ),
-        (
-            "/scope ",
-            &[
-                (
-                    "status",
-                    "Show authorized mission scope, roadmap integrity, and pending scope decisions",
-                    true,
-                ),
-                (
-                    "authorize",
-                    "Explicitly authorize a mission roadmap (e.g. /scope authorize ROADMAP.md)",
-                    false,
-                ),
-                (
-                    "approve-action",
-                    "Approve this pending action only (persisted)",
-                    true,
-                ),
-                (
-                    "approve-phase",
-                    "Approve this roadmap phase (persisted)",
-                    true,
-                ),
-                (
-                    "approve-roadmap",
-                    "Approve progression through the existing roadmap (persisted)",
-                    true,
-                ),
-                ("reject", "Reject the proposed scope expansion", true),
-                (
-                    "pause",
-                    "Keep the mission paused pending scope decision",
-                    true,
-                ),
-                ("policy", "Change mission scope autonomy policy", false),
             ],
         ),
         (
@@ -1831,6 +1780,20 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn a_question_sets_a_draft_aside_and_takes_the_keys() {
+        let mut app = App::new();
+        app.set_input("also run lint");
+        app.sidebar_overlay = true;
+        app.ask(ComposerPrompt::text("Allow this?", false));
+        assert!(app.input.is_empty());
+        let action = app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert!(matches!(action, Action::None));
+        assert_eq!(app.input, "n");
+        app.end_prompt();
+        assert_eq!(app.input, "also run lint");
     }
 
     #[test]

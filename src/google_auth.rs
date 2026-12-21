@@ -37,7 +37,11 @@ const GOOGLE_TOKEN_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_CREDENTIAL_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 
-static TOKEN_CACHE: OnceLock<Mutex<BTreeMap<PathBuf, AccessToken>>> = OnceLock::new();
+/// A credential file and when it last changed: signing in to another account
+/// rewrites the file, and the old account's token must not outlive that.
+type CacheKey = (PathBuf, Option<std::time::SystemTime>);
+
+static TOKEN_CACHE: OnceLock<Mutex<BTreeMap<CacheKey, AccessToken>>> = OnceLock::new();
 
 #[derive(Clone, Debug)]
 struct AccessToken {
@@ -167,10 +171,14 @@ pub fn resolve_access_token_with_cancellation(
                 "no Google credentials found. Set GOOGLE_APPLICATION_CREDENTIALS to a service account or authorized user key file, or set GOOGLE_OAUTH_ACCESS_TOKEN".to_owned(),
             )
         })?;
+    let modified = fs::metadata(&path)
+        .and_then(|metadata| metadata.modified())
+        .ok();
+    let key: CacheKey = (path.clone(), modified);
     if let Some(token) = token_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .get(&path)
+        .get(&key)
         .filter(|token| token.is_valid())
         .map(|token| token.value.clone())
     {
@@ -186,7 +194,7 @@ pub fn resolve_access_token_with_cancellation(
     token_cache()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(path, token);
+        .insert(key, token);
     Ok(value)
 }
 
@@ -209,18 +217,25 @@ fn provider_env_value(environment: &BTreeMap<String, String>, name: &str) -> Opt
 }
 
 fn well_known_credentials_path() -> Option<PathBuf> {
+    well_known_credentials_candidate().filter(|path| path.is_file())
+}
+
+/// Where `gcloud auth application-default login` leaves its credentials,
+/// whether or not they are there.
+pub(crate) fn well_known_credentials_candidate() -> Option<PathBuf> {
     let directory = std::env::var_os("APPDATA").map(PathBuf::from).or_else(|| {
         std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
             .map(|home| PathBuf::from(home).join(".config"))
     })?;
-    let path = directory
-        .join("gcloud")
-        .join("application_default_credentials.json");
-    path.is_file().then_some(path)
+    Some(
+        directory
+            .join("gcloud")
+            .join("application_default_credentials.json"),
+    )
 }
 
-fn token_cache() -> &'static Mutex<BTreeMap<PathBuf, AccessToken>> {
+fn token_cache() -> &'static Mutex<BTreeMap<CacheKey, AccessToken>> {
     TOKEN_CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
@@ -367,6 +382,7 @@ fn post_token_request_blocking(
 ) -> Result<AccessToken, GoogleAuthError> {
     let client = Client::builder()
         .timeout(GOOGLE_TOKEN_REQUEST_TIMEOUT)
+        .redirect(crate::providers::same_host_redirects())
         .build()?;
     let mut response = client
         .post(token_uri)
@@ -384,7 +400,16 @@ fn post_token_request_blocking(
             "Google token response exceeds 64 KiB".to_owned(),
         ));
     }
-    let payload = serde_json::from_slice::<TokenResponse>(&body)?;
+    let payload = match serde_json::from_slice::<TokenResponse>(&body) {
+        Ok(payload) => payload,
+        Err(_) if !status.is_success() => {
+            return Err(GoogleAuthError::Message(format!(
+                "Google token exchange failed: status {}",
+                status.as_u16()
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    };
     if !status.is_success() || payload.access_token.is_empty() {
         let detail = if !payload.error_description.is_empty() {
             payload.error_description

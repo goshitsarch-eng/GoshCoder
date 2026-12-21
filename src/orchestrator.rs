@@ -336,7 +336,7 @@ pub fn step(mission: &mut Mission, input: Input, policy: &Policy, now_ms: i64) -
             if mission.inflight.is_none() {
                 begin_next(mission, policy, now_ms, &mut out);
             } else {
-                resume_inflight(mission, policy, now_ms, &mut out);
+                resume_inflight(mission, true, policy, now_ms, &mut out);
             }
         }
         Input::Restart => restart(mission, policy, now_ms, &mut out),
@@ -408,9 +408,67 @@ pub fn step(mission: &mut Mission, input: Input, policy: &Policy, now_ms: i64) -
 /// failure of the role rather than of the process.
 const MAX_DISPATCH_RESTARTS: u32 = 3;
 
+/// Engineering Lead decisions on one assignment before the human is asked.
+/// Each decision is given a chance to work; past this many the team is going
+/// round in circles at the human's expense.
+const MAX_DECISIONS_PER_ASSIGNMENT: usize = 8;
+
+/// The assignment a Lead decision is about.
+fn trigger_assignment(mission: &Mission, trigger: &DecisionTrigger) -> Option<u64> {
+    match trigger {
+        DecisionTrigger::Dispute { dispute_id } => {
+            mission.dispute(*dispute_id).map(|d| d.assignment_id)
+        }
+        DecisionTrigger::Stall { assignment_id }
+        | DecisionTrigger::VerificationFailure { assignment_id }
+        | DecisionTrigger::BlockedClaim { assignment_id, .. } => Some(*assignment_id),
+        DecisionTrigger::RecoveryExhausted { .. } | DecisionTrigger::AuditDispute { .. } => {
+            mission.current_assignment
+        }
+    }
+}
+
+/// The request to raise when the Lead has decided about one assignment too
+/// often since the human last spoke about it.
+fn decision_bound(mission: &Mission, trigger: &DecisionTrigger) -> Option<HumanRequest> {
+    let id = trigger_assignment(mission, trigger)?;
+    let since = mission
+        .resolved_human_requests
+        .iter()
+        .filter(|r| r.assignment_id == Some(id))
+        .filter_map(|r| r.decided_at_ms)
+        .max()
+        .unwrap_or(i64::MIN);
+    let made = mission
+        .decisions
+        .iter()
+        .filter(|d| d.assignment_id == Some(id) && d.created_at_ms > since)
+        .count();
+    (made >= MAX_DECISIONS_PER_ASSIGNMENT).then(|| HumanRequest {
+        kind: HumanRequestKind::UnrecoverableCondition,
+        summary: format!(
+            "The Engineering Lead has decided {made} times about one assignment and it is still not settled. The mission waits rather than spend more on the same question."
+        ),
+        attempted: attempted_summary(mission, Some(id)),
+        options: vec![
+            "approve: let the team keep trying".to_owned(),
+            "direct: tell the Coder how to settle it".to_owned(),
+            "abandon: end the mission".to_owned(),
+        ],
+        assignment_id: Some(id),
+        ..HumanRequest::default()
+    })
+}
+
 fn issue(mission: &mut Mission, kind: DispatchKind, now_ms: i64, out: &mut Vec<Action>) {
     let role = kind.role();
     if let Some(request) = budget_block(mission, role) {
+        request_human(mission, request, now_ms, out);
+        return;
+    }
+    if let DispatchKind::LeadDecide { trigger } = &kind
+        && let Some(request) = decision_bound(mission, trigger)
+    {
         request_human(mission, request, now_ms, out);
         return;
     }
@@ -442,16 +500,31 @@ fn issue(mission: &mut Mission, kind: DispatchKind, now_ms: i64, out: &mut Vec<A
         restarts: 0,
     };
     mission.inflight = Some(dispatch.clone());
+    if mission.paused_by_operator {
+        // Recorded, not sent: a paused mission spends nothing. Resume sends it.
+        out.push(Action::Wait);
+        return;
+    }
     out.push(Action::Dispatch(dispatch));
 }
 
-/// Re-issues the in-flight dispatch after a restart or resume.
-fn resume_inflight(mission: &mut Mission, policy: &Policy, now_ms: i64, out: &mut Vec<Action>) {
+/// Re-issues the in-flight dispatch after a restart or resume. `interrupted`
+/// says the dispatch itself was cut short, which only so many times is taken
+/// for bad luck; the operator's own pause and resume never count.
+fn resume_inflight(
+    mission: &mut Mission,
+    interrupted: bool,
+    policy: &Policy,
+    now_ms: i64,
+    out: &mut Vec<Action>,
+) {
     let Some(mut dispatch) = mission.inflight.take() else {
         begin_next(mission, policy, now_ms, out);
         return;
     };
-    dispatch.restarts += 1;
+    if interrupted {
+        dispatch.restarts += 1;
+    }
     if dispatch.restarts > MAX_DISPATCH_RESTARTS {
         // The same dispatch keeps dying with the process: treat it as a
         // failure of the role rather than retrying forever.
@@ -502,6 +575,28 @@ fn begin_next(mission: &mut Mission, policy: &Policy, now_ms: i64, out: &mut Vec
     if mission.paused_by_operator || mission.phase == Phase::AwaitingHuman {
         out.push(Action::Wait);
         return;
+    }
+    // Finished work is committed before anything new touches the tree.
+    if let Some(id) = mission.pending_checkpoint {
+        match mission.assignment(id) {
+            Some(assignment) if mission.authorization.git_mode.commits_locally() => {
+                out.push(Action::Checkpoint {
+                    assignment_id: id,
+                    verification_id: assignment.verified_by,
+                    message: format!(
+                        "{}: {}",
+                        if assignment.is_temporary() {
+                            "fix"
+                        } else {
+                            "feat"
+                        },
+                        clip(&assignment.title, 60)
+                    ),
+                });
+                return;
+            }
+            _ => mission.pending_checkpoint = None,
+        }
     }
     if !mission.waiting_for_jobs.is_empty() {
         out.push(Action::Wait);
@@ -559,6 +654,15 @@ fn begin_next(mission: &mut Mission, policy: &Policy, now_ms: i64, out: &mut Vec
             mission.phase = Phase::Completed;
             mission.current_assignment = None;
             mission.inflight = None;
+            if mission
+                .recovery
+                .iter()
+                .any(|a| a.fingerprint == "checkpoint" && !a.resolved)
+            {
+                mission.note(
+                    "The last local checkpoint could not be created, so the work since the one before it is in the worktree but not committed.",
+                );
+            }
             mission.note("Mission completed: every authorized assignment is done and verified.");
             out.push(Action::Completed);
         }
@@ -752,6 +856,16 @@ fn coder_turn_ended(
     mission.metrics.coder_turns += 1;
     mission.metrics.productive_ms += now_ms.saturating_sub(dispatch.started_at_ms).max(0) as u64;
 
+    if mission.paused_by_operator
+        && (turn.failure.is_some() || (turn.claim.is_none() && turn.disagreement.is_none()))
+    {
+        // The pause stopped this turn, or the Coder had more to do. Either
+        // way the same dispatch goes on when the operator resumes.
+        mission.inflight = Some(dispatch);
+        out.push(Action::Wait);
+        return;
+    }
+
     // Phase completions the Coder reports are claims. They are recorded on
     // the assignment below and reach the roadmap only when the assignment
     // is verified, reviewed and finished.
@@ -764,7 +878,7 @@ fn coder_turn_ended(
                 role: Role::Coder,
                 reason: "the Coder's context window is full".to_owned(),
             });
-            resume_inflight(mission, policy, now_ms, out);
+            resume_inflight(mission, true, policy, now_ms, out);
             return;
         }
         role_failed(
@@ -781,6 +895,7 @@ fn coder_turn_ended(
         return;
     }
 
+    role_succeeded(mission, Role::Coder);
     let summary = clip(turn.summary.trim(), 2_000);
     {
         let Some(assignment) = mission.assignment_mut(assignment_id) else {
@@ -795,6 +910,7 @@ fn coder_turn_ended(
         if !summary.is_empty() {
             assignment.last_summary = summary;
         }
+        assignment.last_digest = turn.digest.clone();
         assignment.last_claim = turn.claim.clone();
         assignment.coder_disagreement = turn.disagreement.clone();
         for phase_id in &turn.phase_completions {
@@ -933,6 +1049,11 @@ fn after_claim(
             .and_then(|a| a.verified_digest.as_deref())
             == Some(turn.digest.as_str());
     if policy.verification_required && !already_verified {
+        // What passed before says nothing about what is claimed now.
+        if let Some(assignment) = mission.assignment_mut(assignment_id) {
+            assignment.verified_by = None;
+            assignment.verified_digest = None;
+        }
         if !policy.verification_commands.is_empty() {
             start_verification(mission, assignment_id, policy, now_ms, out);
             return;
@@ -1014,6 +1135,11 @@ fn start_verification(
     mission.metrics.verification_runs += 1;
     mission.phase = Phase::Verifying;
     mission.inflight = None;
+    if mission.paused_by_operator {
+        // Resume runs it.
+        out.push(Action::Wait);
+        return;
+    }
     out.push(Action::RunVerification {
         verification_id: id,
         assignment_id,
@@ -1040,11 +1166,15 @@ fn proceed_to_review(
             )
         })
         .unwrap_or_default();
-    let wants_review = if after_decision {
-        policy.verify_lead_decisions
-    } else {
-        policy.review_each_assignment
-    };
+    // The Lead says per decision whether the Advisor checks the outcome; the
+    // configured review of every assignment stands either way.
+    let after_decision = after_decision
+        && mission
+            .assignment(assignment_id)
+            .and_then(|a| a.decisions.last())
+            .and_then(|id| mission.decision(*id))
+            .map_or(policy.verify_lead_decisions, |d| d.advisor_verifies);
+    let wants_review = after_decision || policy.review_each_assignment;
     let already_approved = approved_digest.is_some()
         && verified_digest.is_some()
         && approved_digest == verified_digest;
@@ -1084,7 +1214,7 @@ fn finish_assignment(
         .assignment(assignment_id)
         .map(|a| a.reported_phase_completions.clone())
         .unwrap_or_default();
-    let (is_temporary, origin, title, verified_by) = {
+    let (is_temporary, origin, title) = {
         let Some(assignment) = mission.assignment_mut(assignment_id) else {
             return;
         };
@@ -1099,9 +1229,16 @@ fn finish_assignment(
             assignment.is_temporary(),
             assignment.origin.clone(),
             assignment.title.clone(),
-            assignment.verified_by,
         )
     };
+    // A dispute that evidence settled, with no decision needed, ends here.
+    for dispute in &mut mission.disputes {
+        if dispute.assignment_id == assignment_id && dispute.status == DisputeStatus::Open {
+            dispute.status = DisputeStatus::Resolved;
+            dispute.closed_at_ms = Some(now_ms);
+            mission.metrics.disputes_resolved_autonomously += 1;
+        }
+    }
     // Findings this assignment resolved.
     let resolved: Vec<u64> = mission
         .assignment(assignment_id)
@@ -1137,23 +1274,11 @@ fn finish_assignment(
         mission.assignments_since_audit += 1;
     }
     mission.note(format!("Assignment done: {title}"));
-    let _ = policy;
     if mission.authorization.git_mode.commits_locally() {
+        // `begin_next` asks for the checkpoint first; its result arrives as
+        // an input and the next assignment starts then.
         mission.inflight = None;
-        out.push(Action::Checkpoint {
-            assignment_id,
-            verification_id: verified_by,
-            message: format!(
-                "{}: {}",
-                if is_temporary { "fix" } else { "feat" },
-                clip(&title, 60)
-            ),
-        });
-        // The checkpoint result arrives as an input; the next assignment
-        // starts then. Nothing is lost if the process dies in between: a
-        // restart finds no in-flight dispatch and begins the next
-        // assignment, and the checkpoint is made at the following one.
-        return;
+        mission.pending_checkpoint = Some(assignment_id);
     }
     begin_next(mission, policy, now_ms, out);
 }
@@ -1299,6 +1424,7 @@ fn advisor_returned(
         );
         return;
     }
+    role_succeeded(mission, Role::Advisor);
     match dispatch.kind.clone() {
         DispatchKind::AdvisorAudit => audit_returned(mission, result, policy, now_ms, out),
         DispatchKind::AdvisorReview {
@@ -1441,16 +1567,23 @@ fn review_returned(
         }
     }
 
-    match result.verdict {
+    let verdict = if result.verdict == AdvisorVerdict::Proceed && !blocking.is_empty() {
+        mission.note(
+            "The Advisor said proceed but listed blocking findings; the findings decide, so the Coder addresses them first.",
+        );
+        AdvisorVerdict::Revise
+    } else {
+        result.verdict
+    };
+    match verdict {
         AdvisorVerdict::Proceed => {
             if had_objection {
                 mission.metrics.advisor_objections_resolved += 1;
             }
             if let Some(assignment) = mission.assignment_mut(assignment_id) {
-                assignment.approved_digest = Some(result.digest.clone());
                 assignment.coder_disagreement = None;
             }
-            finish_assignment(mission, assignment_id, policy, now_ms, out);
+            finish_approved(mission, assignment_id, &result.digest, policy, now_ms, out);
         }
         AdvisorVerdict::Revise => {
             if blocking.is_empty() {
@@ -1459,10 +1592,7 @@ fn review_returned(
                 mission.note(
                     "The Advisor asked for revisions but raised no blocking finding; the findings are recorded and the assignment proceeds.",
                 );
-                if let Some(assignment) = mission.assignment_mut(assignment_id) {
-                    assignment.approved_digest = Some(result.digest.clone());
-                }
-                finish_assignment(mission, assignment_id, policy, now_ms, out);
+                finish_approved(mission, assignment_id, &result.digest, policy, now_ms, out);
                 return;
             }
             mission.metrics.advisor_objections += 1;
@@ -1552,13 +1682,58 @@ fn review_returned(
     }
 }
 
-fn audit_returned(
+/// The Advisor approved the work as it was at `digest`. If that is not what
+/// was verified, the files changed in between and are verified again first.
+fn finish_approved(
     mission: &mut Mission,
-    result: AdvisorResult,
+    assignment_id: u64,
+    digest: &str,
     policy: &Policy,
     now_ms: i64,
     out: &mut Vec<Action>,
 ) {
+    let mut changed = false;
+    if let Some(assignment) = mission.assignment_mut(assignment_id) {
+        assignment.approved_digest = Some(digest.to_owned());
+        changed = !digest.is_empty()
+            && assignment
+                .verified_digest
+                .as_deref()
+                .is_some_and(|verified| !verified.is_empty() && verified != digest);
+        if changed {
+            assignment.status = AssignmentStatus::Claimed;
+        }
+    }
+    if changed && policy.verification_required && !policy.verification_commands.is_empty() {
+        mission.note(
+            "The files changed between verification and review; verifying what was approved before finishing.",
+        );
+        start_verification(mission, assignment_id, policy, now_ms, out);
+        return;
+    }
+    finish_assignment(mission, assignment_id, policy, now_ms, out);
+}
+
+fn audit_returned(
+    mission: &mut Mission,
+    mut result: AdvisorResult,
+    policy: &Policy,
+    now_ms: i64,
+    out: &mut Vec<Action>,
+) {
+    // A concern stated only in prose is still a concern.
+    if matches!(
+        result.verdict,
+        AdvisorVerdict::AuthorizationConcern | AdvisorVerdict::Escalate
+    ) && !result
+        .findings
+        .iter()
+        .any(|(severity, _)| *severity == FindingSeverity::Blocking)
+        && !result.summary.trim().is_empty()
+    {
+        let concern = format!("{}: {}", result.verdict.as_str(), result.summary.trim());
+        result.findings.push((FindingSeverity::Blocking, concern));
+    }
     mission.metrics.audits += 1;
     mission.assignments_since_audit = 0;
     mission.last_audit_at_ms = Some(now_ms);
@@ -1658,22 +1833,38 @@ fn open_dispute(
     } else {
         coder_position
     };
-    let id = mission.allocate_id();
-    mission.disputes.push(Dispute {
-        id,
-        assignment_id,
-        reason,
-        review_id,
-        advisor_position,
-        coder_position,
-        finding_fingerprints: fingerprints,
-        evidence_rounds: 0,
-        status: DisputeStatus::Open,
-        decision_id: None,
-        opened_at_ms: now_ms,
-        closed_at_ms: None,
-    });
-    mission.metrics.disputes += 1;
+    // A dispute the Lead wanted evidence for is still the same dispute when
+    // the evidence did not settle it, and keeps count of its rounds.
+    let open = mission
+        .disputes
+        .iter_mut()
+        .find(|d| d.assignment_id == assignment_id && d.status == DisputeStatus::Open);
+    let id = if let Some(dispute) = open {
+        dispute.reason = reason;
+        dispute.review_id = review_id;
+        dispute.advisor_position = advisor_position;
+        dispute.coder_position = coder_position;
+        dispute.finding_fingerprints = fingerprints;
+        dispute.id
+    } else {
+        let id = mission.allocate_id();
+        mission.disputes.push(Dispute {
+            id,
+            assignment_id,
+            reason,
+            review_id,
+            advisor_position,
+            coder_position,
+            finding_fingerprints: fingerprints,
+            evidence_rounds: 0,
+            status: DisputeStatus::Open,
+            decision_id: None,
+            opened_at_ms: now_ms,
+            closed_at_ms: None,
+        });
+        mission.metrics.disputes += 1;
+        id
+    };
     if let Some(assignment) = mission.assignment_mut(assignment_id) {
         assignment.status = AssignmentStatus::Disputed;
     }
@@ -1741,17 +1932,9 @@ fn lead_returned(
         );
         return;
     }
+    role_succeeded(mission, Role::Lead);
     mission.metrics.lead_decisions += 1;
-    let assignment_id = match &trigger {
-        DecisionTrigger::Dispute { dispute_id } => {
-            mission.dispute(*dispute_id).map(|d| d.assignment_id)
-        }
-        DecisionTrigger::Stall { assignment_id }
-        | DecisionTrigger::VerificationFailure { assignment_id }
-        | DecisionTrigger::BlockedClaim { assignment_id, .. } => Some(*assignment_id),
-        DecisionTrigger::RecoveryExhausted { .. } => mission.current_assignment,
-        DecisionTrigger::AuditDispute { .. } => mission.current_assignment,
-    };
+    let assignment_id = trigger_assignment(mission, &trigger);
     let decision_id = mission.allocate_id();
     mission.decisions.push(LeadDecision {
         id: decision_id,
@@ -1827,14 +2010,26 @@ fn lead_returned(
                 match trigger {
                     DecisionTrigger::Dispute { .. } => {
                         // Verified work that the Lead upheld is complete.
-                        let verified = mission
-                            .assignment(id)
-                            .is_some_and(|a| a.verified_digest.is_some());
+                        // Work edited since it was verified is verified first.
+                        let verified = mission.assignment(id).is_some_and(|a| {
+                            a.verified_digest.as_ref().is_some_and(|verified| {
+                                a.last_digest.is_empty() || *verified == a.last_digest
+                            })
+                        });
                         if verified || !policy.verification_required {
                             if let Some(a) = mission.assignment_mut(id) {
                                 a.approved_digest = a.verified_digest.clone();
                             }
                             finish_assignment(mission, id, policy, now_ms, out);
+                        } else if !policy.verification_commands.is_empty() {
+                            if let Some(a) = mission.assignment_mut(id) {
+                                a.status = AssignmentStatus::Claimed;
+                                a.verification_failures = 0;
+                                // The Lead upheld this very implementation.
+                                a.approved_digest =
+                                    Some(a.last_digest.clone()).filter(|d| !d.is_empty());
+                            }
+                            start_verification(mission, id, policy, now_ms, out);
                         } else {
                             issue(
                                 mission,
@@ -2087,6 +2282,12 @@ fn role_failed(
         ));
         return;
     }
+    if mission.paused_by_operator {
+        // Stopped by the pause, or failed while paused: the same dispatch is
+        // tried again when the operator resumes.
+        out.push(Action::Wait);
+        return;
+    }
     let mut dispatch = mission.inflight.take().expect("checked above");
     mission.accounting.usage_mut(role).failed_calls += 1;
     mission.metrics.recovery_attempts += 1;
@@ -2176,6 +2377,13 @@ fn role_failed(
     request_human(mission, request, now_ms, out);
 }
 
+/// A role answered: failures before this one are history, so later ones get
+/// the whole retry allowance.
+fn role_succeeded(mission: &mut Mission, role: Role) {
+    mission.roles.retries.remove(&role);
+    mission.recovery_note = None;
+}
+
 fn phase_for(kind: &DispatchKind) -> Phase {
     match kind.role() {
         Role::Coder => Phase::Working,
@@ -2221,6 +2429,7 @@ fn job_finished(
     now_ms: i64,
     out: &mut Vec<Action>,
 ) {
+    let was_waiting = mission.waiting_for_jobs.iter().any(|id| id == job_id);
     mission.waiting_for_jobs.retain(|id| id != job_id);
     mission.note(format!(
         "Background job {job_id} {}{}",
@@ -2231,25 +2440,22 @@ fn job_finished(
             format!(": {}", clip(detail, 160))
         }
     ));
-    if mission.waiting_for_jobs.is_empty() && mission.inflight.is_none() {
-        if let Some(id) = mission
-            .current_assignment
-            .filter(|id| mission.assignment(*id).is_some_and(|a| a.status.is_open()))
-        {
-            issue(
-                mission,
-                DispatchKind::CoderWork {
-                    assignment_id: id,
-                    resumed: true,
-                },
-                now_ms,
-                out,
-            );
-        } else {
-            begin_next(mission, policy, now_ms, out);
-        }
-    } else {
+    // Only a job the mission was held up by moves it on. One that ends while
+    // verification runs, or while the human is asked, changes nothing.
+    if !was_waiting
+        || !mission.waiting_for_jobs.is_empty()
+        || mission.inflight.is_some()
+        || matches!(mission.phase, Phase::Verifying | Phase::AwaitingHuman)
+    {
         out.push(Action::Wait);
+        return;
+    }
+    match mission
+        .current_assignment
+        .filter(|id| mission.assignment(*id).is_some_and(|a| a.status.is_open()))
+    {
+        Some(id) => continue_assignment(mission, id, now_ms, out),
+        None => begin_next(mission, policy, now_ms, out),
     }
 }
 
@@ -2267,7 +2473,26 @@ fn checkpoint_finished(
     now_ms: i64,
     out: &mut Vec<Action>,
 ) {
+    mission.pending_checkpoint = None;
     if ok {
+        if let Some(attempt) = mission
+            .recovery
+            .iter_mut()
+            .find(|a| a.fingerprint == "checkpoint")
+        {
+            attempt.resolved = true;
+            attempt.attempts = 0;
+        }
+        if commit_sha.is_empty()
+            || mission
+                .checkpoints
+                .iter()
+                .any(|c| c.commit_sha == commit_sha)
+        {
+            mission.note("Nothing new to commit; no checkpoint was needed.");
+            begin_next(mission, policy, now_ms, out);
+            return;
+        }
         let verification_id = mission
             .assignment(assignment_id)
             .and_then(|a| a.verified_by);
@@ -2281,13 +2506,6 @@ fn checkpoint_finished(
             created_at_ms: now_ms,
         });
         mission.metrics.checkpoints += 1;
-        if let Some(attempt) = mission
-            .recovery
-            .iter_mut()
-            .find(|a| a.fingerprint == "checkpoint")
-        {
-            attempt.resolved = true;
-        }
         mission.note(format!("Local checkpoint {short_sha} created."));
         begin_next(mission, policy, now_ms, out);
         return;
@@ -2331,6 +2549,25 @@ fn restart(mission: &mut Mission, policy: &Policy, now_ms: i64, out: &mut Vec<Ac
         out.push(Action::Wait);
         return;
     }
+    if mission.inflight.is_some() {
+        mission.note("Restarted with work in flight; resuming the same dispatch.");
+    }
+    carry_on(mission, true, policy, now_ms, out);
+}
+
+/// Goes on from wherever the record says the mission is. `interrupted` is
+/// passed to [`resume_inflight`].
+fn carry_on(
+    mission: &mut Mission,
+    interrupted: bool,
+    policy: &Policy,
+    now_ms: i64,
+    out: &mut Vec<Action>,
+) {
+    if mission.phase == Phase::AwaitingHuman {
+        out.push(Action::Wait);
+        return;
+    }
     if mission.phase == Phase::Verifying {
         // A verification that never finished must run again; the result it
         // might have had is unknown, and unknown is not passed.
@@ -2358,12 +2595,7 @@ fn restart(mission: &mut Mission, policy: &Policy, now_ms: i64, out: &mut Vec<Ac
         }
     }
     if mission.inflight.is_some() {
-        mission.note("Restarted with work in flight; resuming the same dispatch.");
-        resume_inflight(mission, policy, now_ms, out);
-        return;
-    }
-    if !mission.waiting_for_jobs.is_empty() {
-        out.push(Action::Wait);
+        resume_inflight(mission, interrupted, policy, now_ms, out);
         return;
     }
     begin_next(mission, policy, now_ms, out);
@@ -2385,27 +2617,16 @@ fn operator(
         }
         OperatorCommand::Resume => {
             if !mission.paused_by_operator {
-                if mission.phase == Phase::AwaitingHuman {
-                    out.push(Action::Wait);
-                    return;
-                }
-                if mission.inflight.is_none() {
-                    begin_next(mission, policy, now_ms, out);
-                } else {
-                    resume_inflight(mission, policy, now_ms, out);
-                }
+                // Whatever is in flight keeps running; sending it again would
+                // pay for the same work twice.
+                mission.note("The mission is not paused; nothing to resume.");
+                out.push(Action::Wait);
                 return;
             }
             mission.paused_by_operator = false;
             mission.pause_note = None;
             mission.note("Resumed by the operator.");
-            if mission.phase == Phase::AwaitingHuman {
-                out.push(Action::Wait);
-            } else if mission.inflight.is_some() {
-                resume_inflight(mission, policy, now_ms, out);
-            } else {
-                begin_next(mission, policy, now_ms, out);
-            }
+            carry_on(mission, false, policy, now_ms, out);
         }
         OperatorCommand::Abandon { note } => {
             mission.phase = Phase::Abandoned;
@@ -2448,7 +2669,8 @@ fn human_decided(
     now_ms: i64,
     out: &mut Vec<Action>,
 ) {
-    let Some(mut request) = mission.human_request.take().filter(|r| r.id == request_id) else {
+    // Checked before it is taken: a mistyped id must not lose the request.
+    let Some(mut request) = mission.human_request.take_if(|r| r.id == request_id) else {
         mission.note(format!("No outstanding human request #{request_id}."));
         out.push(Action::Wait);
         return;
@@ -2549,8 +2771,14 @@ fn direct_coder_after_human(
         }
         None => match interrupted {
             Some(dispatch) if !matches!(dispatch.kind, DispatchKind::LeadDecide { .. }) => {
+                let dispatch_kind = dispatch.kind.clone();
                 mission.inflight = Some(dispatch);
-                resume_inflight(mission, policy, now_ms, out);
+                if mission.paused_by_operator {
+                    mission.phase = phase_for(&dispatch_kind);
+                    out.push(Action::Wait);
+                } else {
+                    resume_inflight(mission, false, policy, now_ms, out);
+                }
             }
             _ => begin_next(mission, policy, now_ms, out),
         },
@@ -2565,7 +2793,9 @@ fn record_usage(mission: &mut Mission, role: Role, delta: &UsageDelta) {
     usage.calls += delta.calls.max(1);
     usage.input_tokens += delta.input_tokens;
     usage.output_tokens += delta.output_tokens;
-    if delta.metered_cost_usd.is_finite() && delta.metered_cost_usd > 0.0 {
+    // A subscription's calls are priced by the catalog too, but nobody is
+    // billed for them, so they never count against a metered budget.
+    if !delta.subscription && delta.metered_cost_usd.is_finite() && delta.metered_cost_usd > 0.0 {
         usage.metered_cost_usd += delta.metered_cost_usd;
     }
     usage.subscription = delta.subscription;
@@ -3632,43 +3862,14 @@ mod tests {
             dispatched_role(&[inflight(&m)].map(Action::Dispatch)),
             Some(Role::Lead)
         );
-        // The first dispute still has one evidence round used; a new dispute
-        // was opened for the new escalation, so this is its first request.
+        // It is the same dispute, so this is the second request for evidence
+        // on it.
+        assert_eq!(m.disputes.len(), 1);
         let a = go(
             &mut m,
             |m| Input::LeadReturned(decision(m, LeadVerdict::GatherAdditionalEvidence, &[])),
             &p,
             7,
-        );
-        assert_eq!(dispatched_role(&a), Some(Role::Coder));
-        go(
-            &mut m,
-            |m| Input::CoderTurnEnded(turn(m, Some(CompletionClaim::Complete), "d3")),
-            &p,
-            8,
-        );
-        go(
-            &mut m,
-            |m| {
-                Input::AdvisorReturned(advice(
-                    m,
-                    AdvisorVerdict::Escalate,
-                    &[(FindingSeverity::Blocking, "Wrong algorithm.")],
-                    "d3",
-                ))
-            },
-            &p,
-            9,
-        );
-        // Third dispute, but the controller asks the Lead on the newest one;
-        // simulate the Lead repeating gather-evidence past the bound on it.
-        let dispute_id = m.open_dispute().unwrap().id;
-        m.dispute_mut(dispute_id).unwrap().evidence_rounds = 1;
-        let a = go(
-            &mut m,
-            |m| Input::LeadReturned(decision(m, LeadVerdict::GatherAdditionalEvidence, &[])),
-            &p,
-            10,
         );
         assert!(
             matches!(a.first(), Some(Action::RequestHuman(r)) if r.kind == HumanRequestKind::UnavailableInfrastructure),
@@ -3705,6 +3906,441 @@ mod tests {
             panic!("{a:?}");
         };
         assert_eq!(d.id, before);
+    }
+
+    fn pause(m: &mut Mission, p: &Policy, now: i64) -> Vec<Action> {
+        step(
+            m,
+            Input::Operator(OperatorCommand::Pause {
+                note: String::new(),
+            }),
+            p,
+            now,
+        )
+    }
+
+    fn resume(m: &mut Mission, p: &Policy, now: i64) -> Vec<Action> {
+        step(m, Input::Operator(OperatorCommand::Resume), p, now)
+    }
+
+    fn passed(m: &Mission, digest: &str) -> Input {
+        Input::VerificationFinished(VerificationResult {
+            verification_id: m.verifications.last().unwrap().id,
+            outcome: VerificationOutcome::Passed,
+            digest: digest.into(),
+            ..VerificationResult::default()
+        })
+    }
+
+    #[test]
+    fn a_paused_mission_records_the_next_step_but_dispatches_nothing() {
+        let mut m = mission();
+        let p = policy();
+        go(&mut m, |_| Input::Start, &p, 1);
+        pause(&mut m, &p, 2);
+        // The turn that was running finishes with a claim.
+        let a = go(
+            &mut m,
+            |m| Input::CoderTurnEnded(turn(m, Some(CompletionClaim::Complete), "d1")),
+            &p,
+            3,
+        );
+        assert_eq!(a, vec![Action::Wait], "no paid review while paused");
+        assert_eq!(inflight(&m).kind.role(), Role::Advisor);
+        // The review is sent on resume, once; resuming again sends nothing.
+        let a = resume(&mut m, &p, 4);
+        assert_eq!(dispatched_role(&a), Some(Role::Advisor));
+        assert_eq!(resume(&mut m, &p, 5), vec![Action::Wait]);
+    }
+
+    #[test]
+    fn pausing_never_costs_the_role_a_failure() {
+        let mut m = mission();
+        let p = policy();
+        go(&mut m, |_| Input::Start, &p, 1);
+        let id = inflight(&m).id;
+        for round in 0..10 {
+            pause(&mut m, &p, 10 + round * 3);
+            let mut t = turn(&m, None, "");
+            t.failure = Some(TurnFailure {
+                class: FailureClass::Unknown,
+                context_exhausted: false,
+                detail: "aborted".into(),
+            });
+            let a = step(&mut m, Input::CoderTurnEnded(t), &p, 11 + round * 3);
+            assert_eq!(a, vec![Action::Wait]);
+            let a = resume(&mut m, &p, 12 + round * 3);
+            assert_eq!(dispatched_role(&a), Some(Role::Coder));
+        }
+        assert_eq!(inflight(&m).id, id);
+        assert_eq!(m.metrics.recovery_attempts, 0);
+        assert!(m.roles.retries.is_empty());
+    }
+
+    #[test]
+    fn resuming_during_verification_reruns_it_and_old_evidence_does_not_count() {
+        let mut m = mission();
+        let p = Policy {
+            verification_commands: vec!["make test".into()],
+            ..policy()
+        };
+        go(&mut m, |_| Input::Start, &p, 1);
+        go(
+            &mut m,
+            |m| Input::CoderTurnEnded(turn(m, Some(CompletionClaim::Complete), "d1")),
+            &p,
+            2,
+        );
+        go(&mut m, |m| passed(m, "d1"), &p, 3);
+        go(
+            &mut m,
+            |m| {
+                Input::AdvisorReturned(advice(
+                    m,
+                    AdvisorVerdict::Revise,
+                    &[(FindingSeverity::Blocking, "missing bounds check")],
+                    "d1",
+                ))
+            },
+            &p,
+            4,
+        );
+        let a = go(
+            &mut m,
+            |m| Input::CoderTurnEnded(turn(m, Some(CompletionClaim::Complete), "d2")),
+            &p,
+            5,
+        );
+        assert!(matches!(a.first(), Some(Action::RunVerification { .. })));
+        assert_eq!(
+            m.current().unwrap().verified_digest,
+            None,
+            "d1 passed, d2 has not"
+        );
+        pause(&mut m, &p, 6);
+        let a = resume(&mut m, &p, 7);
+        assert!(
+            matches!(a.first(), Some(Action::RunVerification { .. })),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn a_wrong_request_id_keeps_the_request() {
+        let mut m = mission();
+        let p = policy();
+        go(&mut m, |_| Input::Start, &p, 1);
+        go(
+            &mut m,
+            |m| {
+                Input::CoderTurnEnded(turn(
+                    m,
+                    Some(CompletionClaim::Blocked {
+                        reason: "needs a key".into(),
+                    }),
+                    "d1",
+                ))
+            },
+            &p,
+            2,
+        );
+        go(
+            &mut m,
+            |m| Input::LeadReturned(decision(m, LeadVerdict::RequestHumanAuthorization, &[])),
+            &p,
+            3,
+        );
+        let id = m.human_request.as_ref().unwrap().id;
+        let decide = |request_id| {
+            Input::Operator(OperatorCommand::Decide {
+                request_id,
+                decision: HumanDecision::Approve {
+                    note: String::new(),
+                },
+            })
+        };
+        assert_eq!(step(&mut m, decide(id + 100), &p, 4), vec![Action::Wait]);
+        assert_eq!(m.human_request.as_ref().map(|r| r.id), Some(id));
+        assert_eq!(m.phase, Phase::AwaitingHuman);
+        let a = step(&mut m, decide(id), &p, 5);
+        assert_eq!(dispatched_role(&a), Some(Role::Coder));
+    }
+
+    #[test]
+    fn a_success_restores_the_whole_retry_allowance() {
+        let mut m = mission();
+        let p = Policy {
+            max_dispatch_retries: 1,
+            ..policy()
+        };
+        go(&mut m, |_| Input::Start, &p, 1);
+        for now in 0..5 {
+            let id = inflight(&m).id;
+            let a = go(
+                &mut m,
+                |_| Input::RoleFailed {
+                    dispatch_id: id,
+                    role: Role::Coder,
+                    class: FailureClass::Transient,
+                    detail: "503".into(),
+                    retry_after_ms: None,
+                },
+                &p,
+                10 + now,
+            );
+            assert!(matches!(a.first(), Some(Action::RetryDispatch { .. })));
+            go(
+                &mut m,
+                |m| Input::CoderTurnEnded(turn(m, None, "d1")),
+                &p,
+                20 + now,
+            );
+        }
+        assert_eq!(m.metrics.human_requests, 0);
+    }
+
+    #[test]
+    fn a_job_ending_during_verification_does_not_send_the_coder() {
+        let mut m = mission();
+        let p = Policy {
+            verification_commands: vec!["make test".into()],
+            ..policy()
+        };
+        go(&mut m, |_| Input::Start, &p, 1);
+        go(
+            &mut m,
+            |m| Input::CoderTurnEnded(turn(m, Some(CompletionClaim::Complete), "d1")),
+            &p,
+            2,
+        );
+        let a = go(
+            &mut m,
+            |_| Input::JobFinished {
+                job_id: "bg-9".into(),
+                succeeded: true,
+                detail: String::new(),
+            },
+            &p,
+            3,
+        );
+        assert_eq!(a, vec![Action::Wait]);
+        assert_eq!(m.phase, Phase::Verifying);
+    }
+
+    #[test]
+    fn files_changed_between_verification_and_review_are_verified_again() {
+        let mut m = mission();
+        let p = Policy {
+            verification_commands: vec!["make test".into()],
+            ..policy()
+        };
+        go(&mut m, |_| Input::Start, &p, 1);
+        go(
+            &mut m,
+            |m| Input::CoderTurnEnded(turn(m, Some(CompletionClaim::Complete), "d1")),
+            &p,
+            2,
+        );
+        go(&mut m, |m| passed(m, "d1"), &p, 3);
+        let a = go(
+            &mut m,
+            |m| Input::AdvisorReturned(advice(m, AdvisorVerdict::Proceed, &[], "d2")),
+            &p,
+            4,
+        );
+        assert!(
+            matches!(a.first(), Some(Action::RunVerification { .. })),
+            "{a:?}"
+        );
+        let a = go(&mut m, |m| passed(m, "d2"), &p, 5);
+        assert_eq!(a, vec![Action::Completed], "d2 is verified and approved");
+    }
+
+    #[test]
+    fn the_lead_upholding_unverified_edits_verifies_them_first() {
+        let mut m = mission();
+        let p = Policy {
+            verification_commands: vec!["make test".into()],
+            ..policy()
+        };
+        go(&mut m, |_| Input::Start, &p, 1);
+        go(
+            &mut m,
+            |m| Input::CoderTurnEnded(turn(m, Some(CompletionClaim::Complete), "d1")),
+            &p,
+            2,
+        );
+        go(&mut m, |m| passed(m, "d1"), &p, 3);
+        go(
+            &mut m,
+            |m| {
+                Input::AdvisorReturned(advice(
+                    m,
+                    AdvisorVerdict::Revise,
+                    &[(FindingSeverity::Blocking, "wrong algorithm")],
+                    "d1",
+                ))
+            },
+            &p,
+            4,
+        );
+        // The Coder edits, then disagrees instead of claiming.
+        let mut t = turn(&m, None, "d2");
+        t.disagreement = Some("the algorithm is right".into());
+        go(&mut m, |_| Input::CoderTurnEnded(t), &p, 5);
+        let a = go(
+            &mut m,
+            |m| Input::LeadReturned(decision(m, LeadVerdict::ContinueCurrentApproach, &[])),
+            &p,
+            6,
+        );
+        assert!(
+            matches!(a.first(), Some(Action::RunVerification { .. })),
+            "{a:?}"
+        );
+        let a = go(&mut m, |m| passed(m, "d2"), &p, 7);
+        assert_eq!(a, vec![Action::Completed]);
+    }
+
+    #[test]
+    fn proceed_with_a_blocking_finding_is_a_revision() {
+        let mut m = mission();
+        let p = policy();
+        go(&mut m, |_| Input::Start, &p, 1);
+        go(
+            &mut m,
+            |m| Input::CoderTurnEnded(turn(m, Some(CompletionClaim::Complete), "d1")),
+            &p,
+            2,
+        );
+        let a = go(
+            &mut m,
+            |m| {
+                Input::AdvisorReturned(advice(
+                    m,
+                    AdvisorVerdict::Proceed,
+                    &[(FindingSeverity::Blocking, "loses data on error")],
+                    "d1",
+                ))
+            },
+            &p,
+            3,
+        );
+        assert_eq!(dispatched_role(&a), Some(Role::Coder));
+        assert!(matches!(
+            inflight(&m).kind,
+            DispatchKind::CoderRevise { .. }
+        ));
+    }
+
+    #[test]
+    fn endless_lead_decisions_on_one_assignment_reach_the_human() {
+        let mut m = mission();
+        let p = policy();
+        go(&mut m, |_| Input::Start, &p, 1);
+        let mut now = 2;
+        while m.phase != Phase::AwaitingHuman {
+            assert!(now < 200, "never reached the human");
+            go(
+                &mut m,
+                |m| {
+                    Input::CoderTurnEnded(turn(
+                        m,
+                        Some(CompletionClaim::Blocked {
+                            reason: "still stuck".into(),
+                        }),
+                        "d1",
+                    ))
+                },
+                &p,
+                now,
+            );
+            if m.phase == Phase::AwaitingHuman {
+                break;
+            }
+            go(
+                &mut m,
+                |m| Input::LeadReturned(decision(m, LeadVerdict::PerformCorrectiveWork, &["x"])),
+                &p,
+                now + 1,
+            );
+            now += 2;
+        }
+        assert_eq!(m.decisions.len(), MAX_DECISIONS_PER_ASSIGNMENT);
+        let id = m.human_request.as_ref().unwrap().id;
+        let a = go(
+            &mut m,
+            |_| {
+                Input::Operator(OperatorCommand::Decide {
+                    request_id: id,
+                    decision: HumanDecision::Approve {
+                        note: String::new(),
+                    },
+                })
+            },
+            &p,
+            now + 5,
+        );
+        assert_eq!(dispatched_role(&a), Some(Role::Coder));
+    }
+
+    #[test]
+    fn a_checkpoint_interrupted_by_a_pause_or_restart_is_still_made() {
+        let mut m = mission();
+        m.authorization.git_mode = crate::mission::GitMode::LocalCheckpoints;
+        let p = policy();
+        go(&mut m, |_| Input::Start, &p, 1);
+        go(
+            &mut m,
+            |m| Input::CoderTurnEnded(turn(m, Some(CompletionClaim::Complete), "d1")),
+            &p,
+            2,
+        );
+        let approval = Input::AdvisorReturned(advice(&m, AdvisorVerdict::Proceed, &[], "d1"));
+        pause(&mut m, &p, 3);
+        assert_eq!(step(&mut m, approval, &p, 4), vec![Action::Wait]);
+        let a = resume(&mut m, &p, 5);
+        assert!(
+            matches!(a.first(), Some(Action::Checkpoint { .. })),
+            "{a:?}"
+        );
+        // The process dies before the result arrives.
+        let a = go(&mut m, |_| Input::Restart, &p, 6);
+        let Some(Action::Checkpoint { assignment_id, .. }) = a.first() else {
+            panic!("{a:?}");
+        };
+        let a = go(
+            &mut m,
+            |_| Input::CheckpointFinished {
+                assignment_id: *assignment_id,
+                ok: true,
+                commit_sha: "abc".into(),
+                short_sha: "abc".into(),
+                message: "feat".into(),
+                detail: String::new(),
+                needs_remediation: false,
+            },
+            &p,
+            7,
+        );
+        assert_eq!(a, vec![Action::Completed]);
+        assert_eq!(m.checkpoints.len(), 1);
+    }
+
+    #[test]
+    fn subscription_calls_never_consume_the_metered_budget() {
+        let mut m = mission();
+        record_usage(
+            &mut m,
+            Role::Advisor,
+            &UsageDelta {
+                calls: 1,
+                metered_cost_usd: 3.0,
+                subscription: true,
+                ..UsageDelta::default()
+            },
+        );
+        assert_eq!(m.accounting.total_metered_usd(), 0.0);
     }
 
     #[test]

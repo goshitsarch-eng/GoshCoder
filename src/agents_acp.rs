@@ -2151,6 +2151,7 @@ impl Runs {
             serving,
             preset,
             held: false,
+            approving_all: false,
             left_out,
             agent,
             shared,
@@ -2303,6 +2304,9 @@ struct AcpSession {
     /// Whether the agent itself holds the session to reading: its run
     /// cannot change anything, or it is in the agent's planning mode.
     held: bool,
+    /// Whether it was last put in the agent's own mode for allowing
+    /// everything.
+    approving_all: bool,
     /// The MCP servers of the user's it was not given, each with why.
     left_out: Vec<String>,
     agent: Arc<Agent>,
@@ -2473,8 +2477,7 @@ impl AcpSession {
         };
         if let Some(value) = wanted {
             let set = self.set("mode", &value);
-            // A lesser mode left in place is not what was asked for.
-            return if own_mode { set } else { Ok(()) };
+            return self.mode_was_set(set, permissions, own_mode);
         }
         // The older way of listing modes.
         let legacy_planning = legacy_reading.clone().filter(|_| !profile.reads_by_asking);
@@ -2499,11 +2502,32 @@ impl AcpSession {
                 json!({"sessionId": self.shared.session, "modeId": mode}),
                 REQUEST_TIMEOUT,
             );
-            match set {
-                Ok(_) => self.legacy_mode = Some(mode),
-                Err(failure) if own_mode => return Err(failure),
-                Err(_) => {}
-            }
+            let set = set.map(|_| self.legacy_mode = Some(mode));
+            return self.mode_was_set(set, permissions, own_mode);
+        }
+        Ok(())
+    }
+
+    /// Settles what a refused change of mode means. A lesser mode than the
+    /// one for allowing everything is not what was asked for; an agent still
+    /// allowing everything cannot be said to ask; and one that did not enter
+    /// its reading mode is not held to reading.
+    fn mode_was_set(
+        &mut self,
+        set: Result<(), Failure>,
+        permissions: Permissions,
+        own_mode: bool,
+    ) -> Result<(), Failure> {
+        let Err(failure) = set else {
+            self.approving_all = own_mode;
+            return Ok(());
+        };
+        if permissions == Permissions::ReadOnly {
+            self.held = self.serving == Serving::Reading;
+            self.shared.allow_reads.store(false, Ordering::Release);
+        }
+        if own_mode || self.approving_all {
+            return Err(failure);
         }
         Ok(())
     }

@@ -1026,7 +1026,11 @@ pub fn parse_json_with_repair(input: &str) -> Result<Value, serde_json::Error> {
 /// Parses an incomplete JSON value, completing strings and containers where
 /// possible. It is intended for a live preview, not validation of final input.
 pub fn parse_partial_json(input: &str) -> Result<Value, PartialJsonError> {
-    let mut parser = PartialJsonParser { input, position: 0 };
+    let mut parser = PartialJsonParser {
+        input,
+        position: 0,
+        depth: 0,
+    };
     parser.skip_whitespace();
     if parser.at_end() {
         return Err(PartialJsonError::Incomplete);
@@ -1037,7 +1041,11 @@ pub fn parse_partial_json(input: &str) -> Result<Value, PartialJsonError> {
 struct PartialJsonParser<'a> {
     input: &'a str,
     position: usize,
+    depth: usize,
 }
+
+/// serde_json's own limit; deeper input is refused there as well.
+const MAX_PARTIAL_JSON_DEPTH: usize = 128;
 
 impl PartialJsonParser<'_> {
     fn at_end(&self) -> bool {
@@ -1057,8 +1065,19 @@ impl PartialJsonParser<'_> {
     fn parse_value(&mut self) -> Result<Value, PartialJsonError> {
         self.skip_whitespace();
         match self.byte() {
-            Some(b'{') => self.parse_object(),
-            Some(b'[') => self.parse_array(),
+            Some(b'{' | b'[') if self.depth >= MAX_PARTIAL_JSON_DEPTH => {
+                Err(PartialJsonError::Incomplete)
+            }
+            Some(open @ (b'{' | b'[')) => {
+                self.depth += 1;
+                let value = if open == b'{' {
+                    self.parse_object()
+                } else {
+                    self.parse_array()
+                };
+                self.depth -= 1;
+                value
+            }
             Some(b'"') => self.parse_string().map(Value::String),
             Some(b't') => self.parse_literal("true", Value::Bool(true)),
             Some(b'f') => self.parse_literal("false", Value::Bool(false)),

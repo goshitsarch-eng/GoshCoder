@@ -3205,21 +3205,30 @@ pub fn parse_advice(text: &str) -> Advice {
     let sections = sections_of(&text);
 
     let status_text = sections[5].join(" ").to_ascii_lowercase();
-    let status = status_from(&status_text).unwrap_or_else(|| {
-        // No status section: accept an explicit status line anywhere near
-        // the end, and nothing looser than that.
-        text.lines()
-            .rev()
-            .take(6)
-            .find_map(|line| {
-                let lower = line.to_ascii_lowercase();
-                lower
-                    .contains("status")
-                    .then(|| status_from(&lower))
-                    .flatten()
-            })
-            .unwrap_or(Status::Unclear)
+    // "Recommendation status: proceed" says it outright; what is written
+    // around it may mention the other words.
+    let stated = text.lines().rev().find_map(|line| {
+        section_heading(line).filter(|section| *section == 5)?;
+        let (_, value) = line.split_once(':')?;
+        status_from(&value.to_ascii_lowercase())
     });
+    let status = stated
+        .or_else(|| status_from(&status_text))
+        .unwrap_or_else(|| {
+            // No status section: accept an explicit status line anywhere near
+            // the end, and nothing looser than that.
+            text.lines()
+                .rev()
+                .take(6)
+                .find_map(|line| {
+                    let lower = line.to_ascii_lowercase();
+                    lower
+                        .contains("status")
+                        .then(|| status_from(&lower))
+                        .flatten()
+                })
+                .unwrap_or(Status::Unclear)
+        });
 
     let assessment = sections[0]
         .iter()
@@ -3284,15 +3293,25 @@ fn says_none(item: &str) -> bool {
 
 fn status_from(text: &str) -> Option<Status> {
     // The earliest verdict word wins: "revise (do not proceed until...)".
-    [
-        ("proceed", Status::Proceed),
-        ("revise", Status::Revise),
-        ("escalate", Status::Escalate),
-    ]
-    .into_iter()
-    .filter_map(|(word, status)| text.find(word).map(|position| (position, status)))
-    .min_by_key(|(position, _)| *position)
-    .map(|(_, status)| status)
+    // Whole words, so a "revised plan" asks for nothing, and "do not
+    // proceed" is no leave to proceed.
+    let words: Vec<&str> = text
+        .split(|character: char| !character.is_alphanumeric() && character != '\'')
+        .filter(|word| !word.is_empty())
+        .collect();
+    words.iter().enumerate().find_map(|(at, word)| match *word {
+        "proceed"
+            if words[at.saturating_sub(2)..at].iter().any(|before| {
+                matches!(*before, "not" | "don't" | "cannot" | "can't" | "never")
+            }) =>
+        {
+            Some(Status::Revise)
+        }
+        "proceed" => Some(Status::Proceed),
+        "revise" => Some(Status::Revise),
+        "escalate" => Some(Status::Escalate),
+        _ => None,
+    })
 }
 
 fn first_sentences(text: &str, limit: usize) -> String {
@@ -4961,10 +4980,6 @@ impl Service {
 
         let primary_executor_norm = settings
             .primary_model_for_independence
-            .trim()
-            .split(':')
-            .next()
-            .unwrap_or("")
             .trim()
             .to_ascii_lowercase();
         // R6-15: Authorize substitution strictly from the ACTUAL pinned authentication
@@ -6928,6 +6943,23 @@ mod tests {
     /// the request named before it answered. The bridge reports that as a
     /// call the agent made, and the reply was discarded as "the advisor
     /// tried to call a tool", which paused the session.
+    #[test]
+    fn a_verdict_is_read_from_its_words() {
+        assert_eq!(
+            status_from("the revised plan is fine; proceed"),
+            Some(Status::Proceed)
+        );
+        assert_eq!(status_from("do not proceed"), Some(Status::Revise));
+        assert_eq!(
+            status_from("revise (do not proceed until fixed)"),
+            Some(Status::Revise)
+        );
+        let advice = parse_advice(
+            "### 1. Assessment\nGood.\n\n### 6. Recommendation status\nI would revise nothing in the revised plan.\n\nRecommendation status: proceed",
+        );
+        assert_eq!(advice.status, Status::Proceed);
+    }
+
     #[test]
     fn an_agent_advisor_that_reads_before_it_answers_is_heard() {
         let (service, settings, board, _bridge) = agent_advisor(Arc::new(|_, events, _| {

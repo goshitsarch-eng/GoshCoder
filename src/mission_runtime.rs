@@ -28,7 +28,7 @@ use std::{
         mpsc::{self, Receiver, Sender},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde_json::{Value, json};
@@ -145,6 +145,15 @@ struct Inner {
     results_tx: Sender<Worker>,
     results_rx: Mutex<Receiver<Worker>>,
     pending_coder: Mutex<Option<PendingCoder>>,
+    /// The dispatch the Coder's session is working on right now. A turn that
+    /// did not come from the engine is not the engine's business.
+    active_turn: Mutex<Option<String>>,
+    /// Held while this session is the one that runs the mission.
+    driver: Mutex<Option<fs::File>>,
+    /// One-shot commands change the record and leave the work to a session.
+    record_only: AtomicBool,
+    last_poll: Mutex<Option<Instant>>,
+    seen_record: Mutex<Option<std::time::SystemTime>>,
     worker_cancel: Mutex<Option<CancellationToken>>,
     verifying: Mutex<Option<Verifying>>,
     turn_baseline: Mutex<Option<BTreeMap<String, String>>>,
@@ -152,6 +161,104 @@ struct Inner {
     shown_notices: Mutex<Vec<String>>,
     load_error: Mutex<Option<String>>,
     read_only: bool,
+}
+
+/// Where an operator command went.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Applied {
+    /// This session runs the mission and carried it out.
+    Here,
+    /// Another process runs the mission and was given the command.
+    Forwarded,
+}
+
+const DRIVEN_ELSEWHERE: &str = "another GoshCoder session is running the mission in this workspace";
+
+/// How `target` is paid for, or `None` when its credential cannot be
+/// resolved. A server on this computer or the local network is nobody's bill.
+pub fn billing_of(catalog: &Catalog, target: &RoleModel) -> Option<advisor::Billing> {
+    let free = |label: &str| advisor::Billing {
+        kind: BillingKind::Subscription,
+        label: label.to_owned(),
+    };
+    if crate::agents::is_agent_provider(&target.provider) {
+        return Some(advisor::Billing {
+            kind: BillingKind::AgentSignIn,
+            label: "coding agent sign-in".to_owned(),
+        });
+    }
+    let resolved = catalog.resolve_model(&target.reference()).ok()?;
+    let environment = catalog.auth_overview(&target.provider).environment;
+    let mechanism = target.auth.unwrap_or_else(|| resolved.auth().mechanism());
+    let billing = advisor::billing(&target.provider, mechanism, &environment);
+    if billing.kind == BillingKind::ApiUsage && is_local_address(&resolved.model.base_url) {
+        return Some(free("a server on this computer or network"));
+    }
+    Some(billing)
+}
+
+/// Whether using it is charged by the request.
+pub fn is_metered(billing: &advisor::Billing) -> bool {
+    matches!(
+        billing.kind,
+        BillingKind::ApiUsage | BillingKind::Gateway | BillingKind::CloudAccount
+    )
+}
+
+fn is_local_address(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = authority.rsplit('@').next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.split(':').next().unwrap_or_default(),
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".local") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+/// Why `role` may not use `target` whatever the budget: it is charged by the
+/// request and the human did not allow that for the role.
+fn billing_refusal(catalog: &Catalog, role: Role, target: &RoleModel) -> Option<String> {
+    if target.metered_allowed {
+        return None;
+    }
+    let billing = billing_of(catalog, target).filter(is_metered)?;
+    Some(format!(
+        "{} is paid by use ({}) and metered charges are not allowed for the {}. Allow them for this role in `goshcoder setup`, or choose a subscription or a coding agent",
+        target.reference(),
+        billing.label,
+        role.title()
+    ))
+}
+
+/// Follows a change of the configured budget into a running mission. Returns
+/// whether the record changed.
+fn adopt_budget(mission: &mut Mission, configured: &crate::mission::BudgetLimits) -> bool {
+    let authorization = &mut mission.authorization;
+    let Some(seen) = authorization.team_budget.as_ref() else {
+        authorization.team_budget = Some(configured.clone());
+        return true;
+    };
+    if seen == configured {
+        return false;
+    }
+    if seen.max_spend_usd != configured.max_spend_usd {
+        authorization.budget.max_spend_usd = configured.max_spend_usd;
+    }
+    if seen.roles != configured.roles {
+        authorization.budget.roles = configured.roles.clone();
+    }
+    authorization.team_budget = Some(configured.clone());
+    authorization.revision += 1;
+    mission.note("The mission now follows the changed team budget.");
+    true
 }
 
 /// The 3.0 engine bound to one workspace, shared by the interface thread and
@@ -199,18 +306,8 @@ impl MissionRuntime {
                 }
             };
         let store = MissionStore::new(agent_dir, workspace_root);
-        let mission = match store.load() {
-            Ok(Some(loaded)) => {
-                if loaded.recovered_from_previous {
-                    notices.push(
-                        NOTICE_KIND,
-                        "The mission record was torn; the previous version was restored.",
-                    );
-                }
-                let mut mission = loaded.mission;
-                if loaded.quarantined_journal_lines > 0 {
-                    mission.note("A torn journal line was quarantined on load.");
-                }
+        let mission = match store.view() {
+            Ok(Some(mission)) => {
                 background.restore_records(&mission.jobs);
                 Some(mission)
             }
@@ -240,6 +337,11 @@ impl MissionRuntime {
                 results_tx,
                 results_rx: Mutex::new(results_rx),
                 pending_coder: Mutex::new(None),
+                active_turn: Mutex::new(None),
+                driver: Mutex::new(None),
+                record_only: AtomicBool::new(false),
+                last_poll: Mutex::new(None),
+                seen_record: Mutex::new(None),
                 worker_cancel: Mutex::new(None),
                 verifying: Mutex::new(None),
                 turn_baseline: Mutex::new(None),
@@ -305,20 +407,144 @@ impl MissionRuntime {
     /// Replaces the team configuration (after the wizard or a CLI edit).
     pub fn set_team(&self, team: TeamSettings) {
         let team = team.sanitized();
+        let budget = team.budget.clone();
         *lock(&self.inner.policy) = team.policy();
         *lock(&self.inner.team) = team;
+        if self.is_driving()
+            && let Some(mission) = lock(&self.inner.mission).as_mut()
+            && !mission.phase.is_terminal()
+            && adopt_budget(mission, &budget)
+        {
+            let _ = self.inner.store.save(mission);
+        }
     }
 
-    /// Why `target` must not be dispatched now: it may incur metered charges
-    /// and the authorized metered budget leaves nothing to spend. A `$0`
-    /// budget therefore refuses metered models while unmetered ones run.
-    fn metered_refusal(mission: &Mission, target: &RoleModel) -> Option<String> {
-        if !target.metered_allowed {
-            return None;
+    // -----------------------------------------------------------------------
+    // Which session runs the mission
+
+    pub fn is_driving(&self) -> bool {
+        lock(&self.inner.driver).is_some()
+    }
+
+    /// Makes this a one-shot command: it changes the record, and the session
+    /// that runs the mission does the work.
+    pub fn set_record_only(&self) {
+        self.inner.record_only.store(true, Ordering::Release);
+    }
+
+    /// Becomes the session that runs the mission, reading what another one
+    /// may have done since this one opened. Returns whether it just became so.
+    fn drive(&self) -> Result<bool, String> {
+        if self.is_driving() {
+            return Ok(false);
+        }
+        if self.inner.read_only {
+            return Err("this session is read-only".to_owned());
+        }
+        let file = self
+            .inner
+            .store
+            .try_drive()
+            .map_err(|e| format!("cannot take over the mission record: {e}"))?
+            .ok_or_else(|| DRIVEN_ELSEWHERE.to_owned())?;
+        *lock(&self.inner.driver) = Some(file);
+        match self.inner.store.load() {
+            Ok(Some(loaded)) => {
+                let mut mission = loaded.mission;
+                if loaded.recovered_from_previous {
+                    self.inner.notices.push(
+                        NOTICE_KIND,
+                        "The mission record was torn; the previous version was restored.",
+                    );
+                }
+                if loaded.quarantined_journal_lines > 0 {
+                    self.inner
+                        .notices
+                        .push(NOTICE_KIND, "A torn journal line was set aside.");
+                }
+                self.inner.store.sync_journal_seq(&mut mission);
+                let mut guard = lock(&self.inner.mission);
+                let same = guard.as_ref().is_some_and(|m| {
+                    m.id == mission.id && m.updated_at_ms == mission.updated_at_ms
+                });
+                if same {
+                    if let Some(current) = guard.as_mut() {
+                        current.journal_seq = mission.journal_seq;
+                    }
+                } else {
+                    self.inner.background.restore_records(&mission.jobs);
+                    *guard = Some(mission);
+                }
+            }
+            Ok(None) => *lock(&self.inner.mission) = None,
+            Err(error) => {
+                *lock(&self.inner.driver) = None;
+                return Err(format!("mission record unreadable: {error}"));
+            }
+        }
+        Ok(true)
+    }
+
+    /// Lets another session run the mission.
+    fn stop_driving(&self) {
+        *lock(&self.inner.driver) = None;
+    }
+
+    fn stop_driving_if_idle(&self) {
+        if !self.is_active() {
+            self.stop_driving();
+        }
+    }
+
+    /// What reading the record from disk shows, for a session that does not
+    /// run the mission. Returns whether anything changed.
+    fn refresh_view(&self) -> bool {
+        let modified = self.inner.store.record_modified();
+        {
+            let mut seen = lock(&self.inner.seen_record);
+            if *seen == modified {
+                return false;
+            }
+            *seen = modified;
+        }
+        match self.inner.store.view() {
+            Ok(Some(mission)) => {
+                *lock(&self.inner.mission) = Some(mission);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this is the first call in a while; the disk is not asked on
+    /// every frame.
+    fn poll_due(&self) -> bool {
+        let mut last = lock(&self.inner.last_poll);
+        if last.is_some_and(|at| at.elapsed() < Duration::from_millis(500)) {
+            return false;
+        }
+        *last = Some(Instant::now());
+        true
+    }
+
+    /// Why `target` must not be dispatched now: it is charged by the request
+    /// and either the human did not allow that for the role, or the
+    /// authorized budget leaves nothing to spend. A `$0` budget therefore
+    /// refuses metered models while unmetered ones run.
+    fn metered_refusal(&self, mission: &Mission, role: Role, target: &RoleModel) -> Option<String> {
+        if let Some(refusal) = billing_refusal(&self.inner.catalog, role, target) {
+            return Some(refusal);
         }
         let max = mission.authorization.budget.max_spend_usd?;
         let total = mission.accounting.total_metered_usd();
-        (total >= max).then(|| {
+        if total < max {
+            return None;
+        }
+        // The flag alone does not make a model metered, but one whose
+        // billing cannot be told is not assumed to be free.
+        let metered = billing_of(&self.inner.catalog, target)
+            .map_or(target.metered_allowed, |billing| is_metered(&billing));
+        metered.then(|| {
             format!(
                 "{} may incur metered charges, but the authorized metered budget of ${max:.2} leaves nothing to spend (${total:.4} recorded)",
                 target.reference()
@@ -328,11 +554,13 @@ impl MissionRuntime {
 
     /// The model a role is currently on, honoring fallbacks.
     pub fn current_model(&self, role: Role) -> Option<RoleModel> {
-        let team = lock(&self.inner.team);
+        // The mission before the team, as everywhere else: the other order
+        // could wait on a thread that waits on this one.
         let index = lock(&self.inner.mission)
             .as_ref()
             .and_then(|m| m.roles.fallback_index.get(&role).copied())
             .unwrap_or(0);
+        let team = lock(&self.inner.team);
         team.role(role)
             .at(index)
             .or_else(|| team.role(role).at(0))
@@ -390,7 +618,54 @@ impl MissionRuntime {
         if objective.is_empty() {
             return Err("an objective is required".into());
         }
+        for role in Role::ALL {
+            if let Some(refusal) =
+                billing_refusal(&self.inner.catalog, role, &team.role(role).primary)
+            {
+                return Err(refusal);
+            }
+        }
+        self.drive()?;
+        let started = self.start_driving(options, objective, &team, ctx);
+        if started.is_err() {
+            self.stop_driving_if_idle();
+        }
+        started
+    }
+
+    fn start_driving(
+        &self,
+        options: StartOptions,
+        objective: String,
+        team: &TeamSettings,
+        ctx: Ctx<'_>,
+    ) -> Result<String, String> {
         let _lock = self.inner.store.lock().map_err(|e| e.to_string())?;
+        let now = now_ms();
+        let defaults = &team.authorization;
+        let scope_policy = options.scope_policy.unwrap_or(defaults.scope_policy);
+        let explicit_roadmap = !options.roadmap_paths.is_empty();
+        let roadmap = if explicit_roadmap {
+            load_roadmap(
+                &self.inner.workspace_root,
+                &options.roadmap_paths,
+                true,
+                now,
+            )?
+        } else if scope_policy == ScopePolicy::StrictTaskScope {
+            // Strictly the task: a roadmap that happens to be in the
+            // workspace was not asked for.
+            None
+        } else {
+            load_roadmap(
+                &self.inner.workspace_root,
+                &defaults.roadmap_paths,
+                false,
+                now,
+            )?
+        }
+        // A roadmap with nothing left to do is no plan for this objective.
+        .filter(|roadmap| !roadmap.all_settled());
         {
             let guard = lock(&self.inner.mission);
             if let Some(existing) = guard.as_ref() {
@@ -407,13 +682,11 @@ impl MissionRuntime {
                     .map_err(|e| format!("could not archive the finished mission: {e}"))?;
             }
         }
-        let now = now_ms();
         let mut mission = Mission::new(self.inner.workspace_root.to_string_lossy(), objective, now);
         if let Some(title) = options.title.filter(|t| !t.trim().is_empty()) {
             mission.title = clip(title.trim(), 96);
         }
-        let defaults = &team.authorization;
-        mission.authorization.scope_policy = options.scope_policy.unwrap_or(defaults.scope_policy);
+        mission.authorization.scope_policy = scope_policy;
         mission.authorization.exclusions = defaults
             .exclusions
             .iter()
@@ -434,16 +707,17 @@ impl MissionRuntime {
             .map(|r| r.repo_id.clone())
             .collect();
         mission.authorization.budget = team.budget.clone();
+        mission.authorization.team_budget = Some(team.budget.clone());
         if let Some(max) = options.max_spend_usd {
             mission.authorization.budget.max_spend_usd = Some(max);
         }
         mission.authorization.revision = 1;
-        let roadmap_paths = if options.roadmap_paths.is_empty() {
-            defaults.roadmap_paths.clone()
-        } else {
-            options.roadmap_paths.clone()
-        };
-        mission.roadmap = load_roadmap(&self.inner.workspace_root, &roadmap_paths, now);
+        mission.roadmap = roadmap;
+        if explicit_roadmap && mission.roadmap.is_none() {
+            mission.note(
+                "The roadmap has no open phase, so the mission works on the objective alone.",
+            );
+        }
         mission.progress_file = Some(
             options
                 .progress_file
@@ -468,33 +742,150 @@ impl MissionRuntime {
 
     /// The process restarted (or the session just opened) with a mission on
     /// disk.
-    pub fn restart(&self, ctx: Ctx<'_>) {
+    pub fn restart(&self, ctx: Ctx<'_>) -> Result<(), String> {
+        if !self.is_active() {
+            return Ok(());
+        }
+        self.drive()?;
+        self.stop_driving_if_idle();
+        self.go_on(ctx);
+        Ok(())
+    }
+
+    /// Picks the mission up where the record says, as the session that runs
+    /// it.
+    fn go_on(&self, ctx: Ctx<'_>) {
         if !self.is_active() {
             return;
         }
+        self.reload_team();
+        self.reconcile_jobs_after_restart();
         self.inner
             .coder_session_fresh
             .store(true, Ordering::Release);
-        self.reconcile_verification_after_restart();
         self.apply(Input::Restart, ctx);
     }
 
-    pub fn operator(&self, command: OperatorCommand, ctx: Ctx<'_>) -> Result<(), String> {
-        if !self.has_mission() {
-            return Err("no mission in this workspace".into());
-        }
+    pub fn operator(&self, command: OperatorCommand, ctx: Ctx<'_>) -> Result<Applied, String> {
         if self.inner.read_only {
             return Err("this session is read-only".into());
         }
-        if matches!(
-            command,
-            OperatorCommand::Pause { .. } | OperatorCommand::Abandon { .. }
-        ) {
-            self.cancel_inflight_work();
-            *lock(&self.inner.pending_coder) = None;
+        let took_over = match self.drive() {
+            Ok(took_over) => took_over,
+            Err(reason) if reason == DRIVEN_ELSEWHERE => {
+                *lock(&self.inner.seen_record) = None;
+                self.refresh_view();
+                self.check_command(&command)?;
+                let command = serde_json::to_value(&command).map_err(|e| e.to_string())?;
+                self.inner
+                    .store
+                    .send_command(&command)
+                    .map_err(|e| format!("the command could not be handed over: {e}"))?;
+                return Ok(Applied::Forwarded);
+            }
+            Err(reason) => return Err(reason),
+        };
+        let paused = lock(&self.inner.mission)
+            .as_ref()
+            .is_some_and(|m| m.paused_by_operator);
+        if took_over && matches!(command, OperatorCommand::Resume) && !paused && self.is_active() {
+            // The session that ran it is gone; this one goes on from there.
+            if self.inner.record_only.load(Ordering::Acquire) {
+                self.stop_driving();
+                return Err(
+                    "the mission is not paused; open `goshcoder` here, or use `goshcoder mission run`, to go on with it"
+                        .to_owned(),
+                );
+            }
+            self.go_on(ctx);
+            return Ok(Applied::Here);
+        }
+        if let Err(reason) = self.check_command(&command) {
+            if took_over {
+                self.stop_driving();
+            }
+            return Err(reason);
+        }
+        match command {
+            OperatorCommand::Pause { .. } | OperatorCommand::Abandon { .. } => {
+                self.stop_work(ctx);
+            }
+            OperatorCommand::Resume | OperatorCommand::Decide { .. } => {
+                // The human may have just raised a budget or changed a model.
+                self.reload_team();
+                if took_over {
+                    self.reconcile_jobs_after_restart();
+                }
+                // Whatever was said in the session since is not the mission's;
+                // the next brief stands on its own.
+                self.inner
+                    .coder_session_fresh
+                    .store(true, Ordering::Release);
+            }
         }
         self.apply(Input::Operator(command), ctx);
-        Ok(())
+        Ok(Applied::Here)
+    }
+
+    /// Whether the command makes sense for the mission as it stands.
+    fn check_command(&self, command: &OperatorCommand) -> Result<(), String> {
+        let guard = lock(&self.inner.mission);
+        let Some(mission) = guard.as_ref() else {
+            return Err("no mission in this workspace".into());
+        };
+        if mission.phase.is_terminal() {
+            return Err(format!(
+                "the mission has already ended ({})",
+                mission.phase.title()
+            ));
+        }
+        match command {
+            OperatorCommand::Decide { request_id, .. } => match mission.human_request.as_ref() {
+                None => Err("the mission is not waiting for a decision".into()),
+                Some(request) if request.id != *request_id => Err(format!(
+                    "there is no request #{request_id}; the one waiting for a decision is #{}",
+                    request.id
+                )),
+                Some(_) => Ok(()),
+            },
+            OperatorCommand::Resume if !mission.paused_by_operator => {
+                Err(match mission.human_request.as_ref() {
+                    Some(request) if mission.phase == Phase::AwaitingHuman => format!(
+                        "the mission is waiting for your decision, not paused; answer with `mission decide {} approve|deny`",
+                        request.id
+                    ),
+                    _ => "the mission is not paused".to_owned(),
+                })
+            }
+            OperatorCommand::Pause { .. } if mission.paused_by_operator => {
+                Err("the mission is already paused".into())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Stops everything in progress: the Coder's turn, an Advisor or Lead
+    /// call, and a managed verification. The record keeps where they were.
+    fn stop_work(&self, ctx: Ctx<'_>) {
+        self.cancel_inflight_work();
+        *lock(&self.inner.pending_coder) = None;
+        let verifying = lock(&self.inner.verifying).take();
+        if let Some(verifying) = verifying {
+            let _ = self.inner.background.cancel_job(&verifying.job_id);
+            self.inner
+                .activity
+                .clear_role(RoleId::BackgroundJobs, ActivityState::Idle, "stopped");
+        }
+        if self.coder_turn_running()
+            && let Some(session) = ctx.session
+        {
+            session.agent().abort();
+        }
+    }
+
+    /// Whether the session is in a turn the engine sent.
+    pub fn coder_turn_running(&self) -> bool {
+        lock(&self.inner.active_turn).is_some()
     }
 
     /// Cancels an Advisor or Lead call in progress.
@@ -506,6 +897,15 @@ impl MissionRuntime {
 
     /// Archives a finished mission so a new one can start.
     pub fn archive_finished(&self) -> Result<Option<PathBuf>, String> {
+        let took_over = self.drive()?;
+        let archived = self.archive_driving();
+        if took_over || archived.is_ok() {
+            self.stop_driving();
+        }
+        archived
+    }
+
+    fn archive_driving(&self) -> Result<Option<PathBuf>, String> {
         let _lock = self.inner.store.lock().map_err(|e| e.to_string())?;
         let mut guard = lock(&self.inner.mission);
         let Some(mission) = guard.as_ref() else {
@@ -527,11 +927,74 @@ impl MissionRuntime {
     // Inputs from the session
 
     /// The Coder dispatch waiting to be sent, if any.
-    pub fn take_coder_dispatch(&self) -> Option<PendingCoder> {
+    ///
+    /// The session is put on the model the team gives the Coder first, so a
+    /// fallback, or a model picked for chatting in between, is never what
+    /// decides who does the work.
+    pub fn take_coder_dispatch(&self, ctx: Ctx<'_>) -> Option<PendingCoder> {
         if !self.is_running() {
             return None;
         }
-        lock(&self.inner.pending_coder).take()
+        let pending = lock(&self.inner.pending_coder).take()?;
+        let wanted = lock(&self.inner.mission)
+            .as_ref()
+            .and_then(|m| m.inflight.as_ref())
+            .is_some_and(|d| d.id == pending.dispatch.id);
+        if !wanted {
+            return None;
+        }
+        if let Some(session) = ctx.session
+            && let Err(detail) = self.put_session_on_coder_model(session)
+        {
+            self.apply(
+                Input::RoleFailed {
+                    dispatch_id: pending.dispatch.id,
+                    role: Role::Coder,
+                    class: FailureClass::Unavailable,
+                    detail,
+                    retry_after_ms: None,
+                },
+                ctx,
+            );
+            return None;
+        }
+        if let Some(advisor) = ctx.advisor
+            && matches!(
+                pending.dispatch.kind,
+                DispatchKind::CoderWork { resumed: false, .. }
+            )
+        {
+            advisor.begin_assignment();
+        }
+        *lock(&self.inner.active_turn) = Some(pending.dispatch.id.clone());
+        Some(pending)
+    }
+
+    fn put_session_on_coder_model(&self, session: &SessionRuntime) -> Result<(), String> {
+        let target = self
+            .current_model(Role::Coder)
+            .filter(RoleModel::is_configured)
+            .ok_or("no Coder is configured")?;
+        let (model, _) = self
+            .inner
+            .catalog
+            .resolve_model(&target.reference())
+            .map_err(|e| format!("{} cannot be used: {e}", target.reference()))?
+            .into_parts();
+        let agent = session.agent();
+        let thinking = if target.reasoning.is_empty() {
+            String::new()
+        } else {
+            crate::stream::clamp_thinking_level(&model, &target.reasoning)
+        };
+        let (current, level, auth) = agent.model_thinking_and_auth();
+        if current.provider != model.provider || current.id != model.id || auth != target.auth {
+            agent.set_model_and_auth(model, target.auth);
+            agent.set_thinking_level(thinking);
+        } else if !target.reasoning.is_empty() && level != thinking {
+            agent.set_thinking_level(thinking);
+        }
+        Ok(())
     }
 
     /// Called when the Coder's turn ends.
@@ -539,13 +1002,21 @@ impl MissionRuntime {
         let Some(session) = ctx.session else {
             return;
         };
+        // Only a turn the engine sent: what the human asks for while the
+        // mission is paused is not work on the assignment.
+        let Some(turn_id) = lock(&self.inner.active_turn).take() else {
+            return;
+        };
         let dispatch = {
             let guard = lock(&self.inner.mission);
             match guard.as_ref().and_then(|m| m.inflight.clone()) {
-                Some(d) if d.kind.role() == Role::Coder => d,
+                Some(d) if d.kind.role() == Role::Coder && d.id == turn_id => d,
                 _ => return,
             }
         };
+        // Queued while this turn ran, by a pause and a resume; the outcome
+        // of the turn decides what comes next.
+        *lock(&self.inner.pending_coder) = None;
         let agent = session.agent();
         let state = agent.state();
         let start = state
@@ -572,8 +1043,11 @@ impl MissionRuntime {
                 .any(|b| matches!(b, llm::ContentBlock::ToolCall(_))),
             llm::Message::User(_) => false,
         });
-        let assistant_text: String = slice
+        // Only the reply that ends the turn: what the Coder said on the way
+        // about how it will finish is not finishing.
+        let closing_text = slice
             .iter()
+            .rev()
             .filter_map(|m| match m {
                 llm::Message::Assistant(a) => Some(
                     a.content
@@ -584,9 +1058,9 @@ impl MissionRuntime {
                 ),
                 _ => None,
             })
-            .collect::<Vec<_>>()
-            .join("\n");
-        let markers = briefs::parse_coder_markers(&assistant_text);
+            .find(|text| !text.trim().is_empty())
+            .unwrap_or_default();
+        let markers = briefs::parse_coder_markers(&closing_text);
         let (input_tokens, output_tokens, cost, assistant_failed, last_text, _, model) =
             agent.assistant_usage_since(start);
         let evidence = ctx
@@ -602,22 +1076,31 @@ impl MissionRuntime {
                 }
             })
             .unwrap_or_default();
-        let files_changed = ctx
-            .advisor
-            .map(|advisor| advisor.overview().snapshot.changes)
-            .unwrap_or(u32::from(acted));
+        // The count is of the whole assignment; a turn that ran nothing
+        // changed nothing, whatever the ones before it did.
+        let files_changed = if acted {
+            ctx.advisor
+                .map(|advisor| advisor.overview().snapshot.changes)
+                .unwrap_or(1)
+        } else {
+            0
+        };
         let digest = git_auto::compute_workspace_implementation_digest(
             &self.inner.workspace_root,
             GIT_TIMEOUT_SECS,
         )
         .unwrap_or_default();
-        let running_jobs: Vec<String> = self
-            .inner
-            .background
-            .waitable_running_jobs()
-            .into_iter()
-            .map(|job| job.id)
-            .collect();
+        let jobs = self.inner.background.waitable_running_jobs();
+        let running_jobs: Vec<String> = jobs.iter().map(|job| job.id.clone()).collect();
+        // Recorded, so a restart can tell what became of them.
+        if let Some(mission) = lock(&self.inner.mission).as_mut() {
+            for job in jobs {
+                match mission.jobs.iter_mut().find(|known| known.id == job.id) {
+                    Some(known) => *known = job,
+                    None => mission.jobs.push(job),
+                }
+            }
+        }
         let failed = turn_failed || assistant_failed;
         let failure = failed.then(|| {
             let detail = error
@@ -630,12 +1113,21 @@ impl MissionRuntime {
                 detail,
             }
         });
+        let subscription = crate::agents::is_agent_provider(&model.provider)
+            || billing_of(
+                &self.inner.catalog,
+                &RoleModel {
+                    auth: agent.model_thinking_and_auth().2,
+                    ..RoleModel::new(model.provider.clone(), model.id.clone())
+                },
+            )
+            .is_some_and(|billing| !is_metered(&billing));
         let usage = UsageDelta {
             calls: 1,
             input_tokens,
             output_tokens,
             metered_cost_usd: cost,
-            subscription: crate::agents::is_agent_provider(&model.provider),
+            subscription,
         };
         // Git provenance: what this turn changed is the team's.
         if let Some(before) = lock(&self.inner.turn_baseline).take() {
@@ -696,7 +1188,7 @@ impl MissionRuntime {
 
     /// A background job changed state.
     pub fn background_event(&self, event: &BackgroundJobEvent, ctx: Ctx<'_>) {
-        if !self.has_mission() {
+        if !self.has_mission() || !self.is_driving() {
             return;
         }
         // Keep the mission's copy of the job records current.
@@ -847,6 +1339,21 @@ impl MissionRuntime {
 
     /// Applies results from worker threads. Returns whether anything changed.
     pub fn pump(&self, ctx: Ctx<'_>) -> bool {
+        if self.poll_due() {
+            if !self.is_driving() {
+                return self.refresh_view();
+            }
+            for command in self.inner.store.take_commands() {
+                let Ok(command) = serde_json::from_value::<OperatorCommand>(command) else {
+                    continue;
+                };
+                if let Err(reason) = self.operator(command, ctx) {
+                    lock(&self.inner.shown_notices).push(format!(
+                        "A command from another terminal was not carried out: {reason}."
+                    ));
+                }
+            }
+        }
         let mut changed = false;
         loop {
             let next = lock(&self.inner.results_rx).try_recv();
@@ -879,10 +1386,9 @@ impl MissionRuntime {
                     let policy = self.policy();
                     let mut guard = lock(&self.inner.mission);
                     if let Some(mission) = guard.as_mut()
-                        && mission
-                            .inflight
-                            .as_ref()
-                            .is_some_and(|d| d.id == dispatch.id)
+                        // The very attempt that was waiting: a pause and a
+                        // resume in between have sent it already.
+                        && mission.inflight.as_ref() == Some(&dispatch)
                         && mission.is_active()
                     {
                         self.execute(mission, Action::Dispatch(dispatch), &policy, ctx);
@@ -931,7 +1437,12 @@ impl MissionRuntime {
             *lock(&self.inner.load_error) = Some(error.to_string());
         }
         let notices: Vec<String> = std::mem::take(&mut mission.pending_notices);
+        let ended = mission.phase.is_terminal();
         drop(guard);
+        if ended {
+            // Nothing left to run: another session may start the next one.
+            self.stop_driving();
+        }
         for notice in notices {
             self.inner.notices.push(NOTICE_KIND, notice.clone());
             lock(&self.inner.shown_notices).push(notice);
@@ -939,6 +1450,20 @@ impl MissionRuntime {
     }
 
     fn execute(&self, mission: &mut Mission, action: Action, policy: &Policy, ctx: Ctx<'_>) {
+        if self.inner.record_only.load(Ordering::Acquire)
+            && matches!(
+                action,
+                Action::Dispatch(_)
+                    | Action::RetryDispatch { .. }
+                    | Action::RunVerification { .. }
+                    | Action::Checkpoint { .. }
+                    | Action::RotateSession { .. }
+            )
+        {
+            // The record says what is next; this process ends before it could
+            // be done, and a paid call would be cut off half way.
+            return;
+        }
         match action {
             Action::Dispatch(dispatch) => match dispatch.kind.role() {
                 Role::Coder => self.prepare_coder(mission, dispatch, policy, ctx),
@@ -984,7 +1509,11 @@ impl MissionRuntime {
                 commands,
             } => {
                 let mut remaining = commands;
-                if remaining.is_empty() {
+                if remaining.is_empty()
+                    || lock(&self.inner.verifying)
+                        .as_ref()
+                        .is_some_and(|v| v.verification_id == verification_id)
+                {
                     return;
                 }
                 let first = remaining.remove(0);
@@ -1034,7 +1563,14 @@ impl MissionRuntime {
                 assignment_id,
                 verification_id,
                 message,
-            } => self.checkpoint(mission, assignment_id, verification_id, &message, policy),
+            } => self.checkpoint(
+                mission,
+                assignment_id,
+                verification_id,
+                &message,
+                policy,
+                ctx,
+            ),
             Action::RotateSession { role, reason } => {
                 if role != Role::Coder {
                     return;
@@ -1138,7 +1674,7 @@ impl MissionRuntime {
                 .copied()
                 .unwrap_or(0);
             if let Some(target) = team.coder.at(index)
-                && let Some(detail) = Self::metered_refusal(mission, target)
+                && let Some(detail) = self.metered_refusal(mission, Role::Coder, target)
             {
                 let _ = self.inner.results_tx.send(Worker::Result {
                     input: Input::RoleFailed {
@@ -1224,6 +1760,14 @@ impl MissionRuntime {
             let snapshot =
                 git_auto::inspect_repository(&self.inner.workspace_root, GIT_TIMEOUT_SECS);
             if snapshot.is_git_repo {
+                // A file the human had changed and has since committed is no
+                // longer theirs to protect from being committed.
+                mission.git.provenance.baseline_dirty.retain(|path, _| {
+                    snapshot
+                        .worktree_entries
+                        .iter()
+                        .any(|entry| &entry.path == path)
+                });
                 if !mission.git.provenance.baseline_captured {
                     mission
                         .git
@@ -1320,7 +1864,7 @@ impl MissionRuntime {
             });
             return;
         }
-        if let Some(detail) = Self::metered_refusal(mission, &target) {
+        if let Some(detail) = self.metered_refusal(mission, role, &target) {
             let _ = self.inner.results_tx.send(Worker::Result {
                 input: Input::RoleFailed {
                     dispatch_id: dispatch.id,
@@ -1373,6 +1917,15 @@ impl MissionRuntime {
                         .and_then(Value::as_str)
                         .map(str::to_owned)
                 })
+            };
+            // What the reviewer is about to read; files changed while it reads
+            // are not what it approves.
+            let digest = match role {
+                Role::Advisor => {
+                    git_auto::compute_workspace_implementation_digest(&workspace, GIT_TIMEOUT_SECS)
+                        .unwrap_or_default()
+                }
+                _ => String::new(),
             };
             let reviewer_can_inspect = crate::agents::is_agent_provider(&target.provider);
             let (system, mut brief, tokens) = match &dispatch.kind {
@@ -1441,11 +1994,6 @@ impl MissionRuntime {
                             BillingKind::Subscription | BillingKind::AgentSignIn
                         ),
                     };
-                    let digest = git_auto::compute_workspace_implementation_digest(
-                        &workspace,
-                        GIT_TIMEOUT_SECS,
-                    )
-                    .unwrap_or_default();
                     match role {
                         Role::Lead => {
                             let parsed = briefs::parse_lead_reply(&reply.text);
@@ -1547,28 +2095,36 @@ impl MissionRuntime {
         Ok(record.id)
     }
 
-    /// If the process died during a managed verification, the job may have
-    /// finished meanwhile. Reconcile from the job records.
-    fn reconcile_verification_after_restart(&self) {
+    /// Squares the record with what became of the jobs it names while no
+    /// session was running the mission. Their ends were never reported, and
+    /// waiting for a report would be waiting forever.
+    fn reconcile_jobs_after_restart(&self) {
         let mut guard = lock(&self.inner.mission);
         let Some(mission) = guard.as_mut() else {
             return;
         };
-        if mission.phase != Phase::Verifying {
-            return;
-        }
-        // The controller's Restart reruns an unfinished verification; the
-        // records of the old job stay as history.
-        let running: Vec<String> = mission
-            .jobs
-            .iter()
-            .filter(|job| job.status == BackgroundJobStatus::Running)
-            .map(|job| job.id.clone())
-            .collect();
-        for id in running {
+        let background = &self.inner.background;
+        let (still, gone): (Vec<String>, Vec<String>) =
+            std::mem::take(&mut mission.waiting_for_jobs)
+                .into_iter()
+                .partition(|id| {
+                    background
+                        .get(id)
+                        .is_some_and(|job| !job.status.is_terminal())
+                });
+        mission.waiting_for_jobs = still;
+        for id in gone {
             mission.note(format!(
-                "Verification job {id} was running when the process stopped; it is rerun under fresh monitoring."
+                "Background job {id} ended while no session was watching it; its result is not known and the Coder goes on without it."
             ));
+        }
+        for job in &mut mission.jobs {
+            if let Some(known) = background.get(&job.id) {
+                *job = known;
+            }
+        }
+        if mission.phase == Phase::Verifying {
+            mission.note("Verification was interrupted; it runs again from the start.");
         }
     }
 
@@ -1579,14 +2135,11 @@ impl MissionRuntime {
         verification_id: Option<u64>,
         message: &str,
         policy: &Policy,
+        ctx: Ctx<'_>,
     ) {
         let team = self.team();
         let settings = git_auto::GitAutomationSettings {
-            mode: match mission.authorization.git_mode {
-                GitMode::Manual => git_auto::GitAutomationMode::Manual,
-                GitMode::LocalCheckpoints => git_auto::GitAutomationMode::LocalCheckpoints,
-                GitMode::VerifiedPublish => git_auto::GitAutomationMode::VerifiedPublish,
-            },
+            mode: automation_mode(mission.authorization.git_mode),
             triggers: git_auto::GitCheckpointTriggers::default(),
             allow_intermediate_local_checkpoints: true,
             secret_scanning: team.git.secret_scanning,
@@ -1646,6 +2199,9 @@ impl MissionRuntime {
                 "already checkpointed".to_owned(),
                 false,
             ),
+            git_auto::GitOperationOutcome::SkippedNoChanges => {
+                (true, String::new(), String::new(), String::new(), false)
+            }
             git_auto::GitOperationOutcome::PausedSecretsDetected { .. }
             | git_auto::GitOperationOutcome::PausedAmbiguousOwnership { .. } => {
                 (false, String::new(), String::new(), outcome.summary(), true)
@@ -1674,7 +2230,7 @@ impl MissionRuntime {
         }
         let actions = orchestrator::step(mission, input, policy, now);
         for action in actions {
-            self.execute(mission, action, policy, Ctx::NONE);
+            self.execute(mission, action, policy, ctx);
         }
     }
 
@@ -1784,11 +2340,7 @@ impl MissionRuntime {
     fn git_settings(&self, mode: GitMode) -> git_auto::GitAutomationSettings {
         let team = self.team();
         git_auto::GitAutomationSettings {
-            mode: match mode {
-                GitMode::Manual => git_auto::GitAutomationMode::Manual,
-                GitMode::LocalCheckpoints => git_auto::GitAutomationMode::LocalCheckpoints,
-                GitMode::VerifiedPublish => git_auto::GitAutomationMode::VerifiedPublish,
-            },
+            mode: automation_mode(mode),
             triggers: git_auto::GitCheckpointTriggers::default(),
             allow_intermediate_local_checkpoints: true,
             secret_scanning: team.git.secret_scanning,
@@ -1855,9 +2407,34 @@ impl MissionRuntime {
         allow_unverified: bool,
         cancel: Option<&CancellationToken>,
     ) -> Result<String, String> {
-        if self.inner.read_only {
-            return Err("this session is read-only".to_owned());
+        self.with_record(|| self.manual_checkpoint_driving(message, allow_unverified, cancel))
+    }
+
+    /// Runs `work`, which changes the record, as the only process that may;
+    /// gives that up again if this session was not running the mission.
+    fn with_record<T>(&self, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+        let took_over = self.drive().map_err(|reason| {
+            if reason == DRIVEN_ELSEWHERE {
+                format!("{reason}; use /git there, or end that session first")
+            } else {
+                reason
+            }
+        })?;
+        let result = work();
+        if took_over {
+            self.stop_driving();
         }
+        result
+    }
+
+    fn manual_checkpoint_driving(
+        &self,
+        message: Option<&str>,
+        allow_unverified: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<String, String> {
+        // Read before the mission is locked; see `current_model`.
+        let team_settings = self.git_settings(GitMode::Manual);
         let mut guard = lock(&self.inner.mission);
         let Some(mission) = guard.as_mut() else {
             return Err(
@@ -1865,7 +2442,10 @@ impl MissionRuntime {
                     .to_owned(),
             );
         };
-        let settings = self.git_settings(mission.authorization.git_mode);
+        let settings = git_auto::GitAutomationSettings {
+            mode: automation_mode(mission.authorization.git_mode),
+            ..team_settings
+        };
         let gate = Self::manual_gate(mission, !allow_unverified);
         let key = format!("manual-{}", now_ms());
         let outcome = git_auto::create_checkpoint_cancellable(
@@ -1911,27 +2491,41 @@ impl MissionRuntime {
         dry_run: bool,
         cancel: Option<&CancellationToken>,
     ) -> Result<String, String> {
-        if self.inner.read_only {
-            return Err("this session is read-only".to_owned());
-        }
-        let mut guard = lock(&self.inner.mission);
-        let Some(mission) = guard.as_mut() else {
-            return Err(
-                "No mission in this workspace; publication covers the checkpoints a mission made."
-                    .to_owned(),
-            );
-        };
-        if mission.authorization.git_mode != GitMode::VerifiedPublish {
+        self.with_record(|| self.publish_driving(dry_run, cancel))
+    }
+
+    fn publish_driving(
+        &self,
+        dry_run: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<String, String> {
+        // A push takes as long as the network does. It works on a copy, so
+        // the mission and the screen are not held up by it.
+        let snapshot = self.snapshot().ok_or(
+            "No mission in this workspace; publication covers the checkpoints a mission made.",
+        )?;
+        if snapshot.authorization.git_mode != GitMode::VerifiedPublish {
             return Err(format!(
                 "Publication is not authorized for this mission (Git mode `{}`). Authorize the remote with `goshcoder git authorize` and start the mission with Git mode `verified-publish`.",
-                mission.authorization.git_mode.as_str()
+                snapshot.authorization.git_mode.as_str()
             ));
         }
-        let settings = self.git_settings(mission.authorization.git_mode);
-        let gate = Self::manual_gate(mission, true);
-        let mut git_state = mission.git.clone();
-        let snapshot = mission.clone();
-        let store = &self.inner.store;
+        let settings = self.git_settings(snapshot.authorization.git_mode);
+        let mut gate = Self::manual_gate(&snapshot, true);
+        // Where the team's work is reviewed, what is published has been.
+        gate.advisor_required = self.team().review.review_each_assignment;
+        gate.advisor_approval_valid = snapshot
+            .git
+            .last_checkpoint
+            .as_ref()
+            .and_then(|checkpoint| checkpoint.implementation_tree_digest.as_deref())
+            .is_some_and(|published| {
+                snapshot
+                    .assignments
+                    .iter()
+                    .any(|a| a.approved_digest.as_deref() == Some(published))
+            });
+        let mut git_state = snapshot.git.clone();
         let outcome = git_auto::publish_verified_changes_cancellable(
             &self.inner.workspace_root,
             &settings,
@@ -1941,12 +2535,22 @@ impl MissionRuntime {
             dry_run,
             cancel,
             |state| {
-                let mut pending = snapshot.clone();
-                pending.git = state.clone();
-                store.save(&pending).map_err(|e| e.to_string())
+                let mut guard = lock(&self.inner.mission);
+                let mission = guard.as_mut().ok_or("the mission is gone")?;
+                merge_publication(&mut mission.git, state);
+                self.inner.store.save(mission).map_err(|e| e.to_string())
             },
         );
-        mission.git = git_state;
+        let published: Vec<String> = snapshot
+            .checkpoints
+            .iter()
+            .map(|checkpoint| checkpoint.commit_sha.clone())
+            .collect();
+        let mut guard = lock(&self.inner.mission);
+        let Some(mission) = guard.as_mut() else {
+            return Err("the mission is gone".to_owned());
+        };
+        merge_publication(&mut mission.git, &git_state);
         let text = outcome.summary();
         let ok = matches!(
             outcome,
@@ -1956,7 +2560,7 @@ impl MissionRuntime {
         );
         if ok && !dry_run {
             for checkpoint in &mut mission.checkpoints {
-                checkpoint.published = true;
+                checkpoint.published |= published.contains(&checkpoint.commit_sha);
             }
         }
         mission.touch(now_ms());
@@ -2009,6 +2613,7 @@ impl MissionRuntime {
             authorized_at_ms: now_ms(),
         };
         let path = team::global_path(&self.inner.agent_dir);
+        let guard = crate::file_lock::lock_edit(&path)?;
         let mut file = team::load_file(&path)
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
@@ -2019,6 +2624,7 @@ impl MissionRuntime {
         settings.authorize_repository(auth);
         file.git.authorized_repositories = settings.authorized_repositories;
         team::save_file(&path, &file).map_err(|e| e.to_string())?;
+        drop(guard);
         self.reload_team();
         Ok(format!(
             "Authorized {remote}/{branch} ({url}) for {} in {}.",
@@ -2054,6 +2660,7 @@ impl MissionRuntime {
         }
         let repo_id = repo.repo_identity();
         let path = team::global_path(&self.inner.agent_dir);
+        let guard = crate::file_lock::lock_edit(&path)?;
         let mut file = team::load_file(&path)
             .map_err(|e| e.to_string())?
             .unwrap_or_default();
@@ -2065,6 +2672,7 @@ impl MissionRuntime {
             return Ok("Nothing to revoke: this repository had no authorization.".to_owned());
         }
         team::save_file(&path, &file).map_err(|e| e.to_string())?;
+        drop(guard);
         self.reload_team();
         Ok(format!(
             "Revoked remote publication for this repository in {}.",
@@ -2249,6 +2857,26 @@ impl MissionRuntime {
 // ---------------------------------------------------------------------------
 // Helpers
 
+/// Takes over what a publication changes, leaving what the mission's own work
+/// may have changed meanwhile.
+fn merge_publication(
+    git: &mut git_auto::GitAutomationState,
+    published: &git_auto::GitAutomationState,
+) {
+    git.last_published = published.last_published.clone();
+    git.pending_publication = published.pending_publication.clone();
+    git.last_failure = published.last_failure.clone();
+    git.publications_in_task = published.publications_in_task;
+}
+
+fn automation_mode(mode: GitMode) -> git_auto::GitAutomationMode {
+    match mode {
+        GitMode::Manual => git_auto::GitAutomationMode::Manual,
+        GitMode::LocalCheckpoints => git_auto::GitAutomationMode::LocalCheckpoints,
+        GitMode::VerifiedPublish => git_auto::GitAutomationMode::VerifiedPublish,
+    }
+}
+
 fn role_id(role: Role) -> RoleId {
     match role {
         Role::Coder => RoleId::Executor,
@@ -2353,13 +2981,26 @@ fn looks_like_context_exhaustion(detail: &str) -> bool {
         || lower.contains("input length")
 }
 
-/// Reads and parses the roadmap documents that exist.
-fn load_roadmap(workspace: &Path, paths: &[String], now_ms: i64) -> Option<Roadmap> {
+/// Reads and parses the roadmap documents. Ones the human named must be
+/// there; the default places are only looked in.
+fn load_roadmap(
+    workspace: &Path,
+    paths: &[String],
+    required: bool,
+    now_ms: i64,
+) -> Result<Option<Roadmap>, String> {
     let mut roadmap = Roadmap::default();
     for rel in paths {
         let path = workspace.join(rel);
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
+        let content = match fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(error) if required => {
+                return Err(format!(
+                    "cannot read the roadmap {}: {error}",
+                    path.display()
+                ));
+            }
+            Err(_) => continue,
         };
         let parsed = crate::roadmap::parse_roadmap_markdown(&content, Some(rel));
         if parsed.phases.is_empty() {
@@ -2393,7 +3034,7 @@ fn load_roadmap(workspace: &Path, paths: &[String], now_ms: i64) -> Option<Roadm
             });
         }
     }
-    (!roadmap.phases.is_empty()).then_some(roadmap)
+    Ok((!roadmap.phases.is_empty()).then_some(roadmap))
 }
 
 /// Creates the Coder's notes file with a header if it does not exist.
@@ -2525,6 +3166,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn local_servers_are_nobodys_bill() {
+        for url in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:1234",
+            "http://[::1]:8080/v1",
+            "http://192.168.1.20:8000/v1",
+            "http://10.0.0.5/v1",
+        ] {
+            assert!(is_local_address(url), "{url}");
+        }
+        for url in [
+            "https://api.openai.com/v1",
+            "https://localhost.example.com/v1",
+            "https://8.8.8.8/v1",
+            "https://user:pass@api.example.com/v1",
+            "",
+        ] {
+            assert!(!is_local_address(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_changed_team_budget_is_adopted_and_an_explicit_one_kept() {
+        use crate::mission::BudgetLimits;
+        let budget = |max| BudgetLimits {
+            max_spend_usd: max,
+            ..BudgetLimits::default()
+        };
+        let mut mission = Mission::new("/w", "x", 1);
+        mission.authorization.team_budget = Some(budget(Some(5.0)));
+        mission.authorization.budget = budget(Some(2.0));
+        assert!(!adopt_budget(&mut mission, &budget(Some(5.0))));
+        assert_eq!(mission.authorization.budget.max_spend_usd, Some(2.0));
+        assert!(adopt_budget(&mut mission, &budget(Some(50.0))));
+        assert_eq!(mission.authorization.budget.max_spend_usd, Some(50.0));
+    }
+
+    #[test]
     fn context_exhaustion_is_recognized_from_provider_text() {
         assert!(looks_like_context_exhaustion(
             "prompt is too long: 210000 tokens > 200000 maximum"
@@ -2572,7 +3251,13 @@ mod tests {
             "# Roadmap\n\n## Phase 1: Parser (complete)\n- [x] tokens\n\n## Phase 2: Evaluator\n- [ ] arithmetic\n- [ ] variables\n",
         )
         .unwrap();
-        let roadmap = load_roadmap(&dir, &["ROADMAP.md".into(), "missing.md".into()], 1).unwrap();
+        let roadmap = load_roadmap(&dir, &["ROADMAP.md".into(), "missing.md".into()], false, 1)
+            .unwrap()
+            .unwrap();
+        assert!(
+            load_roadmap(&dir, &["missing.md".into()], true, 1).is_err(),
+            "a roadmap the human named must be there"
+        );
         assert_eq!(roadmap.documents.len(), 1);
         assert_eq!(roadmap.phases.len(), 2);
         assert_eq!(roadmap.phases[0].status, RoadmapPhaseStatus::Completed);

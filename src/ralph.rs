@@ -808,8 +808,9 @@ impl Store {
         }
     }
 
-    /// Active loops another session owns, which this one leaves alone until
-    /// the user resumes one here.
+    /// Active loops this session does not own: another session's, or one the
+    /// CLI started for nobody. They are left alone until the user resumes one
+    /// here.
     pub fn active_elsewhere(&self) -> Result<Vec<LoopState>> {
         let session = self.session_id();
         Ok(self
@@ -817,7 +818,6 @@ impl Store {
             .into_iter()
             .filter(|state| {
                 state.status == LoopStatus::Active
-                    && !state.owner_session_id.is_empty()
                     && Some(&state.owner_session_id) != session.as_ref()
             })
             .collect())
@@ -1768,6 +1768,12 @@ impl Store {
         let state = self.named(&name)?;
         if state.status == LoopStatus::Active {
             return Err(RalphError::ActiveLoop(state.name));
+        }
+        if self.load(&state.name, true)?.is_some() {
+            return Err(RalphError::InvalidOptions(format!(
+                "an archived loop named {:?} already exists; rename or remove it under .ralph/archive first",
+                state.name
+            )));
         }
         let task = self.read_task(&state)?;
         let mut archived = state.clone();
@@ -2881,14 +2887,20 @@ fn split_command_line(input: &str) -> Result<Vec<String>> {
     let mut escaped = false;
     let mut token_started = false;
 
-    for character in input.trim().chars() {
+    let mut characters = input.trim().chars().peekable();
+    while let Some(character) = characters.next() {
         if escaped {
             token.push(character);
             token_started = true;
             escaped = false;
             continue;
         }
-        if character == '\\' {
+        // Only before something it can escape: `C:\src\main.rs` is a path.
+        if character == '\\'
+            && characters
+                .peek()
+                .is_some_and(|next| matches!(next, '\'' | '"' | '\\') || next.is_whitespace())
+        {
             escaped = true;
             token_started = true;
             continue;

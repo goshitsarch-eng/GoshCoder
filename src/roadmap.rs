@@ -257,6 +257,9 @@ pub fn canonicalize_roadmap_for_progress_only(content: &str) -> String {
 pub fn parse_roadmap_markdown(content: &str, source_doc: Option<&str>) -> ParsedRoadmapStructure {
     let mut keys = BTreeSet::new();
     let mut phases: Vec<AuthorizedRoadmapPhase> = Vec::new();
+    // Ticked and open items per phase.
+    let mut checkboxes: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
     let mut in_code_fence = false;
     let mut seen_any_heading = false;
     let mut in_non_phase_notes = false;
@@ -333,9 +336,12 @@ pub fn parse_roadmap_markdown(content: &str, source_doc: Option<&str>) -> Parsed
                     || lower_raw.contains("[complete]")
                     || lower_raw.contains("[completed]")
                     || lower_raw.contains("[finished]")
+                    || lower_raw.starts_with("[x]")
                     || title_raw.contains('✅')
                 {
                     RoadmapPhaseStatus::Completed
+                } else if lower_raw.contains("(deferred)") || lower_raw.contains("[deferred]") {
+                    RoadmapPhaseStatus::Deferred
                 } else {
                     RoadmapPhaseStatus::AuthorizedPending
                 };
@@ -385,6 +391,14 @@ pub fn parse_roadmap_markdown(content: &str, source_doc: Option<&str>) -> Parsed
             }
             let synthesize_per_item = !seen_any_heading && indent_len == 0;
             if !synthesize_per_item && let Some(current) = phases.last_mut() {
+                // Counted before the list is cut short: the items that do not
+                // fit may be the ones still to do.
+                let boxes = checkboxes.entry(current.phase_id.clone()).or_default();
+                if body.starts_with("[x]") || body.starts_with("[X]") {
+                    boxes.0 += 1;
+                } else if body.starts_with("[ ]") {
+                    boxes.1 += 1;
+                }
                 if current.objectives.len() < 32 {
                     current.objectives.push(body.to_owned());
                 }
@@ -417,20 +431,12 @@ pub fn parse_roadmap_markdown(content: &str, source_doc: Option<&str>) -> Parsed
         }
     }
     for phase in &mut phases {
-        if phase.status == RoadmapPhaseStatus::AuthorizedPending && !phase.objectives.is_empty() {
-            let mut checked = 0usize;
-            let mut unchecked = 0usize;
-            for objective in &phase.objectives {
-                let t = objective.trim_start();
-                if t.starts_with("[x]") || t.starts_with("[X]") {
-                    checked += 1;
-                } else if t.starts_with("[ ]") {
-                    unchecked += 1;
-                }
-            }
-            if checked > 0 && unchecked == 0 {
-                phase.status = RoadmapPhaseStatus::Completed;
-            }
+        if phase.status == RoadmapPhaseStatus::AuthorizedPending
+            && checkboxes
+                .get(&phase.phase_id)
+                .is_some_and(|(checked, unchecked)| *checked > 0 && *unchecked == 0)
+        {
+            phase.status = RoadmapPhaseStatus::Completed;
         }
     }
     let structural_keys: Vec<String> = keys.into_iter().collect();

@@ -189,22 +189,23 @@ fn words(text: &str) -> Vec<Word> {
         if let Some(&(_, quote)) = characters.peek()
             && (quote == '"' || quote == '\'')
         {
-            quoted = true;
             characters.next();
-            let mut closed = false;
+            let rest = characters.clone();
             for (_, character) in characters.by_ref() {
                 if character == quote {
-                    closed = true;
+                    quoted = true;
                     break;
                 }
                 named.push(character);
             }
-            if !closed {
-                // An apostrophe or a stray quote, not a quoted path.
-                quoted = false;
-                named.insert(0, quote);
+            if !quoted {
+                // An apostrophe or a stray quote, not a quoted path: what
+                // follows it is read as words of its own.
+                characters = rest;
+                named = quote.to_string();
             }
-        } else {
+        }
+        if !quoted {
             while let Some(&(_, character)) = characters.peek() {
                 if character.is_whitespace() {
                     break;
@@ -402,6 +403,17 @@ mod tests {
         ));
         fs::create_dir_all(&directory).expect("workspace");
         directory
+    }
+
+    #[test]
+    fn a_stray_quote_does_not_hide_a_later_picture() {
+        let found = words("'Twas fine before, see @shot.png");
+        assert!(
+            found
+                .iter()
+                .any(|word| word.mention && word.named == "shot.png")
+        );
+        assert_eq!(found[0].named, "'Twas");
     }
 
     #[test]

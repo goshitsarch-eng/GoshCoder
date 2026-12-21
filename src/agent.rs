@@ -4422,6 +4422,15 @@ fn validate_arguments(
     let Some(Value::Object(properties)) = schema.get("properties") else {
         return Ok(arguments);
     };
+    // Models write `null` for a parameter they leave out.
+    let required = |name: &str| {
+        schema
+            .get("required")
+            .and_then(Value::as_array)
+            .is_some_and(|names| names.iter().any(|required| required == name))
+    };
+    arguments
+        .retain(|name, value| !value.is_null() || required(name) || !properties.contains_key(name));
     for (name, property) in properties {
         let Some(value) = arguments.get(name).cloned() else {
             continue;

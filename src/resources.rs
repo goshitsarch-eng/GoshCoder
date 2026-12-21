@@ -2739,7 +2739,10 @@ fn read_limited_text(path: &Path) -> std::result::Result<String, BoundedReadErro
     if bytes.len() > MAX_RESOURCE_BYTES {
         return Err(BoundedReadError::TooLarge);
     }
-    Ok(String::from_utf8_lossy(&bytes).trim().to_owned())
+    Ok(String::from_utf8_lossy(&bytes)
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .to_owned())
 }
 
 fn markdown_stem(file_name: &str) -> Option<&str> {

@@ -417,11 +417,14 @@ fn safe_link(url: &str) -> bool {
 pub fn markdown_to_html(source: &str) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let mut html = String::new();
-    render_blocks(&lines, &mut html);
+    render_blocks(&lines, &mut html, 0);
     html
 }
 
-fn render_blocks(lines: &[&str], html: &mut String) {
+/// The deepest a quotation is nested; what is quoted further is its text.
+const MAX_QUOTE_DEPTH: usize = 32;
+
+fn render_blocks(lines: &[&str], html: &mut String, depth: usize) {
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index];
@@ -487,7 +490,11 @@ fn render_blocks(lines: &[&str], html: &mut String) {
                 }
             }
             html.push_str("<blockquote>\n");
-            render_blocks(&quoted, html);
+            if depth < MAX_QUOTE_DEPTH {
+                render_blocks(&quoted, html, depth + 1);
+            } else {
+                html.push_str(&format!("<p>{}</p>\n", escape(&quoted.join("\n"))));
+            }
             html.push_str("</blockquote>\n");
             continue;
         }
@@ -870,6 +877,27 @@ fn render_inline_with(text: &str, links: bool) -> String {
             continue;
         }
 
+        // Both at once: `***both***`.
+        if matches!(character, '*' | '_')
+            && chars[index..]
+                .iter()
+                .take_while(|c| **c == character)
+                .count()
+                == 3
+            && !(character == '_' && index > 0 && chars[index - 1].is_alphanumeric())
+            && chars.get(index + 3).is_some_and(|c| !c.is_whitespace())
+            && let Some(close) = find_emphasis_close(&chars, index + 3, character, 3)
+            && !chars[close - 1].is_whitespace()
+        {
+            let inner: String = chars[index + 3..close].iter().collect();
+            html.push_str(&format!(
+                "<strong><em>{}</em></strong>",
+                render_inline_with(&inner, links)
+            ));
+            index = close + 3;
+            continue;
+        }
+
         // Emphasis and strikethrough.
         if let Some((tag, marker_len, close)) = emphasis(&chars, index) {
             let inner: String = chars[index + marker_len..close].iter().collect();
@@ -1096,6 +1124,13 @@ footer { margin-top: 3rem; color: var(--muted); font-size: 0.8rem; text-align: c
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn strong_emphasis_and_deep_quotes_are_well_formed() {
+        assert!(markdown_to_html("***x***").contains("<strong><em>x</em></strong>"));
+        let deep = markdown_to_html(&format!("{} end", ">".repeat(20_000)));
+        assert!(deep.contains("end"));
+    }
 
     #[test]
     fn markdown_blocks_and_inline_constructs_render() {

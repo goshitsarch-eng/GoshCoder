@@ -1977,6 +1977,11 @@ pub fn prepare_session_with_advisor(
                             );
                             if let Some(watch_target) = pid.or(pgid) {
                                 bg.watch_pid(rec.id.clone(), watch_target, pgid, rec.timeout_seconds);
+                            } else if rec.status
+                                == crate::background::BackgroundJobStatus::UnmonitoredExternal
+                            {
+                                // Nobody will report its end: look for it.
+                                bg.watch_live_external_job(rec.id.clone());
                             }
                             act.set_role(
                                 RoleId::BackgroundJobs,

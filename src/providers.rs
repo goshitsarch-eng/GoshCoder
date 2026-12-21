@@ -944,10 +944,32 @@ pub fn parse_http_rate_limits(
             pool: None,
             used_percent: None,
             remaining_percent: None,
-            resets_at: retry_after_reset,
+            resets_at: retry_after_reset.clone(),
             resets_at_ms: retry_after_ms,
             rate_limited: true,
         });
+    }
+
+    // 5. Retry-After is the server's own answer to when to come back. The
+    // ratio windows only say when each allowance refills, and the soonest of
+    // those need not be the exhausted one.
+    if is_429 && let Some(at) = retry_after_ms {
+        if windows.iter().any(|window| window.rate_limited) {
+            for window in windows.iter_mut().filter(|window| window.rate_limited) {
+                window.resets_at.clone_from(&retry_after_reset);
+                window.resets_at_ms = Some(at);
+            }
+        } else {
+            windows.push(agents::AllowanceWindow {
+                label: "rate".to_owned(),
+                pool: None,
+                used_percent: None,
+                remaining_percent: None,
+                resets_at: retry_after_reset,
+                resets_at_ms: Some(at),
+                rate_limited: true,
+            });
+        }
     }
 
     if windows.is_empty() {
@@ -1064,6 +1086,7 @@ impl ProviderResponderFactory {
         // deadline that cuts long streams off mid-response, so none is set.
         let mut builder = Client::builder()
             .user_agent(oauth::OAUTH_USER_AGENT)
+            .redirect(same_host_redirects())
             .timeout(config.read_timeout);
         if let Some(timeout) = config.connect_timeout {
             builder = builder.connect_timeout(timeout);
@@ -1214,16 +1237,26 @@ impl ProviderResponderFactory {
         let factory = self.clone();
         let model = model.clone();
         let context = context.clone();
+        // The tracker belongs to the calling thread; the work happens here.
+        let tracker = current_activity_tracker();
         thread::spawn(move || {
             let mut emitter =
                 MessageEmitter::new(worker_events, &model, options.cancellation.clone());
-            let outcome = if driven_agent {
-                run_driven_agent(&model, &context, &options, &mut emitter)
-            } else if prompt_tools {
-                factory.run_omni_prompt_tools(&model, &context, options, credentials, &mut emitter)
-            } else {
-                factory.run_stream(&model, &context, options, credentials, &mut emitter)
-            };
+            let outcome = with_activity_tracker(tracker, || {
+                if driven_agent {
+                    run_driven_agent(&model, &context, &options, &mut emitter)
+                } else if prompt_tools {
+                    factory.run_omni_prompt_tools(
+                        &model,
+                        &context,
+                        options,
+                        credentials,
+                        &mut emitter,
+                    )
+                } else {
+                    factory.run_stream(&model, &context, options, credentials, &mut emitter)
+                }
+            });
             if let Err(error) = outcome {
                 let _ = emitter.fail(error);
             }
@@ -1268,6 +1301,8 @@ impl ProviderResponderFactory {
             message.response_model = result.response_model.clone();
             message.raw_stop_reason = result.raw_stop_reason.clone();
         }
+        // Already priced, from the gateway's own figure when it gave one.
+        emitter.reported_cost_usd = Some(result.usage.cost.total);
         if result.stop_reason == stream::STOP_ERROR || result.stop_reason == stream::STOP_ABORTED {
             let message = if result.error_message.is_empty() {
                 "OmniRoute returned no assistant message".to_owned()
@@ -1734,10 +1769,43 @@ impl ProviderResponderFactory {
 }
 
 fn provider_network_error(error: reqwest::Error) -> ProviderAdapterError {
-    ProviderAdapterError::Provider(stream::ProviderError::new(
-        0,
-        format!("provider network request failed: {error}"),
-    ))
+    ProviderAdapterError::Provider(stream::ProviderError::new(0, describe_send_error(&error)))
+}
+
+/// reqwest's own message names only the request; the reason (refused, reset,
+/// no such host, timed out) is in its sources. Both the user and the turn
+/// policy's retry classifier need it.
+pub(crate) fn describe_send_error(error: &reqwest::Error) -> String {
+    let mut text = format!("provider network error: {error}");
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let cause_text = cause.to_string();
+        if !text.ends_with(&cause_text) {
+            text.push_str(": ");
+            text.push_str(&cause_text);
+        }
+        source = cause.source();
+    }
+    text
+}
+
+/// Follows a redirect only within the host the request was configured for:
+/// reqwest drops `Authorization` on a cross-host redirect but not provider
+/// key headers such as `x-api-key`, nor the prompt in the body.
+pub(crate) fn same_host_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let same_host = attempt.previous().last().is_some_and(|from| {
+            let to = attempt.url();
+            from.host_str() == to.host_str()
+                && (from.scheme() == to.scheme() && from.port() == to.port()
+                    || from.scheme() == "http" && to.scheme() == "https")
+        });
+        if same_host && attempt.previous().len() < 10 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
 }
 
 /// The retention [`ProviderResponderFactory::stream_with_credentials`]
@@ -1848,7 +1916,7 @@ impl CancellableBody {
 /// reqwest reports the idle deadline as an opaque "error decoding response
 /// body"; naming the timeout keeps the failure readable and lets pi's retry
 /// classifier recognize it as transient.
-fn describe_body_read_error(error: io::Error) -> io::Error {
+pub(crate) fn describe_body_read_error(error: io::Error) -> io::Error {
     let timed_out = error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<reqwest::Error>())
@@ -6802,6 +6870,7 @@ fn map_openai_stop_reason(raw: &str) -> (String, String) {
 }
 
 struct OpenAiToolState {
+    id: String,
     content_index: usize,
     arguments: stream::IncrementalJsonObjectParser,
 }
@@ -6836,6 +6905,8 @@ fn consume_openai_completions(
     let mut text_index = None;
     let mut thinking_index = None;
     let mut tool_calls = BTreeMap::<usize, OpenAiToolState>::new();
+    // The call a server's `index` currently means.
+    let mut keys_by_index = BTreeMap::<usize, usize>::new();
     let mut saw_finish_reason = false;
     // The thinking block that carries the message's replay data, and
     // OpenRouter's `reasoning_details` collected for it.
@@ -6878,7 +6949,7 @@ fn consume_openai_completions(
         {
             emitter.message_mut().response_model = response_model.to_owned();
         }
-        if let Some(usage) = chunk.get("usage") {
+        if let Some(usage) = chunk.get("usage").filter(|usage| usage.is_object()) {
             apply_openai_usage(&mut emitter.message_mut().usage, usage);
             emitter.record_reported_cost(usage);
         }
@@ -6890,7 +6961,7 @@ fn consume_openai_completions(
         else {
             continue;
         };
-        if let Some(usage) = choice.get("usage") {
+        if let Some(usage) = choice.get("usage").filter(|usage| usage.is_object()) {
             apply_openai_usage(&mut emitter.message_mut().usage, usage);
             emitter.record_reported_cost(usage);
         }
@@ -6999,7 +7070,7 @@ fn consume_openai_completions(
             continue;
         };
         for (ordinal, call) in calls.iter().enumerate() {
-            let key = call
+            let index = call
                 .get("index")
                 .and_then(Value::as_u64)
                 .and_then(|value| usize::try_from(value).ok())
@@ -7016,6 +7087,24 @@ fn consume_openai_completions(
                 })
                 .unwrap_or_default();
             let id = value_string(call, "id").unwrap_or_default();
+            // Some servers send every parallel call whole, all under index 0
+            // or none. A new id together with a name is a new call, not more
+            // arguments for the last one.
+            let known = keys_by_index.get(&index).copied().filter(|key| {
+                id.is_empty()
+                    || name.is_empty()
+                    || tool_calls
+                        .get(key)
+                        .is_none_or(|state| state.id.is_empty() || state.id == id)
+            });
+            let key = known.unwrap_or_else(|| {
+                if tool_calls.contains_key(&index) {
+                    tool_calls.keys().next_back().map_or(0, |last| last + 1)
+                } else {
+                    index
+                }
+            });
+            keys_by_index.insert(index, key);
             if let Entry::Vacant(entry) = tool_calls.entry(key) {
                 if let Some(index) = text_index.take() {
                     emitter.end_text(index)?;
@@ -7025,6 +7114,7 @@ fn consume_openai_completions(
                 }
                 let content_index = emitter.start_tool(id, name)?;
                 entry.insert(OpenAiToolState {
+                    id: id.to_owned(),
                     content_index,
                     arguments: stream::IncrementalJsonObjectParser::new(),
                 });
@@ -7033,6 +7123,9 @@ fn consume_openai_completions(
                 let state = tool_calls
                     .get_mut(&key)
                     .expect("state inserted for an OpenAI tool call");
+                if state.id.is_empty() {
+                    id.clone_into(&mut state.id);
+                }
                 let arguments = function
                     .and_then(|function| function.get("arguments"))
                     .and_then(Value::as_str)
@@ -8076,10 +8169,19 @@ fn consume_openai_responses(
                     ));
                 };
                 finalize_responses_response(response, &reasoning_blocks, emitter)?;
+                // The reply is complete. Reading on could only turn it into
+                // an error if the connection breaks now.
+                break;
             }
             "error" => {
-                let code = value_string(&payload, "code").unwrap_or("unknown");
-                let message = value_string(&payload, "message").unwrap_or("no message");
+                // Documented at the top level; some servers nest it.
+                let nested = payload.get("error").unwrap_or(&Value::Null);
+                let code = value_string(&payload, "code")
+                    .or_else(|| value_string(nested, "code"))
+                    .unwrap_or("unknown");
+                let message = value_string(&payload, "message")
+                    .or_else(|| value_string(nested, "message"))
+                    .unwrap_or("no message");
                 return Err(ProviderAdapterError::Protocol(format!("{code}: {message}")));
             }
             _ => {}
@@ -8381,7 +8483,12 @@ fn consume_anthropic_messages(
                     emitter.record_reported_cost(usage);
                 }
             }
-            "message_stop" => saw_message_stop = true,
+            "message_stop" => {
+                // Complete: a connection that breaks from here on changes
+                // nothing about the reply.
+                saw_message_stop = true;
+                break;
+            }
             _ => {}
         }
     }
@@ -8398,6 +8505,16 @@ fn consume_anthropic_messages(
     if emitter.message().stop_reason == stream::STOP_PENDING {
         return Err(ProviderAdapterError::Protocol(
             "Anthropic stream ended without a stop reason".to_owned(),
+        ));
+    }
+    // An unclosed tool block holds only a preview of its arguments.
+    if emitter.message().stop_reason == stream::STOP_TOOL_USE
+        && slots
+            .values()
+            .any(|slot| matches!(slot, AnthropicSlot::Tool { .. }))
+    {
+        return Err(ProviderAdapterError::Protocol(
+            "Anthropic stream ended without finishing a tool call".to_owned(),
         ));
     }
     if emitter.message().stop_reason == stream::STOP_ERROR {

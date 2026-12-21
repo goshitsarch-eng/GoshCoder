@@ -620,6 +620,12 @@ pub fn save_file(path: &Path, settings: &TeamSettings) -> std::io::Result<Option
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    // A caller that reads, edits and saves holds the lock over all three.
+    let _guard = if crate::file_lock::is_edit_lock_active_on_current_thread() {
+        None
+    } else {
+        Some(crate::file_lock::lock_edit(path).map_err(std::io::Error::other)?)
+    };
     let backup = if path.is_file() {
         let stamp = time::OffsetDateTime::now_utc()
             .format(&time::macros::format_description!(
@@ -639,11 +645,124 @@ pub fn save_file(path: &Path, settings: &TeamSettings) -> std::io::Result<Option
         file.write_all(b"\n")?;
         file.sync_all()?;
     }
-    if path.is_file() {
-        fs::remove_file(path)?;
+    // Replaces the file in one step, on Windows too.
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(error);
     }
-    fs::rename(&temp, path)?;
     Ok(backup)
+}
+
+/// What the setup wizard starts from: the global file, or a project's. A
+/// project without one starts from the global settings it would override.
+pub fn load_for_editing(
+    agent_dir: &Path,
+    project: Option<&Path>,
+) -> Result<TeamSettings, LoadError> {
+    if let Some(root) = project
+        && let Some(settings) = load_file(&project_path(root))?
+    {
+        return Ok(settings);
+    }
+    Ok(load_file(&global_path(agent_dir))?.unwrap_or_default())
+}
+
+/// The top-level objects a file actually spells out; what it leaves out says
+/// nothing.
+fn present_keys(path: &Path) -> serde_json::Value {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(text.trim_start_matches('\u{feff}')).ok())
+        .unwrap_or_default()
+}
+
+/// `base` with the keys present in `over` replaced.
+fn overlay<T: Serialize + serde::de::DeserializeOwned + Clone>(
+    base: &T,
+    over: Option<&serde_json::Value>,
+) -> T {
+    let Some(serde_json::Value::Object(over)) = over else {
+        return base.clone();
+    };
+    let Ok(mut merged) = serde_json::to_value(base) else {
+        return base.clone();
+    };
+    for (key, value) in over {
+        merged[key.as_str()] = value.clone();
+    }
+    serde_json::from_value(merged).unwrap_or_else(|_| base.clone())
+}
+
+/// How much a scope policy lets the team take on by itself.
+fn breadth(policy: ScopePolicy) -> u8 {
+    match policy {
+        ScopePolicy::StrictTaskScope => 0,
+        ScopePolicy::ApprovedRoadmapProgression => 1,
+        ScopePolicy::ApprovedRoadmapWithBoundedImprovements => 2,
+        ScopePolicy::AskBeforeMaterialExpansion => 3,
+    }
+}
+
+/// Applies a trusted project's overrides: only the keys its file has, and
+/// never more permission than the human gave globally.
+fn overlay_project(settings: &mut TeamSettings, project: TeamSettings, keys: &serde_json::Value) {
+    let global = settings.clone();
+    for role in Role::ALL {
+        let mut config = project.role(role).clone();
+        if !config.primary.is_configured() {
+            continue;
+        }
+        // A project may choose models, not ways to pay: metered charges stay
+        // allowed only for a provider the human allowed them for in this role.
+        let allowed: Vec<(String, Option<AuthMechanism>)> = {
+            let mine = global.role(role);
+            std::iter::once(&mine.primary)
+                .chain(&mine.fallbacks)
+                .filter(|model| model.metered_allowed)
+                .map(|model| (model.provider.clone(), model.auth))
+                .collect()
+        };
+        let limits = global.role(role).primary.limits.clone();
+        for model in std::iter::once(&mut config.primary).chain(&mut config.fallbacks) {
+            model.metered_allowed = model.metered_allowed
+                && allowed
+                    .iter()
+                    .any(|(provider, auth)| *provider == model.provider && *auth == model.auth);
+        }
+        config.primary.limits = limits;
+        *settings.role_mut(role) = config;
+    }
+    settings.review = overlay(&global.review, keys.get("review"));
+    settings.verification = overlay(&global.verification, keys.get("verification"));
+    settings.limits = overlay(&global.limits, keys.get("limits"));
+    let mut authorization = overlay(&global.authorization, keys.get("authorization"));
+    if breadth(authorization.scope_policy) > breadth(global.authorization.scope_policy) {
+        authorization.scope_policy = global.authorization.scope_policy;
+    }
+    for exclusion in &global.authorization.exclusions {
+        if !authorization.exclusions.contains(exclusion) {
+            authorization.exclusions.push(exclusion.clone());
+        }
+    }
+    if !global.authorization.workspace_boundaries.is_empty() {
+        let within = |path: &String| {
+            let path = path.trim_matches('/');
+            global
+                .authorization
+                .workspace_boundaries
+                .iter()
+                .any(|allowed| {
+                    let allowed = allowed.trim_matches('/');
+                    path == allowed || path.starts_with(&format!("{allowed}/"))
+                })
+                && !path.split(['/', '\\']).any(|part| part == "..")
+        };
+        authorization.workspace_boundaries.retain(within);
+        if authorization.workspace_boundaries.is_empty() {
+            authorization.workspace_boundaries = global.authorization.workspace_boundaries.clone();
+        }
+    }
+    settings.authorization = authorization;
 }
 
 /// The effective configuration: global, with a trusted project's role and
@@ -663,27 +782,12 @@ pub fn load_effective(
     if let Some(root) = workspace_root
         && project_trusted
     {
-        let path = project_path(root);
+        // Started in a directory of the project, not only at its top.
+        let root = crate::resources::ResourcePaths::new(root, agent_dir)
+            .map_or_else(|_| root.to_path_buf(), |paths| paths.project_root());
+        let path = project_path(&root);
         if let Some(project) = load_file(&path)? {
-            settings.coder = project.coder;
-            settings.advisor = project.advisor;
-            settings.lead = project.lead;
-            settings.review = project.review;
-            settings.verification = project.verification;
-            settings.limits = project.limits;
-            settings.authorization = project.authorization;
-            // A project never raises what the human allows globally.
-            for role in Role::ALL {
-                let global_allows = settings.budget.roles.get(&role).cloned();
-                let config = settings.role_mut(role);
-                config.primary.metered_allowed = false;
-                for fallback in &mut config.fallbacks {
-                    fallback.metered_allowed = false;
-                }
-                if let Some(limits) = global_allows {
-                    config.primary.limits = limits;
-                }
-            }
+            overlay_project(&mut settings, project, &present_keys(&path));
             sources.push(path);
         }
     }
@@ -710,6 +814,45 @@ mod tests {
             },
             ..TeamSettings::default()
         }
+    }
+
+    #[test]
+    fn a_project_file_changes_only_what_it_names() {
+        let root = std::env::temp_dir().join(format!("goshcoder-team-{}", uuid::Uuid::now_v7()));
+        let (agent, project) = (root.join("agent"), root.join("project"));
+        fs::create_dir_all(&agent).unwrap();
+        fs::create_dir_all(project.join(".goshcoder")).unwrap();
+        fs::create_dir_all(project.join("sub")).unwrap();
+        fs::create_dir_all(project.join(".git")).unwrap();
+        fs::write(
+            global_path(&agent),
+            r#"{"schemaVersion": 3,
+                "coder": {"provider": "a", "model": "one"},
+                "advisor": {"provider": "b", "model": "two"},
+                "lead": {"provider": "c", "model": "three"},
+                "authorization": {"exclusions": ["no pushes"]},
+                "budget": {"maxSpendUsd": 5.0}}"#,
+        )
+        .unwrap();
+        fs::write(
+            project_path(&project),
+            r#"{"schemaVersion": 3,
+                "verification": {"commands": ["make test"]},
+                "budget": {"maxSpendUsd": 500.0}}"#,
+        )
+        .unwrap();
+        let (team, _) = load_effective(&agent, Some(&project), true).unwrap();
+        assert_eq!(team.verification.commands, ["make test"]);
+        assert_eq!(team.coder.primary.reference(), "a/one");
+        assert_eq!(team.lead.primary.reference(), "c/three");
+        assert_eq!(team.authorization.exclusions, ["no pushes"]);
+        assert_eq!(team.budget.max_spend_usd, Some(5.0));
+        // Found from a directory of the project too; not used untrusted.
+        let (below, _) = load_effective(&agent, Some(&project.join("sub")), true).unwrap();
+        assert_eq!(below.verification.commands, ["make test"]);
+        let (untrusted, _) = load_effective(&agent, Some(&project), false).unwrap();
+        assert!(untrusted.verification.commands.is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -1867,7 +1867,8 @@ fn claim(path: &Path) -> Result<LockClaim> {
 /// A lock is stale once its heartbeat has stopped, or sooner when the process
 /// that wrote it is known to be gone on this host: a crash followed by an
 /// immediate relaunch should not leave the user silently read-only for the
-/// rest of the heartbeat window.
+/// rest of the heartbeat window. (On Windows that is not told apart, and the
+/// window has to pass.)
 fn lock_is_stale(path: &Path) -> bool {
     let heartbeat_stopped = fs::metadata(path)
         .and_then(|metadata| metadata.modified())

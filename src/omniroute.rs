@@ -355,6 +355,7 @@ impl Config {
         }
 
         let directory = parent_directory(path);
+        #[cfg(unix)]
         let directory_existed = directory.exists();
         fs::create_dir_all(directory)?;
         #[cfg(unix)]
@@ -1739,11 +1740,11 @@ fn replace_models(config: &mut Config, models: Vec<Model>) {
         .iter()
         .filter(|old| old.tool_calling == Some(false))
         .filter(|old| {
+            // One that is not listed at all says nothing about how its flag
+            // came to be set.
             models
                 .iter()
-                .find(|model| model.id == old.id)
-                .and_then(|model| model.tool_calling)
-                .is_none()
+                .any(|model| model.id == old.id && model.tool_calling.is_none())
         })
         .map(|old| old.id.clone())
         .collect();

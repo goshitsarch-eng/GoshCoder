@@ -1878,7 +1878,7 @@ impl Panel {
             }
             Mode::ConfirmReset => {
                 match key.code {
-                    KeyCode::Char('y' | 'Y') | KeyCode::Enter => {
+                    KeyCode::Char('y' | 'Y') => {
                         self.mode = Mode::Browse;
                         return Some(Command::Apply {
                             scope: self.scope,
@@ -3169,7 +3169,15 @@ fn arbitrator_command(session: &PreparedSession, rest: &str, fullscreen: bool) -
 pub fn pause_answer(session: &PreparedSession, answer: &str) -> Outcome {
     match answer {
         "retry" | "override" => command(session, answer, false),
-        "off" => match apply(session, Scope::Global, &[set("enabled", false)]) {
+        "off" => match apply(session, Scope::Global, &[set("enabled", false)]).and_then(|done| {
+            // A trusted project that turns the advisor on has the last word,
+            // so there it is turned off as well.
+            if session.advisor.overview().settings.enabled {
+                apply(session, Scope::Project, &[set("enabled", false)])
+            } else {
+                Ok(done)
+            }
+        }) {
             Ok(_) => Outcome::Resume {
                 notice: "Advisor off.".to_owned(),
                 prompt: OFF_PROMPT,

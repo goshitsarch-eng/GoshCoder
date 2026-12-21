@@ -3798,7 +3798,13 @@ impl Bridge {
                     let moved_on = users.len() > live.users;
                     if !finished && interrupted {
                         detached_initial = live.detach_for_close();
-                    } else if finished && (drained || !continues || (moved_on && !completed)) {
+                    } else if finished
+                        // How a turn ended is still to be reported unless it
+                        // was ended here or something new has been said.
+                        && ((drained && (interrupted || moved_on))
+                            || !continues
+                            || (moved_on && !completed))
+                    {
                         if completed && let Some(ended) = lock(&turn.resumes).take() {
                             live.resumes_with = Some(ended);
                         }
@@ -4287,6 +4293,24 @@ impl Bridge {
                     break Outcome::Completed;
                 }
                 if let Some(failure) = ends.closed() {
+                    // The agent that would have reported them is gone.
+                    let left: Vec<ToolStart> = lock(&watching.background)
+                        .values_mut()
+                        .filter_map(|entry| {
+                            std::mem::take(&mut entry.wait).then(|| entry.start.clone())
+                        })
+                        .collect();
+                    for start in left {
+                        let (start, end) = background_end(
+                            &start,
+                            ToolEnd {
+                                output: "The agent stopped while this was running. How it ended is not known.".to_owned(),
+                                ..ToolEnd::default()
+                            },
+                            false,
+                        );
+                        lock(&watching.state).start_tool(start, Some(end));
+                    }
                     watching.abandoned.store(true, Ordering::Release);
                     break Outcome::Failed(failure);
                 }
@@ -11865,6 +11889,13 @@ model_reasoning_effort = "xhigh"
                 got_err,
                 "R27-P1-08 (fail_on_idx={fail_on_idx}): Bridge::run() must return Err(Stop::Failed)"
             );
+            // The run fails as soon as a tool is handed on, which may be before
+            // the agent has reported its end.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !b_obs.has_finished_unobserved_call(&BTreeSet::new()) && Instant::now() < deadline
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
             assert!(
                 b_obs.has_finished_unobserved_call(&BTreeSet::new()),
                 "R27-P1-08 (fail_on_idx={fail_on_idx}): finished unobserved tool MUST remain observable via has_finished_unobserved_call() AFTER public Bridge::run() fails!"

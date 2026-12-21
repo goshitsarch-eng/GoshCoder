@@ -368,7 +368,10 @@ impl BackgroundJobManager {
         if let Some(existing) = guard.jobs.values().find(|j| {
             j.status.is_active()
                 && ((pid.is_some() && j.pid == pid)
-                    || (j.command.trim() == command.trim() && j.session_id == session_id))
+                    // The same command under another live process is another job.
+                    || (j.command.trim() == command.trim()
+                        && j.session_id == session_id
+                        && (pid.is_none() || j.pid.is_none())))
         }) {
             return existing.clone();
         }
@@ -1354,14 +1357,18 @@ impl BackgroundJobManager {
             .try_clone()
             .map_err(|e| format!("failed cloning verification log handle: {e}"))?;
 
-        let mut cmd = Command::new(prog);
+        // On Windows `npm` is `npm.cmd`, which `Command` alone does not find.
+        let program = crate::mcp_client::resolve_program(prog, &BTreeMap::new(), workspace_root)
+            .map_err(|e| format!("failed spawning monitored verification `{prog}`: {e}"))?;
+        let mut cmd = Command::new(program);
         cmd.args(args)
             .current_dir(workspace_root)
             .stdin(Stdio::null())
             .stdout(Stdio::from(stdout_file))
             .stderr(Stdio::from(stderr_file));
-        let mut child = cmd
-            .spawn()
+        // A test runner starts processes of its own; stopping it has to stop
+        // them too, or they keep running and holding locks.
+        let (mut child, mut tree) = crate::process::ProcessTreeGuard::spawn_contained(&mut cmd)
             .map_err(|e| format!("failed spawning monitored verification `{prog}`: {e}"))?;
         let pid = child.id();
         let lp_str = log_path.to_string_lossy().into_owned();
@@ -1373,7 +1380,7 @@ impl BackgroundJobManager {
             executor,
             "goshcoder-monitored",
             Some(pid),
-            None,
+            cfg!(unix).then_some(pid),
             true,
             Some(lp_str.clone()),
             Some(timeout_seconds),
@@ -1387,13 +1394,11 @@ impl BackgroundJobManager {
             let mut last_log_len: Option<u64> = None;
             loop {
                 let Some(current) = manager.get(&job_id) else {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    tree.terminate_tree(&mut child);
                     return;
                 };
                 if current.status.is_terminal() {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    tree.terminate_tree(&mut child);
                     return;
                 }
                 if let Ok(meta) = fs::metadata(&lp_str) {
@@ -1405,6 +1410,7 @@ impl BackgroundJobManager {
                 }
                 match child.try_wait() {
                     Ok(Some(status)) => {
+                        tree.mark_clean_exit();
                         let code = status.code();
                         let tail = read_log_tail(&lp_str).unwrap_or_default();
                         let passed = status.success()
@@ -1464,8 +1470,7 @@ impl BackgroundJobManager {
                     }
                 }
                 if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    tree.terminate_tree(&mut child);
                     manager.complete_with_evidence(
                         &job_id,
                         BackgroundJobStatus::TimedOut,
@@ -2642,6 +2647,7 @@ pub fn check_conflicting_processes(command: &str) -> ProcessConflictCheck {
 }
 
 fn run_command_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<String, String> {
+    crate::process::detach_console(cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -2819,7 +2825,8 @@ fn split_simple_argv(command: &str) -> Option<Vec<String>> {
 }
 
 fn read_log_tail(path: &str) -> Option<String> {
-    let content = fs::read_to_string(path).ok()?;
+    // One stray byte must not hide what the log says.
+    let content = read_file_tail_bounded(Path::new(path), 6_000)?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return None;

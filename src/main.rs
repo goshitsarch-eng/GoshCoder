@@ -178,7 +178,7 @@ fn subcommand_help(args: &[String]) -> Option<String> {
         .to_owned(),
         "ralph" => "Usage: goshcoder ralph <subcommand>
 
-  start <name> <task>  Start a loop; the next chat session here picks it up
+  start <name> <task>  Start a loop; /ralph resume <name> in a chat works on it
   list [--archived]    Loops in this workspace
   status [name]        Progress of a loop (the active one without a name)
   resume <name>        Resume a paused loop at its next iteration
@@ -209,9 +209,9 @@ Flags:
   checkpoint [message] [--allow-unverified]
                                  Create a deterministic local checkpoint for agent-owned changes
   publish [--dry-run]            Publish verified commits to the explicitly authorized remote
-  authorize --remote <name> --branch <branch> [--project] [--local-only]
+  authorize --remote <name> --branch <branch> [--local-only]
                                  Explicitly authorize this repository/remote/branch for automation
-  revoke [--project]             Revoke automated remote publication for this repository
+  revoke                         Revoke automated remote publication for this repository
 "
         .to_owned(),
         "models" => "Usage: goshcoder models [provider]\n\nLists models for configured providers, or every model of one provider.\n".to_owned(),
@@ -1104,10 +1104,15 @@ fn run_interactive(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 
     termination::install();
     termination::on_request({
-        let prepared = Arc::clone(&prepared);
+        // Weak: the callback lives as long as the process, and the session
+        // has to be closed before that.
+        let prepared = Arc::downgrade(&prepared);
         move || {
-            prepared.advisor.cancel();
-            prepared.runtime.agent().abort();
+            if let Some(prepared) = prepared.upgrade() {
+                prepared.advisor.cancel();
+                let _ = prepared.runtime.agent().take_queued_messages();
+                prepared.runtime.agent().abort();
+            }
         }
     });
     if let Err(error) = enter_terminal_modes() {
@@ -1866,7 +1871,15 @@ fn event_loop(
         app.set_input("/login ");
     }
     if prepared.mission.is_active() {
-        prepared.mission.restart(mission_ctx(prepared));
+        if let Err(reason) = prepared.mission.restart(mission_ctx(prepared)) {
+            append_view_message(
+                &mut view,
+                MessageRole::Notice,
+                format!(
+                    "Showing the mission without running it: {reason}. /mission pause, resume and decide are passed on to it; once it has ended, /mission resume goes on from here."
+                ),
+            );
+        }
         for notice in prepared.mission.drain_notices() {
             append_view_message(&mut view, MessageRole::Notice, notice);
         }
@@ -1939,7 +1952,7 @@ fn event_loop(
                 && !app.streaming
                 && view.advisor_job.is_none()
                 && view.pending_btw_thread.is_none()
-                && let Some(pending) = prepared.mission.take_coder_dispatch()
+                && let Some(pending) = prepared.mission.take_coder_dispatch(mission_ctx(prepared))
             {
                 begin_interactive_message(
                     &mut view,
@@ -2161,7 +2174,7 @@ fn event_loop(
                 }
                 Action::Answer(answer) if view.advisor_question => {
                     view.advisor_question = false;
-                    app.prompt = None;
+                    app.end_prompt();
                     let outcome = advisor_ui::pause_answer(prepared, &answer);
                     let _ = finish_advisor_outcome(
                         &mut app,
@@ -2173,7 +2186,7 @@ fn event_loop(
                 }
                 Action::CancelPrompt if view.advisor_question => {
                     view.advisor_question = false;
-                    app.prompt = None;
+                    app.end_prompt();
                     append_view_message(
                         &mut view,
                         MessageRole::Notice,
@@ -2220,6 +2233,24 @@ fn event_loop(
                     // turn and no text is lost.
                     let restored =
                         restore_queued_messages_to_editor(&mut app, prepared.runtime.agent());
+                    if prepared.mission.coder_turn_running() {
+                        // Stopping the Coder stops the mission: otherwise the
+                        // interrupted turn would be taken for a failure and
+                        // sent again.
+                        let paused = prepared.mission.operator(
+                            orchestrator::OperatorCommand::Pause {
+                                note: "stopped with Esc".to_owned(),
+                            },
+                            mission_ctx(prepared),
+                        );
+                        if paused.is_ok() {
+                            append_view_message(
+                                &mut view,
+                                MessageRole::Notice,
+                                "Mission paused. /mission resume goes on from here.",
+                            );
+                        }
+                    }
                     prepared.runtime.agent().abort();
                     if let Some(planner) = prepared.planner.as_ref() {
                         planner.abort_review();
@@ -2414,6 +2445,8 @@ fn leave_chat(
         job.cancellation.cancel();
     }
     prepared.advisor.cancel();
+    // What is queued would otherwise start as soon as the turn has stopped.
+    let _ = prepared.runtime.agent().take_queued_messages();
     prepared.runtime.agent().abort();
     if let Some(planner) = prepared.planner.as_ref() {
         planner.abort_review();
@@ -2811,18 +2844,14 @@ fn drain_interactive_events(
             },
             "",
         );
-        if prepared.mission.is_active() {
-            prepared.mission.coder_turn_ended(
-                mission_ctx(prepared),
-                turn_failed,
-                turn_error.as_deref(),
-            );
-            view.activity = "Ready".to_owned();
-            view.activity_since = None;
-        } else {
-            view.activity = "Ready".to_owned();
-            view.activity_since = None;
-        }
+        // Only a turn the mission sent concerns it; it knows which one that is.
+        prepared.mission.coder_turn_ended(
+            mission_ctx(prepared),
+            turn_failed,
+            turn_error.as_deref(),
+        );
+        view.activity = "Ready".to_owned();
+        view.activity_since = None;
         let _ = turn_sender;
     }
     if let Some(background) = view.background.as_ref() {
@@ -2918,6 +2947,7 @@ fn parse_retry_notice(text: &str) -> Option<(RetryWait, String)> {
     let rest = text.strip_prefix("retry ")?;
     let (retry, rest) = rest.split_once(" of ")?;
     let (retries, rest) = rest.split_once(" in ")?;
+    let rest = rest.replacen("s (Retry-After): ", "s: ", 1);
     let (seconds, summary) = rest.split_once("s: ")?;
     let retry = retry.trim().parse::<u32>().ok()?;
     let retries = retries.trim().parse::<u32>().ok()?;
@@ -3042,7 +3072,7 @@ fn drain_login_events(
             tui_login::LoginEvent::Prompt { prompt, .. } => {
                 // The paste goes into the composer.
                 append_view_message(view, MessageRole::Notice, prompt.message.clone());
-                app.prompt = Some(state::ComposerPrompt {
+                app.ask(state::ComposerPrompt {
                     label: format!("{provider} login"),
                     secret: false,
                     placeholder: prompt.placeholder.clone(),
@@ -3069,7 +3099,7 @@ fn finish_login(
     oauth: bool,
 ) {
     view.login = None;
-    app.prompt = None;
+    app.end_prompt();
     view.activity = "Ready".to_owned();
     view.activity_since = None;
     match result {
@@ -3136,7 +3166,7 @@ fn drain_agent_prompts(app: &mut App, view: &mut InteractiveView) -> bool {
             return false;
         }
         view.agent_prompt = None;
-        app.prompt = None;
+        app.end_prompt();
         return true;
     }
     let Some(prompt) = waiting else {
@@ -3151,7 +3181,7 @@ fn drain_agent_prompts(app: &mut App, view: &mut InteractiveView) -> bool {
         text.push_str(&prompt.detail);
     }
     append_view_message(view, MessageRole::Notice, text);
-    app.prompt = Some(state::ComposerPrompt {
+    app.ask(state::ComposerPrompt {
         label: prompt.title.clone(),
         secret: false,
         placeholder: prompt.placeholder.clone(),
@@ -3174,7 +3204,7 @@ fn drain_agent_prompts(app: &mut App, view: &mut InteractiveView) -> bool {
 /// The user's answer to what a driven agent asked: a choice, their own
 /// words, or (`None`) a dismissal, which declines.
 fn answer_agent_prompt(app: &mut App, view: &mut InteractiveView, answer: Option<String>) {
-    app.prompt = None;
+    app.end_prompt();
     let Some(prompt) = view.agent_prompt.take() else {
         return;
     };
@@ -3244,7 +3274,7 @@ fn answer_composer_prompt(
     answer: String,
 ) {
     let Some(flow) = view.login.as_mut() else {
-        app.prompt = None;
+        app.end_prompt();
         return;
     };
     let provider = flow.provider().to_owned();
@@ -3252,9 +3282,10 @@ fn answer_composer_prompt(
     match flow.answer(answer) {
         Some(result) => finish_login(app, view, prepared, catalog, &provider, result, oauth),
         None => {
-            app.prompt = flow
-                .api_key_question()
-                .map(|(label, secret)| state::ComposerPrompt::text(label, secret));
+            match flow.api_key_question() {
+                Some((label, secret)) => app.ask(state::ComposerPrompt::text(label, secret)),
+                None => app.end_prompt(),
+            }
             if oauth {
                 view.activity = format!("Signing in to {provider}");
             }
@@ -3264,7 +3295,7 @@ fn answer_composer_prompt(
 
 /// Esc while a login is running or asking.
 fn cancel_composer_prompt(app: &mut App, view: &mut InteractiveView) {
-    app.prompt = None;
+    app.end_prompt();
     if let Some(mut flow) = view.login.take() {
         let provider = flow.provider().to_owned();
         flow.cancel();
@@ -3351,7 +3382,12 @@ fn submit_interactive_input<'a>(
             return CommandDispatch::Handled;
         }
     };
-    if follow_up {
+    if waits_for_advisor(view, prepared) {
+        app.set_input(&typed);
+        append_view_message(view, MessageRole::Error, ADVISOR_BUSY);
+        return CommandDispatch::Handled;
+    }
+    if follow_up && !prepared.mission.is_running() {
         agent.follow_up(attachments::user_message(input, images, now_millis()));
         view.activity = "Follow-up queued".to_owned();
         return CommandDispatch::Handled;
@@ -3361,7 +3397,7 @@ fn submit_interactive_input<'a>(
         append_view_message(
             view,
             MessageRole::Notice,
-            "A mission is running and owns the Coder's session. Use /mission pause to take over, /mission status to see where it is, or /mission abandon to end it. Your message is back in the editor.",
+            format!("{MISSION_OWNS_SESSION} Your message is back in the editor."),
         );
         return CommandDispatch::Handled;
     }
@@ -3372,6 +3408,43 @@ fn submit_interactive_input<'a>(
     }
 
     start_interactive_prompt(view, prepared, turn_sender, input, images)
+}
+
+const MISSION_OWNS_SESSION: &str = "A mission is running and owns the Coder's session. Use /mission pause to take over, /mission status to see where it is, or /mission abandon to end it.";
+const ADVISOR_BUSY: &str = "Wait for the advisor's answer (or press Esc to cancel it) before sending to the main conversation; your message is back in the editor.";
+
+/// Whether an advisor request is all that is under way. A message sent now
+/// would wait in a queue that nothing runs.
+fn waits_for_advisor(view: &InteractiveView, prepared: &runtime::PreparedSession) -> bool {
+    view.advisor_job.is_some()
+        && !view.turn_pending
+        && !prepared.runtime.agent().state().is_streaming
+}
+
+/// Whether a command starts a turn in the session, or replaces or rewrites
+/// its conversation: a running mission's Coder is working in it.
+fn takes_the_session(command: &str, rest: &str) -> bool {
+    match command {
+        "/clear"
+        | "/new"
+        | "/import"
+        | "/clone"
+        | "/compact"
+        | "/steer"
+        | "/followup"
+        | "/planner"
+        | "/plannator"
+        | "/plannotator"
+        | "/planner-review"
+        | "/plannotator-review"
+        | "/planner-annotate"
+        | "/plannotator-annotate"
+        | "/planner-last"
+        | "/plannotator-last" => true,
+        "/resume" | "/fork" => !rest.is_empty(),
+        "/ralph" => matches!(rest.split_whitespace().next(), Some("start" | "resume")),
+        _ => false,
+    }
 }
 
 /// The user's home directory, for `~` in a path they wrote.
@@ -3488,16 +3561,12 @@ fn hotkeys_text(fullscreen: bool) -> String {
 /// their selections (`/model x`, `/thinking high`) announce their result in
 /// a notice instead, and `/clear` and `/new` empty the screen anyway.
 fn echoes_command(input: &str) -> bool {
-    let (command, rest) = input.split_once(' ').unwrap_or((input, ""));
+    let (command, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     match command {
         "/model" | "/thinking" | "/clear" | "/new" | "/exit" | "/quit" => false,
         "/login" => !rest.trim().is_empty(),
         // The panel and the two pickers show themselves.
         "/advisor" => !matches!(rest.trim(), "" | "settings" | "config" | "model" | "policy"),
-        "/auto" => !matches!(
-            rest.trim(),
-            "" | "settings" | "config" | "profiles" | "rubric" | "history"
-        ),
         "/setup" | "/settings" => false,
         _ => true,
     }
@@ -3920,7 +3989,7 @@ fn drain_advisor_events(
             // Settled another way (/advisor override) while the question
             // was open.
             view.advisor_question = false;
-            app.prompt = None;
+            app.end_prompt();
             changed = true;
         }
     } else if let Some(reason) = paused
@@ -3945,7 +4014,7 @@ fn drain_advisor_events(
             );
         }
         if fullscreen {
-            app.prompt = Some(advisor_ui::pause_prompt(&overview));
+            app.ask(advisor_ui::pause_prompt(&overview));
             view.advisor_question = true;
         } else {
             append_view_message(
@@ -4533,9 +4602,10 @@ fn dispatch_login_command<'a>(
                     home_relative(&config::auth_path().display().to_string())
                 ),
             );
-            app.prompt = flow
-                .api_key_question()
-                .map(|(label, secret)| state::ComposerPrompt::text(label, secret));
+            match flow.api_key_question() {
+                Some((label, secret)) => app.ask(state::ComposerPrompt::text(label, secret)),
+                None => app.end_prompt(),
+            }
             view.login = Some(flow);
         }
         return CommandDispatch::Handled;
@@ -4751,7 +4821,7 @@ fn dispatch_runtime_slash_command<'a>(
     input: &str,
     fullscreen: bool,
 ) -> CommandDispatch<'a> {
-    let (command, rest) = input.split_once(' ').unwrap_or((input, ""));
+    let (command, rest) = input.split_once(char::is_whitespace).unwrap_or((input, ""));
     let rest = rest.trim();
     // pi's extension registers `/aperture:onboarding`-style commands as well
     // as the spaced form; both reach the same handler.
@@ -4763,6 +4833,21 @@ fn dispatch_runtime_slash_command<'a>(
         }
         None => (command, rest),
     };
+    if takes_the_session(command, rest) && prepared.mission.is_running() {
+        if fullscreen {
+            app.set_input(input);
+        }
+        append_view_message(view, MessageRole::Notice, MISSION_OWNS_SESSION);
+        return CommandDispatch::Handled;
+    }
+    if matches!(command, "/steer" | "/followup")
+        && !rest.is_empty()
+        && waits_for_advisor(view, prepared)
+    {
+        app.set_input(input);
+        append_view_message(view, MessageRole::Error, ADVISOR_BUSY);
+        return CommandDispatch::Handled;
+    }
     match command {
         "/exit" | "/quit" => {
             if let Some(thread) = view.pending_btw_thread.as_deref() {
@@ -4774,7 +4859,7 @@ fn dispatch_runtime_slash_command<'a>(
             append_view_message(
                 view,
                 MessageRole::Command,
-                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /sidebar [compact|expanded|overlay|focus|status]\n                        Toggle or inspect the Engineering Team sidebar\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /resources            Show loaded context, prompts, and skills\n  /mcp [reconnect [name]]\n                        Show your MCP servers and their tools, or start one or all of them again\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /mission [command]    Start, inspect and operate the three-model mission (/mission help)\n  /setup, /settings     Open the nine-step team setup wizard\n  /git <subcommand>     Git automation status, checkpoint, publish, authorize, revoke\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
+                "Slash commands:\n  /help                 Show this help\n  /model [ref]          Open the model picker, or switch to provider/model\n  /thinking [level]     List or choose reasoning effort\n  /tools                List active tools\n  /status, /session     Show live session information\n  /sidebar [compact|expanded|overlay|focus|status]\n                        Toggle or inspect the Engineering Team sidebar\n  /messages             Show transcript summary\n  /queue                Show queued steering/follow-up messages\n  /steer <text>         Guide an active response\n  /followup <text>      Queue the next turn\n  /clear, /new          Reset this transcript\n  /compact [focus]      Summarize older context and keep recent turns\n  /name <text>          Set the persisted session name\n  /sessions             List saved sessions\n  /resume <id>          Switch to a saved session\n  /tree, /fork, /label  Inspect or rewind saved-session branches\n  /clone                Duplicate the current saved session\n  /export [path]        Save this session as HTML (.md or .jsonl by extension)\n  /import <path>        Adopt a session file and switch to it\n  /share [confirm]      Upload this session as a secret GitHub gist\n  /prompt <action>      List, save, edit, remove, back up, or restore prompts\n  /reload               Reload local context, prompts, and skills\n  /trust [off|status]   Load this workspace's own SYSTEM.md, prompts and skills\n  /permissions [ask|full] [always]\n                        Whether a coding agent GoshCoder runs asks before a step, or is allowed everything (yolo)\n  /system [text]        Show or set the system prompt\n  /resources            Show loaded context, prompts, and skills\n  /mcp [reconnect [name]]\n                        Show your MCP servers and their tools, or start one or all of them again\n  /ralph <subcommand>   Manage Ralph loops\n  /advisor [command]    Set up and use a second model that reviews the work (/advisor help)\n  /mission [command]    Start, inspect and operate the three-model mission (/mission help)\n  /setup, /settings     Open the nine-step team setup wizard\n  /git <subcommand>     Git automation status, checkpoint, publish, authorize, revoke\n  /planner              Toggle planning mode\n  /planner-review [URL] Review local changes or a GitHub PR\n  /planner-annotate <target>\n                        Annotate a file, folder, or URL\n  /planner-last         Annotate the latest assistant response\n  /login [provider]     Open the provider picker, or log in to one (keeps existing logins)\n  /omni [command]       Set up, sync, or inspect an OmniRoute gateway\n  /aperture [command]   Manage a Tailscale Aperture gateway\n  /btw <question>       Ask a side question without touching the transcript\n  /hotkeys              Show keyboard shortcuts\n  /exit                 Leave chat\n\nPictures: write @ before a picture's path (@shot.png, @\"my shot.png\") to send it with your message, or drag the file onto the terminal."
                     .to_owned(),
             );
             CommandDispatch::Handled
@@ -4791,7 +4876,12 @@ fn dispatch_runtime_slash_command<'a>(
         }
         "/mission" => {
             match mission_cli::slash(prepared, rest) {
-                Ok(text) => append_view_message(view, MessageRole::Notice, text),
+                Ok(mut text) => {
+                    if !fullscreen && prepared.mission.is_running() {
+                        text.push_str("\nThis line-by-line chat does not work on a mission. Run it with `goshcoder mission run`, or from the fullscreen chat.");
+                    }
+                    append_view_message(view, MessageRole::Notice, text);
+                }
                 Err(error) => append_view_message(view, MessageRole::Error, error),
             }
             CommandDispatch::Handled
@@ -8621,7 +8711,12 @@ fn execute_git_subcommand(
                 .manual_checkpoint(message.as_deref(), allow_unverified, cancel)
         }
         "publish" => {
-            let dry_run = rest.iter().any(|a| a == "--dry-run");
+            if let Some(other) = rest.iter().find(|a| *a != "--dry-run") {
+                return Err(format!(
+                    "unknown git publish argument {other:?}; only --dry-run is accepted"
+                ));
+            }
+            let dry_run = !rest.is_empty();
             prepared.mission.publish(dry_run, cancel)
         }
         "authorize" => {
@@ -8735,14 +8830,11 @@ fn open_setup_wizard_in_session(
     let agent_dir = prepared.agent_dir().to_path_buf();
     let workspace_root = prepared.mission.workspace_root().to_path_buf();
     let project_trusted = prepared.resource_paths().trust_project;
-    let path = if options.project_scope && project_trusted {
-        team::project_path(&workspace_root)
-    } else {
-        team::global_path(&agent_dir)
-    };
-    let existing = match team::load_file(&path) {
-        Ok(Some(settings)) => settings,
-        Ok(None) => team::TeamSettings::default(),
+    let existing = match team::load_for_editing(
+        &agent_dir,
+        (options.project_scope && project_trusted).then_some(workspace_root.as_path()),
+    ) {
+        Ok(settings) => settings,
         Err(error) => {
             append_view_message(view, MessageRole::Error, error.to_string());
             return;

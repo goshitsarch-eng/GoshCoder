@@ -17,6 +17,27 @@ use std::process::Command;
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// A command line for the platform's shell, as the user wrote it. `cmd.exe`
+/// does not read the escapes `Command` puts before quotation marks, so there
+/// the line is handed over as it is.
+pub fn shell_command(line: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        let mut command = Command::new("cmd.exe");
+        command
+            .args(["/d", "/s", "/c"])
+            .raw_arg(format!("\"{line}\""));
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::new("sh");
+        command.args(["-c", line]);
+        command
+    }
+}
+
 /// Keeps a child whose output is captured off this process's console. A
 /// no-op where consoles are not shared this way.
 pub fn detach_console(command: &mut Command) -> &mut Command {

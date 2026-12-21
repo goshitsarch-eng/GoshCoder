@@ -256,7 +256,7 @@ impl RalphRuntime {
             notices.push(
                 "Ralph",
                 format!(
-                    "active loops owned by another session: {loops}. Run /ralph resume <name> to continue one here."
+                    "active loops this session does not own: {loops}. Run /ralph resume <name> to continue one here."
                 ),
             );
         }

@@ -7,7 +7,7 @@ use crate::ralph::{self, CommandResult, Store};
 /// Executes `goshcoder ralph …` against the current workspace's loop store.
 ///
 /// The CLI has no session to own a loop, so a loop it starts or resumes is
-/// left unowned and the next chat session in the workspace claims it.
+/// left unowned until `/ralph resume` takes it up in a chat session.
 pub fn command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let workspace = env::current_dir()?;
     let store = Store::detached(workspace);
@@ -22,8 +22,8 @@ fn print_result(store: &Store, result: CommandResult, archived_list: bool) -> ra
     match result {
         CommandResult::Started(state) => {
             println!(
-                "Started {} at iteration {}; a chat session in this workspace picks it up.",
-                state.name, state.iteration
+                "Started {} at iteration {}; run '/ralph resume {}' in a chat session here to work on it.",
+                state.name, state.iteration, state.name
             );
         }
         CommandResult::Listed(states) => {
@@ -51,8 +51,8 @@ fn print_result(store: &Store, result: CommandResult, archived_list: bool) -> ra
         }
         CommandResult::Resumed(state) => {
             println!(
-                "Resumed {} at iteration {}; a chat session in this workspace picks it up.",
-                state.name, state.iteration
+                "Resumed {} at iteration {}; run '/ralph resume {}' in a chat session here to work on it.",
+                state.name, state.iteration, state.name
             );
         }
         CommandResult::Paused(state) => {

@@ -52,7 +52,7 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    io::{BufRead, BufReader, Write},
+    io::Write,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -208,7 +208,6 @@ impl Process {
     /// ended.
     fn stop(&self, grace: Duration) {
         self.alive.store(false, Ordering::Release);
-        *lock(&self.input) = Box::new(std::io::sink());
         if let Some(mut child) = lock(&self.child).take() {
             thread::spawn(move || {
                 let step = Duration::from_millis(50);
@@ -220,10 +219,15 @@ impl Process {
                     thread::sleep(step);
                     waited += step;
                 }
-                let _ = child.kill();
+                // An npm install is a `.cmd` shim: ending only the child would
+                // leave the agent itself at work.
+                crate::tools::kill_process_tree(&mut child);
                 let _ = child.wait();
             });
         }
+        // Last: a write the agent never reads holds this lock until the
+        // process is gone.
+        *lock(&self.input) = Box::new(std::io::sink());
     }
 }
 
@@ -1859,7 +1863,7 @@ impl ClaudeSession {
         if let Some(errors) = started.errors {
             let shared = Arc::clone(&self.shared);
             thread::spawn(move || {
-                for line in BufReader::new(errors).lines().map_while(Result::ok) {
+                for line in crate::agents_rpc::lossy_lines(errors) {
                     if shared.run.load(Ordering::Acquire) == run {
                         shared.note(line);
                     }
@@ -1871,7 +1875,7 @@ impl ClaudeSession {
         let output = started.output;
         thread::spawn(move || {
             let current = || shared.run.load(Ordering::Acquire) == run;
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
+            for line in crate::agents_rpc::lossy_lines(output) {
                 if !current() {
                     continue;
                 }
@@ -2122,6 +2126,7 @@ fn answer_entry(answer: &Answer) -> (String, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader};
     use std::sync::mpsc::Receiver;
 
     type Say = Arc<dyn Fn(Value) + Send + Sync>;

@@ -446,8 +446,13 @@ pub(crate) fn parse_retry_after_hint_from_text(text: &str) -> Option<Duration> {
                     break;
                 }
                 let after = cursor[num_len..].trim_start();
+                let word = after.bytes().take_while(u8::is_ascii_alphabetic).count();
                 let (mult, consumed) = if after.starts_with("ms") {
                     (0.001, 2)
+                } else if matches!(&after[..word], "h" | "hr" | "hrs" | "hour" | "hours") {
+                    (3_600.0, word)
+                } else if matches!(&after[..word], "d" | "day" | "days") {
+                    (86_400.0, word)
                 } else if after.starts_with("minutes") {
                     (60.0, 7)
                 } else if after.starts_with("minute") {
@@ -1116,6 +1121,22 @@ mod tests {
             ..AgentOptions::default()
         });
         (agent, calls)
+    }
+
+    #[test]
+    fn retry_hints_in_hours_and_days_are_not_seconds() {
+        for (text, seconds) in [
+            ("try again in 6h12m", 22_320),
+            ("try again in 2 hours", 7_200),
+            ("resets in 1 day", 86_400),
+            ("retry after 30s", 30),
+        ] {
+            assert_eq!(
+                parse_retry_after_hint_from_text(text),
+                Some(Duration::from_secs(seconds)),
+                "{text}"
+            );
+        }
     }
 
     #[test]

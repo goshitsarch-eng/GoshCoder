@@ -5,7 +5,7 @@ use std::{error::Error, fs, path::Path};
 
 use crate::{
     mission::{GitMode, HumanDecision, ScopePolicy},
-    mission_runtime::{Ctx, StartOptions},
+    mission_runtime::{Applied, Ctx, StartOptions},
     orchestrator::OperatorCommand,
     runtime::{self, PreparedSession},
     team,
@@ -65,6 +65,7 @@ pub fn command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         ..runtime::SessionConfig::default()
     };
     let prepared = runtime::prepare_session(catalog.as_ref(), config, Some(responder), Vec::new())?;
+    prepared.mission.set_record_only();
     let output = run(&prepared, arguments)?;
     println!("{output}");
     Ok(())
@@ -76,7 +77,26 @@ pub fn slash(prepared: &PreparedSession, rest: &str) -> Result<String, String> {
     if arguments.is_empty() {
         return Ok(prepared.mission.status_text());
     }
+    if arguments[0] == "run" {
+        return Err(
+            "This session already runs the mission. `goshcoder mission run` is for a terminal without one."
+                .to_owned(),
+        );
+    }
     run(prepared, &arguments)
+}
+
+/// What to say about an operator command that was accepted.
+fn applied(prepared: &PreparedSession, applied: Applied, done: &str) -> String {
+    match applied {
+        Applied::Forwarded => format!(
+            "Sent to the GoshCoder session that is running this mission; it acts on it within a second or two. ({done})"
+        ),
+        Applied::Here if prepared.config.no_session && prepared.mission.is_running() => format!(
+            "{done} Open `goshcoder` in this workspace, or use `goshcoder mission run`, to go on with it."
+        ),
+        Applied::Here => done.to_owned(),
+    }
 }
 
 fn run(prepared: &PreparedSession, arguments: &[String]) -> Result<String, String> {
@@ -161,26 +181,30 @@ fn run(prepared: &PreparedSession, arguments: &[String]) -> Result<String, Strin
             Ok(out)
         }
         "pause" => {
-            mission.operator(
+            let to = mission.operator(
                 OperatorCommand::Pause {
                     note: rest.join(" "),
                 },
                 ctx,
             )?;
-            Ok("Mission paused.".to_owned())
+            Ok(applied(prepared, to, "Mission paused."))
         }
         "resume" => {
-            mission.operator(OperatorCommand::Resume, ctx)?;
-            Ok("Mission resumed.".to_owned())
+            let to = mission.operator(OperatorCommand::Resume, ctx)?;
+            Ok(applied(prepared, to, "Mission resumed."))
         }
         "abandon" => {
-            mission.operator(
+            let to = mission.operator(
                 OperatorCommand::Abandon {
                     note: rest.join(" "),
                 },
                 ctx,
             )?;
-            Ok("Mission abandoned. Archive it with `mission archive` to start another.".to_owned())
+            Ok(applied(
+                prepared,
+                to,
+                "Mission abandoned. The next `mission start` archives it.",
+            ))
         }
         "decide" => {
             let request_id: u64 = rest
@@ -206,14 +230,18 @@ fn run(prepared: &PreparedSession, arguments: &[String]) -> Result<String, Strin
                     ));
                 }
             };
-            mission.operator(
+            let to = mission.operator(
                 OperatorCommand::Decide {
                     request_id,
                     decision,
                 },
                 ctx,
             )?;
-            Ok(format!("Decision recorded for request #{request_id}."))
+            Ok(applied(
+                prepared,
+                to,
+                &format!("Decision recorded for request #{request_id}."),
+            ))
         }
         "archive" => match mission.archive_finished()? {
             Some(path) => Ok(format!("Archived to {}.", path.display())),
@@ -384,7 +412,10 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     )?;
     let agent_dir = crate::config::agent_dir();
     let cwd = std::env::current_dir()?;
-    let trusted = crate::config::is_project_trusted(&cwd);
+    let trusted = crate::config::is_project_trusted(
+        &crate::resources::ResourcePaths::new(&cwd, &agent_dir)
+            .map_or_else(|_| cwd.clone(), |paths| paths.project_root()),
+    );
     let (team, _) = team::load_effective(&agent_dir, Some(&cwd), trusted)?;
     let model_ref = team.coder.primary.reference();
     if model_ref.is_empty() {
@@ -408,12 +439,17 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
 }
 
 fn run_headless(prepared: &PreparedSession, args: &[String]) -> Result<String, String> {
-    let max_turns: u64 = flag_value(args, "--max-turns")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(10_000);
-    let max_minutes: u64 = flag_value(args, "--max-minutes")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
+    let number = |name: &str, default: u64| -> Result<u64, String> {
+        match flag_value(args, name) {
+            None if args.iter().any(|a| a == name) => Err(format!("{name} needs a number")),
+            None => Ok(default),
+            Some(value) => value
+                .parse()
+                .map_err(|_| format!("{name} needs a whole number, not {value:?}")),
+        }
+    };
+    let max_turns = number("--max-turns", 10_000)?;
+    let max_minutes = number("--max-minutes", 0)?;
     let mission = &prepared.mission;
     if !mission.has_mission() {
         return Err(
@@ -436,7 +472,7 @@ fn run_headless(prepared: &PreparedSession, args: &[String]) -> Result<String, S
         log.push_str(line);
         log.push('\n');
     };
-    mission.restart(ctx);
+    mission.restart(ctx)?;
     loop {
         mission.pump(ctx);
         for notice in mission.drain_notices() {
@@ -466,7 +502,16 @@ fn run_headless(prepared: &PreparedSession, args: &[String]) -> Result<String, S
             say("[mission] paused by the operator", &mut log);
             break;
         }
-        if let Some(pending) = mission.take_coder_dispatch() {
+        if max_minutes > 0 && started.elapsed().as_secs() >= max_minutes.saturating_mul(60) {
+            say(
+                &format!(
+                    "[mission] time bound {max_minutes} min reached; the work stays recorded for the next run"
+                ),
+                &mut log,
+            );
+            break;
+        }
+        if let Some(pending) = mission.take_coder_dispatch(ctx) {
             if turns >= max_turns {
                 say(
                     &format!(
@@ -482,7 +527,24 @@ fn run_headless(prepared: &PreparedSession, args: &[String]) -> Result<String, S
                 &format!("[coder] turn {turns}: {}", pending.activity),
                 &mut log,
             );
-            let result = crate::turns::run_message(&agent, pending.message, &retry, Some(&notices));
+            // The turn runs beside this loop, so a pause or a decision from
+            // another terminal reaches it, and jobs are followed, meanwhile.
+            let result = std::thread::scope(|scope| {
+                let turn = scope.spawn(|| {
+                    crate::turns::run_message(&agent, pending.message, &retry, Some(&notices))
+                });
+                while !turn.is_finished() {
+                    mission.pump(ctx);
+                    if let Some(event) = prepared
+                        .background
+                        .wait_next_event(std::time::Duration::from_millis(100))
+                    {
+                        mission.background_event(&event, ctx);
+                    }
+                }
+                turn.join()
+                    .unwrap_or_else(|_| Err("the Coder's turn stopped unexpectedly".to_owned()))
+            });
             let (failed, error) = match result {
                 Ok(_) => (false, None),
                 Err(e) => (true, Some(e)),
@@ -512,13 +574,6 @@ fn run_headless(prepared: &PreparedSession, args: &[String]) -> Result<String, S
             idle_polls = 0;
         }
         idle_polls += 1;
-        if max_minutes > 0 && started.elapsed().as_secs() >= max_minutes * 60 {
-            say(
-                &format!("[mission] time bound {max_minutes} min reached"),
-                &mut log,
-            );
-            break;
-        }
         if idle_polls > 4 * 60 * 60
             && snapshot.inflight.is_none()
             && snapshot.waiting_for_jobs.is_empty()

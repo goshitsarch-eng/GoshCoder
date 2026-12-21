@@ -1966,6 +1966,7 @@ impl Session for CodexSession {
             // Stops what runs and lets go of the thread. Nothing depends on
             // the answers.
             let thread = self.shared.thread.clone();
+            let hub = Arc::clone(&self.server.hub);
             thread::spawn(move || {
                 if !turn.is_empty() {
                     let _ = connection.call(
@@ -1973,6 +1974,10 @@ impl Session for CodexSession {
                         json!({"threadId": thread, "turnId": turn}),
                         Duration::from_secs(10),
                     );
+                }
+                // Resumed here meanwhile: letting go now would silence it.
+                if lock(&hub.threads).contains_key(&thread) {
+                    return;
                 }
                 let _ = connection.call(
                     "thread/unsubscribe",

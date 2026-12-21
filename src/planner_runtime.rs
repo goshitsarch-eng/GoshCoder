@@ -1364,7 +1364,8 @@ fn run_bounded_command(command: &mut Command) -> std::result::Result<String, Str
             suffix.unwrap_or_default()
         ));
     }
-    String::from_utf8(stdout.bytes).map_err(|error| format!("review diff is not UTF-8: {error}"))
+    // One file in another encoding does not keep the rest from review.
+    Ok(String::from_utf8_lossy(&stdout.bytes).into_owned())
 }
 
 struct BoundedOutput {

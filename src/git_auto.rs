@@ -1736,9 +1736,16 @@ fn detect_secret_in_line(line: &str) -> Option<&'static str> {
     ];
     for (needle, rule) in known_prefixes {
         if let Some(pos) = trimmed.find(needle) {
-            // Avoid flagging tiny docs/test prefixes without payload characters after the prefix
-            // (except PEM headers which are always secrets).
-            if needle.starts_with("BEGIN ") || trimmed.len() >= pos + needle.len() + 8 {
+            // A prefix in prose, or before a placeholder (`Bearer $TOKEN`), is no secret: a
+            // token follows one directly. PEM headers always are.
+            let token = trimmed[pos + needle.len()..]
+                .bytes()
+                .take_while(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b'~')
+                })
+                .count();
+            if needle.starts_with("BEGIN ") || token >= 16 {
                 return Some(rule);
             }
         }
@@ -2127,13 +2134,12 @@ pub fn evaluate_publication_gates(
                 }
             }
         }
-        _ if !explicit_manual_publish => {
+        _ => {
             blocked.push(
-                "HEAD does not match a verified GoshCoder checkpoint commit; create a verified checkpoint before automated publication"
+                "HEAD does not match a verified GoshCoder checkpoint commit; only verified checkpoints are published. Create one first, or push with git yourself"
                     .to_owned(),
             );
         }
-        _ => {}
     }
     if repo.head_sha.is_none() {
         blocked.push("repository has no commits to publish".to_owned());
@@ -2393,11 +2399,23 @@ pub fn create_checkpoint_cancellable(
 
     // Stage ONLY the verified agent-owned paths into the isolated index (`add -A -- <paths>`
     // handles additions, edits, and deletions strictly limited to `agent_paths`).
-    let mut add_args: Vec<&str> = vec!["add", "-A", "--"];
+    // Over stdin: Windows allows a command line of 32 KiB, which a few hundred
+    // paths exceed.
+    let mut add_paths = Vec::new();
     for p in &agent_paths {
-        add_args.push(p.as_str());
+        add_paths.extend_from_slice(p.as_bytes());
+        add_paths.push(0);
     }
-    match run_git_with_env_cancellable(repo_root, &add_args, &idx_env, timeout, cancel) {
+    match run_git_with_env_and_stdin_cancellable_inner(
+        repo_root,
+        &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+        &idx_env,
+        Some(&add_paths),
+        timeout,
+        cancel,
+    )
+    .0
+    {
         Ok(o) if o.success => {}
         Ok(o) => {
             let reason = format!("isolated git add failed: {}", o.combined_error());
@@ -3227,24 +3245,18 @@ pub fn publish_verified_changes_cancellable(
             && normalize_remote_identity(&existing_pending.remote_url)
                 == normalize_remote_identity(&resolved_push_url);
         if !same_target {
-            let reason = format!(
-                "unresolved pending publication {} (commit {} -> {}/{}) must be reconciled or resolved before publishing different target {}",
-                existing_pending.publication_id,
-                existing_pending
-                    .target_sha
-                    .chars()
-                    .take(12)
-                    .collect::<String>(),
-                existing_pending.remote_name,
-                existing_pending.destination_branch,
-                head_sha.chars().take(12).collect::<String>(),
-            );
-            state.last_failure = Some(reason.clone());
-            return GitOperationOutcome::Failed {
-                reason,
-                auth_failure: false,
-                local_work_preserved: true,
-            };
+            if cancel.is_some_and(CancellationToken::is_cancelled) {
+                let reason = "publication cancelled".to_owned();
+                state.last_failure = Some(reason.clone());
+                return GitOperationOutcome::Failed {
+                    reason,
+                    auth_failure: false,
+                    local_work_preserved: true,
+                };
+            }
+            // The reconciliation above asked the remote, and the commit is
+            // not there: that push came to nothing, and HEAD has moved on.
+            state.pending_publication = None;
         }
     }
     // B03: Confirm `HEAD^{tree}` still matches the verified checkpoint's recorded tree hash.
@@ -3517,6 +3529,14 @@ pub fn publish_verified_changes_cancellable(
                 auth.remote_name, auth.destination_branch
             );
             state.last_failure = Some(reason);
+            if dry_run {
+                return GitOperationOutcome::PausedRemoteDiverged {
+                    local_sha: short_sha,
+                    remote_sha: rshort,
+                    remote: auth.remote_name,
+                    branch: auth.destination_branch,
+                };
+            }
             let now = now_epoch_ms();
             let (pub_id, created_at, attempts) = state.pending_publication.as_ref().map_or_else(
                 || (uuid::Uuid::now_v7().to_string(), now, 0),
@@ -6130,6 +6150,14 @@ mod tests {
                 .success
         );
         (root, work, bare)
+    }
+
+    #[test]
+    fn a_secret_is_a_token_and_not_a_placeholder() {
+        assert!(detect_secret_in_line("Authorization: Bearer $TOKEN").is_none());
+        assert!(detect_secret_in_line("the xai- prefix is used by xAI keys").is_none());
+        let token = format!("Authorization: Bearer {}", "a1".repeat(16));
+        assert!(detect_secret_in_line(&token).is_some());
     }
 
     #[test]

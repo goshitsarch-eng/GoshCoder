@@ -348,7 +348,7 @@ fn authorization_section(mission: &Mission, out: &mut String) {
             crate::mission::GitMode::LocalCheckpoints =>
                 "GoshCoder commits verified work locally after each assignment; do not push, do not rewrite history, do not ask whether to commit",
             crate::mission::GitMode::VerifiedPublish =>
-                "GoshCoder commits verified work locally and publishes to the authorized remote; do not push yourself, do not rewrite history",
+                "GoshCoder commits verified work locally after each assignment and the project owner publishes it to the authorized remote; do not push, do not rewrite history",
         }
     );
     if let Some(max) = auth.budget.max_spend_usd {
@@ -907,18 +907,47 @@ pub struct ParsedAdvice {
     pub findings: Vec<(FindingSeverity, String)>,
 }
 
-/// Sections of a markdown-ish reply, keyed by lowercased heading text.
+const KNOWN_SECTIONS: [&str; 14] = [
+    "verdict",
+    "findings",
+    "summary",
+    "decision",
+    "rationale",
+    "directives",
+    "advisor verifies",
+    "human decision kind",
+    "assessment",
+    "identified risks",
+    "recommended approach",
+    "required verification",
+    "open questions",
+    "recommendation status",
+];
+
+/// Sections of a markdown-ish reply, keyed by lowercased heading text. A
+/// heading below the open section's level belongs to its body, unless it is
+/// one of the sections the reply format names.
 fn sections(text: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = Vec::new();
     let mut current: Option<(String, String)> = None;
+    let mut level = usize::MAX;
     for line in text.lines() {
         let trimmed = line.trim();
-        let heading = trimmed
-            .strip_prefix("##")
-            .or_else(|| trimmed.strip_prefix('#'))
-            .map(|h| h.trim_start_matches('#').trim())
-            .filter(|h| !h.is_empty())
+        let depth = trimmed.bytes().take_while(|b| *b == b'#').count();
+        let mut opened = level;
+        let heading = Some(trimmed[depth..].trim())
+            .filter(|h| depth > 0 && !h.is_empty())
+            .filter(|h| {
+                let lower = h.trim_matches('*').to_ascii_lowercase();
+                opened = depth;
+                current.is_none()
+                    || depth <= level
+                    || KNOWN_SECTIONS.iter().any(|k| lower.starts_with(k))
+            })
             .or_else(|| {
+                if depth > 0 {
+                    return None;
+                }
                 // "1. Assessment" or "**Verdict**" or "Verdict:" styles.
                 let bare = trimmed
                     .trim_start_matches(|c: char| {
@@ -927,23 +956,7 @@ fn sections(text: &str) -> Vec<(String, String)> {
                     .trim_matches('*')
                     .trim();
                 let lower = bare.to_ascii_lowercase();
-                let known = [
-                    "verdict",
-                    "findings",
-                    "summary",
-                    "decision",
-                    "rationale",
-                    "directives",
-                    "advisor verifies",
-                    "human decision kind",
-                    "assessment",
-                    "identified risks",
-                    "recommended approach",
-                    "required verification",
-                    "open questions",
-                    "recommendation status",
-                ];
-                known
+                KNOWN_SECTIONS
                     .iter()
                     .any(|k| {
                         lower.starts_with(k)
@@ -955,6 +968,7 @@ fn sections(text: &str) -> Vec<(String, String)> {
                     .then_some(bare)
             });
         if let Some(heading) = heading {
+            level = opened;
             // Text after a colon on the heading line belongs to the section.
             let (name, inline) = heading
                 .split_once(':')
@@ -1012,8 +1026,14 @@ fn parse_advisor_verdict(token: &str) -> Option<AdvisorVerdict> {
 
 fn parse_bullets(body: &str) -> Vec<(Option<FindingSeverity>, String)> {
     let mut items: Vec<(Option<FindingSeverity>, String)> = Vec::new();
+    // Findings are also grouped under a heading per severity.
+    let mut group: Option<FindingSeverity> = None;
     for line in body.lines() {
         let trimmed = line.trim();
+        if let Some(severity) = group_heading(trimmed) {
+            group = severity;
+            continue;
+        }
         let Some(item) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -1077,9 +1097,31 @@ fn parse_bullets(body: &str) -> Vec<(Option<FindingSeverity>, String)> {
         {
             continue;
         }
-        items.push((severity, text.to_owned()));
+        items.push((severity.or(group), text.to_owned()));
     }
     items
+}
+
+/// A line that heads a group of findings: `### Blocking`, `**Optional:**`.
+/// The inner value is the severity it names, if it names one.
+fn group_heading(line: &str) -> Option<Option<FindingSeverity>> {
+    let marked = line.starts_with('#');
+    let bare = line
+        .trim_start_matches('#')
+        .trim()
+        .trim_matches('*')
+        .trim()
+        .trim_end_matches(':')
+        .trim_matches('*')
+        .trim();
+    let severity = FindingSeverity::parse(bare).or_else(|| {
+        let lower = bare.to_ascii_lowercase();
+        let named = lower
+            .strip_suffix(" findings")
+            .or_else(|| lower.strip_suffix(" issues"))?;
+        FindingSeverity::parse(named)
+    });
+    (marked || severity.is_some()).then_some(severity)
 }
 
 /// Reads an Advisor reply in the 3.0 format or the older six-section format.
@@ -1113,6 +1155,25 @@ pub fn parse_advisor_reply(text: &str) -> ParsedAdvice {
     {
         findings.extend(parse_bullets(body));
     }
+    if findings.is_empty()
+        && let Some(prose) = section(&secs, &["findings"]).map(str::trim).filter(|p| {
+            let word = p.trim_matches(|c: char| !c.is_ascii_alphanumeric());
+            !word.is_empty()
+                && !["none", "no findings", "n/a", "nothing"]
+                    .iter()
+                    .any(|none| word.eq_ignore_ascii_case(none))
+        })
+    {
+        // Written as a paragraph instead of a list: still a finding.
+        findings.push((None, clip(prose, 4_000)));
+    }
+    // Asking for changes without saying which is not an answer the Coder can
+    // act on, and must not pass for approval; the Advisor is asked again.
+    let verdict = if verdict == AdvisorVerdict::Revise && findings.is_empty() {
+        AdvisorVerdict::Unavailable
+    } else {
+        verdict
+    };
     // Untagged items are blocking when the Advisor wants changes and
     // non-blocking otherwise; a reviewer that asks for revision means it.
     let any_blocking = findings
@@ -1228,26 +1289,66 @@ pub struct CoderMarkers {
     pub phase_completions: Vec<String>,
 }
 
-/// Reads the markers a Coder reply may carry.
+/// The reply without fenced code, where a marker is an example.
+fn without_code(text: &str) -> String {
+    let mut fenced = false;
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fenced = !fenced;
+            continue;
+        }
+        if !fenced {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    // An unclosed fence would hide the rest of the reply.
+    if fenced { text.to_owned() } else { out }
+}
+
+/// Where `marker` stands as a statement: at the start or the end of a line,
+/// not quoted in the middle of a sentence about it.
+fn find_marker(text: &str, marker: &str) -> Option<usize> {
+    let mut found = None;
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let bare = line.trim().trim_matches(['*', '_']).trim();
+        if (bare.starts_with(marker) || bare.ends_with(marker))
+            && let Some(at) = line.find(marker)
+        {
+            found = Some(offset + at);
+        }
+        offset += line.len();
+    }
+    found
+}
+
+/// Reads the markers a Coder reply may carry. The last one stands.
 pub fn parse_coder_markers(text: &str) -> CoderMarkers {
     let mut markers = CoderMarkers::default();
-    if text.contains(BLOCKED_MARKER) {
-        let reason = text
-            .split(BLOCKED_MARKER)
-            .nth(1)
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-            .map(|r| clip(r, 2_000))
-            .or_else(|| {
-                // The paragraph before the marker.
-                text.split(BLOCKED_MARKER)
-                    .next()
-                    .and_then(|before| before.trim().rsplit("\n\n").next())
-                    .map(|p| clip(p.trim(), 2_000))
-            })
-            .unwrap_or_else(|| "no reason given".to_owned());
-        markers.claim = Some(CompletionClaim::Blocked { reason });
-    } else if text.contains(COMPLETE_MARKER) {
+    let text = without_code(text);
+    let text = text.as_str();
+    let blocked = find_marker(text, BLOCKED_MARKER);
+    let complete = find_marker(text, COMPLETE_MARKER);
+    if let Some(at) = blocked.filter(|at| complete.is_none_or(|c| c < *at)) {
+        let after = text[at + BLOCKED_MARKER.len()..].trim();
+        let reason = if after.is_empty() {
+            // The paragraph before the marker.
+            text[..at].trim().rsplit("\n\n").next().unwrap_or_default()
+        } else {
+            after
+        };
+        let reason = clip(reason.trim(), 2_000);
+        markers.claim = Some(CompletionClaim::Blocked {
+            reason: if reason.is_empty() {
+                "no reason given".to_owned()
+            } else {
+                reason
+            },
+        });
+    } else if complete.is_some() {
         markers.claim = Some(CompletionClaim::Complete);
     }
     if let Some(start) = text.find(DISAGREE_OPEN) {
@@ -1459,6 +1560,65 @@ mod tests {
         );
         assert!(!later.contains("## Objective (complete"));
         assert!(later.contains("Continue the assignment"));
+    }
+
+    #[test]
+    fn findings_under_severity_headings_are_read_with_their_severity() {
+        let reply = "## Verdict\nrevise\n\n## Findings\n### Blocking\n- Loses data when the disk is full\n\n### Non-blocking findings\n- Rename the helper\n\n## Summary\nNot yet.";
+        let parsed = parse_advisor_reply(reply);
+        assert_eq!(parsed.verdict, AdvisorVerdict::Revise);
+        assert_eq!(
+            parsed.findings,
+            vec![
+                (
+                    FindingSeverity::Blocking,
+                    "Loses data when the disk is full".to_owned()
+                ),
+                (FindingSeverity::NonBlocking, "Rename the helper".to_owned()),
+            ]
+        );
+        assert_eq!(parsed.summary, "Not yet.");
+    }
+
+    #[test]
+    fn a_revision_request_never_reads_as_approval() {
+        let prose = parse_advisor_reply(
+            "## Verdict\nrevise\n\n## Findings\nThe parser accepts trailing garbage.\n\n## Summary\nx",
+        );
+        assert_eq!(prose.verdict, AdvisorVerdict::Revise);
+        assert_eq!(prose.findings.len(), 1);
+        assert_eq!(prose.findings[0].0, FindingSeverity::Blocking);
+        let empty = parse_advisor_reply("## Verdict\nrevise\n\n## Findings\nNone.\n");
+        assert_eq!(empty.verdict, AdvisorVerdict::Unavailable);
+    }
+
+    #[test]
+    fn a_marker_talked_about_is_not_a_claim() {
+        let claim = |text: &str| parse_coder_markers(text).claim;
+        assert_eq!(
+            claim("I will not output `<promise>COMPLETE</promise>` yet; tests still fail."),
+            None
+        );
+        assert_eq!(
+            claim("Example:\n```\n<promise>COMPLETE</promise>\n```\nMore to do."),
+            None
+        );
+        assert_eq!(
+            claim("All done, tests pass. <promise>COMPLETE</promise>"),
+            Some(CompletionClaim::Complete)
+        );
+        assert_eq!(
+            claim(
+                "Nothing needs `<promise>BLOCKED</promise>` here now.\n\n<promise>COMPLETE</promise>"
+            ),
+            Some(CompletionClaim::Complete)
+        );
+        assert_eq!(
+            claim("I need a signing key.\n\n<promise>BLOCKED</promise>"),
+            Some(CompletionClaim::Blocked {
+                reason: "I need a signing key.".to_owned()
+            })
+        );
     }
 
     #[test]

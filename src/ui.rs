@@ -115,7 +115,8 @@ fn draw_frame(frame: &mut Frame, app: &App) {
         return;
     }
 
-    if app.sidebar_overlay && app.team_sidebar.enabled {
+    // A question is never hidden: Enter would answer it unseen.
+    if app.sidebar_overlay && app.team_sidebar.enabled && app.prompt.is_none() {
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([

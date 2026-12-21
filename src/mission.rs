@@ -252,6 +252,11 @@ pub struct Authorization {
     /// Repositories (by `git_auto` repository id) authorized for publication.
     pub git_publication_repo_ids: Vec<String>,
     pub budget: BudgetLimits,
+    /// The team's configured budget when `budget` last followed it, so a
+    /// change in the configuration is adopted and a limit given when the
+    /// mission was started is otherwise kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub team_budget: Option<BudgetLimits>,
     /// One-off actions the human approved, keyed by a short description.
     pub approved_actions: BTreeMap<String, String>,
     /// Expansions the human rejected, so they are never asked again.
@@ -488,6 +493,9 @@ pub struct Assignment {
     pub verified_digest: Option<String>,
     /// The implementation digest the last Advisor `proceed` was given for.
     pub approved_digest: Option<String>,
+    /// The implementation digest after the Coder's last turn, so a decision
+    /// that the work stands is only taken for work that was verified.
+    pub last_digest: String,
     pub last_claim: Option<CompletionClaim>,
     /// What the Coder last reported, in its own words (clipped).
     pub last_summary: String,
@@ -1246,6 +1254,10 @@ pub struct Mission {
     /// migrated missions keep their count.
     pub inherited_iterations: u64,
     pub inflight: Option<Dispatch>,
+    /// The finished assignment whose checkpoint is still to be made. Cleared
+    /// when the checkpoint's result arrives, so neither a pause nor a restart
+    /// in between loses it.
+    pub pending_checkpoint: Option<u64>,
     /// Monitored jobs the Coder left running; the next Coder turn waits for
     /// them instead of being asked to wait in prose.
     pub waiting_for_jobs: Vec<String>,
@@ -1301,6 +1313,7 @@ impl Default for Mission {
             progress_file: None,
             inherited_iterations: 0,
             inflight: None,
+            pending_checkpoint: None,
             waiting_for_jobs: Vec::new(),
             journal_seq: 0,
             next_id: 1,

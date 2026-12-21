@@ -24,53 +24,6 @@ use crate::{
     },
 };
 
-const RESERVED_COMMAND_NAMES: &[&str] = &[
-    "exit",
-    "quit",
-    "help",
-    "?",
-    "system",
-    "steer",
-    "followup",
-    "queue",
-    "clear",
-    "new",
-    "compact",
-    "reload",
-    "resources",
-    "messages",
-    "tools",
-    "status",
-    "sidebar",
-    "session",
-    "sessions",
-    "resume",
-    "name",
-    "model",
-    "thinking",
-    "login",
-    "logout",
-    "btw",
-    "omni",
-    "ralph",
-    "advisor",
-    "auto",
-    "planner",
-    "planner-review",
-    "planner-annotate",
-    "planner-last",
-    "mcp",
-    "prompt",
-    "prompts",
-    "tree",
-    "fork",
-    "label",
-    "clone",
-    "export",
-    "import",
-    "hotkeys",
-];
-
 /// Executes the `goshcoder prompts` command.
 pub fn command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
     let workspace = env::current_dir()?;
@@ -103,7 +56,7 @@ pub fn command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
             let options = RestoreOptions {
                 overwrite: has_flag(&arguments[2..], &["--overwrite", "-overwrite"]),
                 dry_run: has_flag(&arguments[2..], &["--dry-run", "-dry-run"]),
-                reserved_names: RESERVED_COMMAND_NAMES
+                reserved_names: resources::RESERVED_COMMAND_NAMES
                     .iter()
                     .map(|name| (*name).to_owned())
                     .collect(),

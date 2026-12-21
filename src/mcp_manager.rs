@@ -750,6 +750,7 @@ impl Inner {
                 slot.status = Status::Waiting;
                 slot.relisting = false;
                 slot.relist_again = false;
+                slot.start_timed_out = false;
                 slot.announced = false;
             }
             state.generations = generation;
@@ -778,6 +779,7 @@ impl Inner {
                 continue;
             }
             slot.status = Status::Starting;
+            slot.relist_again = false;
             slot.due = Instant::now() + slot.server.start_timeout;
             let inner = Arc::clone(inner);
             let name = name.clone();
@@ -788,7 +790,9 @@ impl Inner {
                 let events = Self::events(&inner, &name, generation);
                 let client = match Client::open(&server, &inner.workspace, events) {
                     Ok(client) => Arc::new(client),
-                    Err(error) => return inner.settle(&name, generation, &server, Err(error)),
+                    Err(error) => {
+                        return Self::settle(&inner, &name, generation, &server, Err(error));
+                    }
                 };
                 // The server is the session's from the moment it runs, so
                 // that the session's end is its end even this early.
@@ -806,7 +810,7 @@ impl Inner {
                     .greet(deadline)
                     .and_then(|()| client.list_tools(deadline))
                     .map(|listed| (client, listed));
-                inner.settle(&name, generation, &server, outcome);
+                Self::settle(&inner, &name, generation, &server, outcome);
             });
         }
     }
@@ -842,13 +846,13 @@ impl Inner {
     /// the session before it is said to be ready, so that a request that
     /// waited for it finds them.
     fn settle(
-        &self,
+        inner: &Arc<Self>,
         name: &str,
         generation: u64,
         server: &Server,
         outcome: Result<(Arc<Client>, Vec<RemoteTool>), Error>,
     ) {
-        let mut state = lock(&self.state);
+        let mut state = lock(&inner.state);
         let Some(slot) = Self::current(&mut state, name, generation) else {
             // Ended or started again meanwhile: this start is nobody's.
             drop(state);
@@ -869,10 +873,13 @@ impl Inner {
         });
         let mut failed = None;
         let mut pending_notes: Vec<String> = Vec::new();
+        let mut relist = false;
         match outcome {
             Ok((client, listed)) => {
                 let (made, offered, notes) = session_tools(server, &client, listed);
                 slot.status = Status::Ready;
+                // Its tools changed while they were being listed.
+                relist = std::mem::take(&mut slot.relist_again);
                 slot.client = Some(client);
                 let tool_count = offered.len();
                 slot.tools = offered;
@@ -887,7 +894,7 @@ impl Inner {
                 pending_notes.extend(notes);
                 state.publish_dirty = true;
                 state.desired_publish_gen = state.desired_publish_gen.wrapping_add(1);
-                self.note_unsettled(&state);
+                inner.note_unsettled(&state);
             }
             Err(error) => {
                 slot.status = Status::Failed(error.to_string());
@@ -901,15 +908,18 @@ impl Inner {
         // R22-P0-07 + R23-P1-09: Reconcile sink strictly OUTSIDE `Inner.state`, and keep
         // `unsettled = true` until AFTER `flush_tool_sink()` completes so `before_request()`
         // NEVER returns before a newly-Ready server's tools are published in `ToolSink`!
-        self.flush_tool_sink();
+        inner.flush_tool_sink();
         {
-            let state = lock(&self.state);
-            self.note_unsettled(&state);
+            let state = lock(&inner.state);
+            inner.note_unsettled(&state);
         }
         for note in pending_notes {
-            (self.notify)(note);
+            (inner.notify)(note);
         }
-        self.changed.notify_all();
+        inner.changed.notify_all();
+        if relist {
+            Self::tools_changed(inner, name, generation);
+        }
         // What did not start is ended, outside the lock: that reaps it.
         if let Some(client) = failed {
             client.close();
@@ -950,6 +960,11 @@ impl Inner {
             let Some(slot) = Self::current(&mut state, name, generation) else {
                 return;
             };
+            if slot.status == Status::Starting {
+                // The listing under way may have passed it by.
+                slot.relist_again = true;
+                return;
+            }
             if slot.status != Status::Ready {
                 return;
             }

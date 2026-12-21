@@ -889,15 +889,18 @@ impl Shared {
         let unsent = {
             let mut fold = lock(&self.fold);
             match &fold.events {
-                Some(events) => match events.send(Event::BackgroundFinished(end)) {
-                    Ok(()) => None,
-                    Err(mpsc::SendError(Event::BackgroundFinished(end))) => {
-                        fold.events = None;
-                        Some(end)
+                // A compaction's receiver has no use for it.
+                Some(events) if !fold.compacting => {
+                    match events.send(Event::BackgroundFinished(end)) {
+                        Ok(()) => None,
+                        Err(mpsc::SendError(Event::BackgroundFinished(end))) => {
+                            fold.events = None;
+                            Some(end)
+                        }
+                        Err(_) => None,
                     }
-                    Err(_) => None,
-                },
-                None => Some(end),
+                }
+                _ => Some(end),
             }
         };
         if let Some(end) = unsent {
@@ -2038,11 +2041,16 @@ impl Driver for MuseDriver {
         // A session resumed to run without asking, on a host that would
         // not give the profile, has its approvals switched off instead.
         if notice.is_some() && spec.resume.is_some() {
-            host.request(
+            let allowed = host.request(
                 "session/setApprovalMode",
                 json!({"commandId": command_id(), "sessionId": shared.session, "mode": "allowAll"}),
                 REQUEST_TIMEOUT,
-            )?;
+            );
+            if let Err(failure) = allowed {
+                // Not opened after all, so nothing keeps the host up for it.
+                lock(&host.sessions).remove(&shared.session);
+                return Err(failure);
+            }
         }
         // On resume with `excludeItems: true`, hydrate the latest durable
         // `session/contextUsage` / compaction state asynchronously via
@@ -4067,10 +4075,18 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "Bridge::watch hung for {elapsed:?} after Muse closed the session"
         );
+        // The command it left running is accounted for first, then the
+        // failure is reported.
+        assert_eq!(step, Ok(agents::Step::Tools));
+        let (left, _) = &second.tools()[0];
+        let _ = bridge.made_call(left, &options.cancellation);
+        let mut third = agents::test_support::Collected::default();
+        let step = bridge.run(&model, &context, &options, &mut third);
         assert!(
             step.is_err(),
             "closing the session during background wait must fail promptly, got {step:?}"
         );
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

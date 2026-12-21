@@ -519,6 +519,16 @@ impl Config {
             .map(normalize_input_url);
     }
 
+    /// The `connectors` block, made if there is none. It takes the place of
+    /// an `mcp` block, so it starts with that one's switch.
+    pub fn connectors_mut(&mut self) -> &mut ConnectorsConfig {
+        let enabled = self.resolve().connectors_enabled;
+        self.connectors.get_or_insert_with(|| ConnectorsConfig {
+            enabled,
+            ..ConnectorsConfig::default()
+        })
+    }
+
     /// Sets the connector switch, mirroring it into an upstream-style `mcp`
     /// block when the file has one so both extensions read the same value.
     pub fn set_connectors_enabled(&mut self, enabled: bool) {
@@ -637,6 +647,7 @@ fn atomic_private_write(path: &Path, bytes: &[u8], operation: &'static str) -> R
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    #[cfg(unix)]
     let parent_existed = parent.exists();
     fs::create_dir_all(parent).map_err(|source| ApertureError::Io {
         operation: "create Aperture directory",
@@ -1982,6 +1993,8 @@ fn chat_completions_compat(api: &str, compat: Option<Value>) -> Option<Value> {
 pub struct NativeProviderInfo {
     pub api: RoutableApi,
     pub base_url: String,
+    /// The upstream base URL of each API the provider's models use.
+    pub api_base_urls: BTreeMap<RoutableApi, String>,
     pub model_ids: Vec<String>,
 }
 
@@ -1994,12 +2007,25 @@ pub struct ProxyRoute {
     pub api: RoutableApi,
     pub api_overridden: bool,
     pub base_url: String,
+    /// The gateway URL for each API the provider's models use: one provider
+    /// may serve some models through one API and some through another.
+    pub base_urls: BTreeMap<RoutableApi, String>,
     /// `None` retains every local model; `Some` hides models absent from the
     /// gateway's snapshot.
     pub served_model_ids: Option<BTreeSet<String>>,
     /// Passthrough providers retain native credentials for the gateway to
     /// forward upstream.
     pub passthrough: bool,
+}
+
+impl ProxyRoute {
+    /// The gateway URL a model of this provider is reached at.
+    fn base_url_of(&self, api: &str) -> &str {
+        if self.api_overridden {
+            return &self.base_url;
+        }
+        self.base_urls.get(api).unwrap_or(&self.base_url)
+    }
 }
 
 /// Plans every active proxy route. `native_info` must describe the immutable
@@ -2075,6 +2101,16 @@ where
                 api: api.clone(),
                 api_overridden,
                 base_url: base_url_for_api(&api, &gateway_root, &openai_base, &native.base_url),
+                base_urls: native
+                    .api_base_urls
+                    .iter()
+                    .map(|(api, upstream)| {
+                        (
+                            api.clone(),
+                            base_url_for_api(api, &gateway_root, &openai_base, upstream),
+                        )
+                    })
+                    .collect(),
                 served_model_ids,
                 passthrough: snapshot.is_some_and(|snapshot| snapshot.requires_client_auth),
             },
@@ -2094,7 +2130,7 @@ pub fn apply_proxy_route(model: &llm::Model, route: &ProxyRoute) -> Option<llm::
         return None;
     }
     let mut rewritten = model.clone();
-    rewritten.base_url = route.base_url.clone();
+    rewritten.base_url = route.base_url_of(&model.api).to_owned();
     if route.api_overridden {
         rewritten.api = route.api.clone();
     }
@@ -2435,10 +2471,7 @@ pub fn pin_connector_tool(
         connector_id: connector_id.clone(),
         tool_name: tool_name.to_owned(),
     });
-    config
-        .connectors
-        .get_or_insert_with(ConnectorsConfig::default)
-        .pinned_tools = Some(pins.clone());
+    config.connectors_mut().pinned_tools = Some(pins.clone());
     Ok(PinChange {
         connector_id,
         pin_count: pins.len(),
@@ -2539,8 +2572,9 @@ pub fn rewrite_request_model<'a>(
             route.gateway_id.as_str()
         };
         rewritten.id = qualify_model_id(gateway_id, &model.api, &model.id);
-        if !route.base_url.is_empty() {
-            rewritten.base_url = route.base_url.clone();
+        let base_url = route.base_url_of(&model.api);
+        if !base_url.is_empty() {
+            rewritten.base_url = base_url.to_owned();
         }
         true
     } else {
@@ -3169,16 +3203,19 @@ mod tests {
                 api: "anthropic-messages".to_owned(),
                 base_url: "https://api.anthropic.com".to_owned(),
                 model_ids: vec!["claude-sonnet".to_owned(), "claude-haiku".to_owned()],
+                ..NativeProviderInfo::default()
             }),
             "zai" => Some(NativeProviderInfo {
                 api: "openai-completions".to_owned(),
                 base_url: "https://api.z.ai/api/coding/paas/v4".to_owned(),
                 model_ids: vec!["glm".to_owned()],
+                ..NativeProviderInfo::default()
             }),
             "openai" => Some(NativeProviderInfo {
                 api: "openai-responses".to_owned(),
                 base_url: "https://api.openai.com/v1".to_owned(),
                 model_ids: vec!["gpt".to_owned()],
+                ..NativeProviderInfo::default()
             }),
             _ => None,
         }

@@ -73,7 +73,10 @@ pub fn build(
                     .then(|| configured_target(*role, &model, catalog))
             })
             .collect(),
-        persisted_budgets: mission.as_ref().map(budget_snapshot).unwrap_or_default(),
+        persisted_budgets: mission
+            .as_ref()
+            .map(|mission| budget_snapshot(mission, |role| prepared.mission.current_model(role)))
+            .unwrap_or_default(),
         pending_task_deltas: Vec::new(),
         current_session_deltas: Vec::new(),
         configured_task_budget_usd: mission
@@ -588,9 +591,13 @@ fn hint_for(
         Some(m) if m.paused_by_operator => {
             "Mission paused. /mission resume continues it.".to_owned()
         }
-        Some(m) if m.phase == Phase::AwaitingHuman => {
-            "The team needs your decision: /mission decide <option>.".to_owned()
-        }
+        Some(m) if m.phase == Phase::AwaitingHuman => match m.human_request.as_ref() {
+            Some(request) => format!(
+                "The team needs your decision: /mission decide {} <option>.",
+                request.id
+            ),
+            None => "The team needs your decision: /mission status shows it.".to_owned(),
+        },
         Some(m) if m.phase.is_terminal() => format!(
             "Mission {}. /mission archive clears it; /mission start begins another.",
             m.phase.title().to_ascii_lowercase()
@@ -627,7 +634,12 @@ fn configured_target(
     }
 }
 
-fn budget_snapshot(mission: &Mission) -> BudgetSnapshot {
+/// What each role has used, and with which model: what was spent before a
+/// role moved to a fallback counts for the model it has now.
+fn budget_snapshot(
+    mission: &Mission,
+    current_model: impl Fn(Role) -> Option<RoleModel>,
+) -> BudgetSnapshot {
     let counter = |role: Role| -> RoleUsageCounter {
         mission
             .accounting
@@ -642,12 +654,29 @@ fn budget_snapshot(mission: &Mission) -> BudgetSnapshot {
             })
             .unwrap_or_default()
     };
-    BudgetSnapshot {
+    let mut snapshot = BudgetSnapshot {
         executor: counter(Role::Coder),
         advisor: counter(Role::Advisor),
         arbitrator: counter(Role::Lead),
         ..BudgetSnapshot::default()
+    };
+    for role in Role::ALL {
+        if let Some(usage) = mission.accounting.roles.get(&role)
+            && let Some(model) = current_model(role)
+        {
+            snapshot.record_model_usage(
+                &model.provider,
+                &model.model,
+                role.title(),
+                usage.calls.min(u32::MAX as u64) as u32,
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.metered_cost_usd,
+                0,
+            );
+        }
     }
+    snapshot
 }
 
 /// How a role's model is paid for, and its provider's display name.

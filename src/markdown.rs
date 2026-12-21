@@ -722,7 +722,8 @@ fn inline_fragments_at_depth(text: &str, style: Style, depth: usize) -> Vec<Frag
         }
 
         if text[cursor..].starts_with('`')
-            && let Some(end) = find_unescaped(text, cursor + 1, "`")
+            // A backslash is an ordinary character in code (`C:\temp\`).
+            && let Some(end) = text[cursor + 1..].find('`').map(|at| cursor + 1 + at)
             && end > cursor + 1
         {
             push_fragment(&mut fragments, &text[plain_start..cursor], style);
@@ -763,7 +764,7 @@ fn inline_fragments_at_depth(text: &str, style: Style, depth: usize) -> Vec<Frag
             ("~~", Modifier::CROSSED_OUT),
         ] {
             if text[cursor..].starts_with(delimiter)
-                && let Some(end) = find_unescaped(text, cursor + delimiter.len(), delimiter)
+                && let Some(end) = closing_delimiter(text, cursor, delimiter)
                 && end > cursor + delimiter.len()
             {
                 push_fragment(&mut fragments, &text[plain_start..cursor], style);
@@ -790,7 +791,7 @@ fn inline_fragments_at_depth(text: &str, style: Style, depth: usize) -> Vec<Frag
             .then_some("*")
             .or_else(|| text[cursor..].starts_with('_').then_some("_"));
         if let Some(delimiter) = delimiter
-            && let Some(end) = find_unescaped(text, cursor + 1, delimiter)
+            && let Some(end) = closing_delimiter(text, cursor, delimiter)
             && end > cursor + 1
         {
             push_fragment(&mut fragments, &text[plain_start..cursor], style);
@@ -811,6 +812,30 @@ fn inline_fragments_at_depth(text: &str, style: Style, depth: usize) -> Vec<Frag
     }
     push_fragment(&mut fragments, &text[plain_start..], style);
     fragments
+}
+
+/// Where the emphasis that opens at `open` ends. Underscores inside a word
+/// are part of it, however many there are: `mission_runtime_state` and
+/// `a__b` are names.
+fn closing_delimiter(text: &str, open: usize, delimiter: &str) -> Option<usize> {
+    let in_word = |character: Option<char>| character.is_some_and(char::is_alphanumeric);
+    let underscores = delimiter.starts_with('_');
+    if underscores && in_word(text[..open].trim_end_matches('_').chars().next_back()) {
+        return None;
+    }
+    let mut from = open + delimiter.len();
+    loop {
+        let mut end = find_unescaped(text, from, delimiter)?;
+        // `***both***`: the inner one of the three closes the inner emphasis.
+        if delimiter.len() == 2 && text[end + 2..].starts_with(&delimiter[..1]) {
+            end += 1;
+        }
+        let after = end + delimiter.len();
+        if !underscores || !in_word(text[after..].trim_start_matches('_').chars().next()) {
+            return Some(end);
+        }
+        from = after;
+    }
 }
 
 fn next_character_len(text: &str, index: usize) -> usize {
@@ -1171,6 +1196,25 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn underscores_inside_a_word_and_backslashes_in_code_are_kept() {
+        let text = |source: &str| {
+            inline_fragments_at_depth(source, Style::default(), 0)
+                .iter()
+                .map(|fragment| fragment.text.clone())
+                .collect::<String>()
+        };
+        assert_eq!(
+            text("see mission_runtime_state here"),
+            "see mission_runtime_state here"
+        );
+        assert_eq!(text("a__b__c"), "a__b__c");
+        assert_eq!(text("__init__ and ___both___"), "init and both");
+        assert_eq!(text("***both*** and **bold**"), "both and bold");
+        assert_eq!(text("_whole snake_case word_"), "whole snake_case word");
+        assert_eq!(text("`C:\\temp\\` and `x`"), "C:\\temp\\ and x");
     }
 
     #[test]

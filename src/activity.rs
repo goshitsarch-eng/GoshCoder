@@ -365,6 +365,14 @@ impl ActivityTracker {
         let entry = guard.roles.entry(role).or_default();
         let state_changed = entry.state != state;
         entry.state = state;
+        if !matches!(
+            state,
+            ActivityState::RateLimited | ActivityState::RetryingProvider
+        ) {
+            // The wait is over: the role no longer stands out for it.
+            entry.retry_attempt = None;
+            entry.retry_at_ms = None;
+        }
         if !owner.is_empty() {
             entry.owner = owner;
         }

@@ -148,7 +148,7 @@ impl Connection {
         if let Some(errors) = wire.errors {
             let tail = Arc::clone(&connection);
             thread::spawn(move || {
-                for line in BufReader::new(errors).lines().map_while(Result::ok) {
+                for line in lossy_lines(errors) {
                     let mut lines = lock(&tail.stderr);
                     if lines.len() >= STDERR_TAIL {
                         lines.pop_front();
@@ -160,7 +160,7 @@ impl Connection {
         let reader = Arc::clone(&connection);
         let output = wire.output;
         thread::spawn(move || {
-            for line in BufReader::new(output).lines().map_while(Result::ok) {
+            for line in lossy_lines(output) {
                 if let Ok(message) = serde_json::from_str::<Value>(&line) {
                     reader.receive(&message, &handler);
                 }
@@ -346,9 +346,6 @@ impl Connection {
     /// stays.
     pub fn stop(&self) {
         self.alive.store(false, Ordering::Release);
-        // R26-P1-13: Swap and drop the displaced writer strictly OUTSIDE `self.writer`!
-        let prev_writer = std::mem::replace(&mut *lock(&self.writer), Box::new(std::io::sink()));
-        drop(prev_writer);
         if let Some(mut child) = lock(&self.child).take() {
             thread::spawn(move || {
                 for _ in 0..20 {
@@ -357,10 +354,16 @@ impl Connection {
                     }
                     thread::sleep(Duration::from_millis(100));
                 }
-                let _ = child.kill();
+                // The child can be a shell shim with the agent under it.
+                crate::tools::kill_process_tree(&mut child);
                 let _ = child.wait();
             });
         }
+        // After the child is spoken for: a write the agent never reads holds
+        // this lock until the process is gone. The old writer is dropped
+        // outside the lock.
+        let prev_writer = std::mem::replace(&mut *lock(&self.writer), Box::new(std::io::sink()));
+        drop(prev_writer);
     }
 }
 
@@ -368,6 +371,18 @@ impl Drop for Connection {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+/// The lines of an agent's output. One that is not UTF-8 is read as well as it
+/// can be: stopping there would close the pipe on a working agent.
+pub fn lossy_lines(output: impl std::io::Read) -> impl Iterator<Item = String> {
+    BufReader::new(output)
+        .split(b'\n')
+        .map_while(Result::ok)
+        .map(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(&line);
+            String::from_utf8_lossy(line).into_owned()
+        })
 }
 
 /// `value[name]` as text, empty when it is not there or not text.

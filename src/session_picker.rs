@@ -43,9 +43,10 @@ pub fn list_sessions_for_picker(
         return Ok(sessions);
     }
 
-    let canonical_workdir = workdir
-        .canonicalize()
-        .unwrap_or_else(|_| workdir.to_path_buf());
+    // As sessions record it: without the `\\?\` Windows puts before a
+    // canonical path, which is no part of a directory's name.
+    let canonical_workdir =
+        crate::tools::canonicalize(workdir).unwrap_or_else(|_| workdir.to_path_buf());
     let Some(root) = repository_root(workdir) else {
         return Ok(sessions);
     };
@@ -78,7 +79,7 @@ pub fn repository_root(workdir: &Path) -> Option<PathBuf> {
         return None;
     }
     let root = PathBuf::from(root);
-    Some(root.canonicalize().unwrap_or(root))
+    Some(crate::tools::canonicalize(&root).unwrap_or(root))
 }
 
 /// Tests whether every normalized search term occurs in a session's metadata
