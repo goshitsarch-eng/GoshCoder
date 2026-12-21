@@ -1,23 +1,23 @@
 # GoshCoder
 
-GoshCoder is a terminal coding agent written in Rust. It combines direct access to model provider application programming interfaces (APIs) with the coding agents you already have installed, and adds optional review, audit, failover, and Git automation around them. It runs as a single binary on Linux, macOS, and Windows.
+GoshCoder is a terminal coding agent written in Rust. It combines direct access to model provider application programming interfaces (APIs) with the coding agents you already have installed, and it can run a three-model engineering team unattended: a Coder that does the work, an Advisor that reviews it, and an Engineering Lead that settles disputes and directs recovery, all scheduled by a deterministic Rust engine. It runs as a single binary on Linux, macOS, and Windows.
 
-![GoshCoder 2.4.0 terminal interface showing the engineering team and provider usage sidebar](docs/screenshots/tui-240-sidebar.png)
+![GoshCoder 3.0 terminal interface showing the mission sidebar](docs/screenshots/tui-240-sidebar.png)
 
-The screenshot shows the 2.4.0 interface. Later maintenance releases may differ.
+The screenshot predates 3.0 and is scheduled for recapture; see the known limitations below.
 
 ## Overview
 
 GoshCoder supports two ways of reaching a model:
 
-1. Configure an API key, gateway, or ambient cloud credentials for one of 42 model API and gateway providers. The catalog also includes TypeSafe for Auto Mode decisions and 11 external coding-agent providers.
+1. Configure an API key, gateway, or ambient cloud credentials for one of the model API and gateway providers in the catalog.
 2. Select an installed coding agent and use its existing sign-in. GoshCoder drives Claude Code, Codex, Muse Code, GitHub Copilot CLI, Grok Build, Kimi Code CLI, Mistral Vibe, OpenCode, Devin, Kiro, and Antigravity as child processes.
 
 The second option keeps subscription credentials inside each vendor's own command line interface (CLI). GoshCoder does not sign in to those subscriptions itself. The only built-in subscription-style sign-in is `goshcoder auth login openrouter`, which uses OpenRouter's flow to create an ordinary metered OpenRouter API key.
 
-Optional features include an independent Advisor, a read-only Arbitrator for unresolved disagreements, two-stage audits, Ralph iteration loops, and Auto Mode. Auto Mode uses TypeSafe Jev for structured recommendations while Rust policy code enforces lifecycle, permission, budget, and billing constraints. The default operating mode is Manual, so these features do not act unless you enable them.
+Interactive use is the default: a session with tools, an optional model advisor, Ralph iteration loops, and a planner. Unattended work is a *mission*: one authorized objective that the engine runs through assignments, verification, independent review, dispute resolution, Git checkpoints, session rotation, and recovery, asking the human only for genuine authorization decisions. Nothing runs unattended until you configure a team and start a mission.
 
-Version 2.4.3 is the current release. See the [known limitations](docs/limitations/index.md) for behavior that is partial, unverified, or unsupported, and the [evidence index](docs/evidence/index.md) for the scope of recorded verification.
+Version 3.0.0 is a release candidate that has not been published; the 2.4.x release remains the rollback. See the [known limitations](docs/limitations/index.md) for behavior that is partial, unverified, or unsupported, and the [evidence index](docs/evidence/index.md) for the scope of recorded verification.
 
 ## Supported platforms
 
@@ -92,16 +92,16 @@ goshcoder providers
 
 ## Quick start
 
-Run the setup wizard for a guided configuration, or launch directly and use `/login` when the interface opens:
+Launch directly and use `/login` when the interface opens, or run the team wizard first if you intend to run missions:
 
 ```sh
-goshcoder setup
 goshcoder
+goshcoder setup
 ```
 
-The wizard edits the same `auto.json` configuration used by the CLI and runtime. It has Basic and Advanced modes, can configure global or trusted project scope, and creates a backup before saving. In a running session, `/setup` or `/settings` opens it again.
+The wizard's nine steps configure the Coder, the Advisor, the Engineering Lead, mission authorization, budgets, Git permissions, review and audits, fallbacks, and then review and save `team.json`. The Advisor and the Lead must be different models from the Coder. In a running session, `/setup` or `/settings` opens the wizard again.
 
-To use an already installed coding agent instead of an API key, select one of its models:
+To use an already installed coding agent interactively, select one of its models:
 
 ```sh
 goshcoder -m codex-cli/default
@@ -115,6 +115,14 @@ For a one-shot command, pass `-tools` explicitly because `run` does not enable b
 goshcoder run -tools "fix the failing tests"
 ```
 
+To put the team to work unattended, start a mission in the workspace and open GoshCoder there, or drive it headlessly:
+
+```sh
+goshcoder mission start --objective "Implement the parser phase of ROADMAP.md" --roadmap ROADMAP.md --git local-checkpoints --budget 25
+goshcoder mission run --max-turns 200
+goshcoder mission status
+```
+
 Other common commands are:
 
 ```sh
@@ -122,9 +130,9 @@ goshcoder providers                 # installed agents and credential status
 goshcoder models [provider]          # models for configured providers
 goshcoder chat -continue             # resume this workspace's latest session
 goshcoder chat -resume               # choose a session to resume
-goshcoder auto test                  # check Auto Mode decision and summarizer connectivity
-goshcoder auto jobs status           # inspect, reconcile, or recover background verification jobs
-goshcoder config validate --json     # validate merged global and project configuration
+goshcoder mission team               # the configured Coder, Advisor and Engineering Lead
+goshcoder mission migrate            # preview the migration from 2.3.x/2.4.x configuration and state
+goshcoder git status                 # Git automation mode, authorization and checkpoints
 ```
 
 ### In-session controls
@@ -132,33 +140,36 @@ goshcoder config validate --json     # validate merged global and project config
 | Input | Action |
 | --- | --- |
 | `/` | Open the command palette |
-| `/model` or `Ctrl+L` | Change the executor model or coding agent |
+| `/model` or `Ctrl+L` | Change the model or coding agent |
 | `/login` | Add an API key or gateway |
-| `/advisor` | Configure the Advisor and Independent Arbitrator |
-| `/auto` | Configure and inspect Auto Mode |
-| `/ralph` | Start or manage an iterative Ralph mission |
+| `/mission` | Start, inspect, pause, resume, or decide for the mission |
+| `/setup` | Open the team wizard |
+| `/git` | Git automation status, checkpoint, publish, authorize, revoke |
+| `/advisor` | Configure the interactive model advisor |
+| `/ralph` | Start or manage an iterative Ralph loop |
 | `/planner` | Draft and annotate a plan before editing |
 | `/btw` | Ask a side question outside the main thread |
 | `F2`, `F3`, `F4` | Expand details, focus the team panel, or open the narrow-screen team overlay |
-| `Esc` | Cancel the current turn, probe, backoff, review, or decision request |
+| `Esc` | Cancel the current turn, probe, backoff, or review |
 
-The [user guide](docs/guide.md) explains these workflows. The [Auto Mode guide](docs/auto-mode-guide.md) covers safe evaluation and unattended operation.
+The [user guide](docs/guide.md) explains these workflows. The [mission guide](docs/mission-guide.md) covers the three roles, the lifecycle, configuration, operation, recovery, and migration.
 
 ## Configuration and data
 
-Global configuration and state are stored in `~/.goshcoder/agent/`. This includes `auth.json`, `auto.json`, Advisor settings, Auto Mode workspace state, and saved sessions. On Unix, `auth.json` is written with owner-only `0600` permissions. On Windows, the file is stored under your user profile and inherits its access controls; GoshCoder does not apply a separate access control list. The file is not encrypted at rest on either platform.
+Global configuration and state are stored in `~/.goshcoder/agent/`. This includes `auth.json`, `team.json` (the three roles, authorization defaults, budgets, Git permissions, review and verification settings), `advisor.json` for the interactive advisor, mission records under `missions/`, and saved sessions. On Unix, `auth.json` is written with owner-only `0600` permissions. On Windows, the file is stored under your user profile and inherits its access controls; GoshCoder does not apply a separate access control list. The file is not encrypted at rest on either platform.
 
-A project can provide `.goshcoder/auto.json`, `.goshcoder/advisor.json`, prompts, skills, and `.mcp.json`. Project resources load only after you trust the repository with `goshcoder trust` or `/trust`. Built-in tools act inside the workspace, but external coding agents have their own permission and sandbox behavior.
+A project can provide `.goshcoder/team.json` (roles and preferences only; never budgets, Git permissions, or billing authorization), `.goshcoder/advisor.json`, prompts, skills, and `.mcp.json`. Project resources load only after you trust the repository with `goshcoder trust` or `/trust`. Built-in tools act inside the workspace, but external coding agents have their own permission and sandbox behavior.
 
-GoshCoder 2.4.x uses `auto.json` schema version 2. Existing version 1 configuration is migrated non-destructively with a backup. Use `goshcoder config export` to create a secret-free portable bundle and `goshcoder config import` to validate and preview one before applying it.
+A mission's record is `missions/<workspace key>/mission.json` with an append-only `events.jsonl` journal. Its identity is permanent and never tied to a provider session. `goshcoder mission migrate` previews, and with `--apply` performs, a non-destructive migration from 2.3.x and 2.4.x `auto.json`, `advisor.json`, and workspace state; the 2.x files are left in place.
 
 ## Documentation
 
 | Document | Contents |
 | --- | --- |
-| [User guide](docs/guide.md) | Installation, first-run setup, coding agents, Advisor, Auto Mode, Git automation, failover, mission scope, and troubleshooting |
-| [Auto Mode guide](docs/auto-mode-guide.md) | Safe evaluation, configuration, operation, recovery, and historical migration notes |
-| [Reference](docs/reference.md) | CLI flags, slash commands, configuration schema, lifecycle contracts, architecture, security boundaries, and known gaps |
+| [User guide](docs/guide.md) | Installation, first-run setup, coding agents, the interactive advisor, Ralph loops, Git automation, and troubleshooting |
+| [Mission guide](docs/mission-guide.md) | The three roles, the lifecycle, configuration, operation, recovery, and migration from 2.x |
+| [Architecture](docs/architecture/goshcoder-3-design.md) | The 3.0 design: assessment of 2.4.x, the deterministic engine, the mission record, and what was removed |
+| [Reference](docs/reference.md) | CLI flags, slash commands, configuration schema, data files, architecture, security boundaries, and known gaps |
 | [Illustrated handbook](docs/handbook/index.html) | Offline browser manual with local screenshots and architecture notes; no server or build step to read |
 | [Testing and verification](docs/testing/index.md) | Test suites, exact commands, and the limits of each verification method |
 | [Known limitations](docs/limitations/index.md) | Functional, platform, data-safety, and verification limitations |
@@ -172,9 +183,9 @@ GoshCoder 2.4.x uses `auto.json` schema version 2. Existing version 1 configurat
 
 - Subscription-backed use requires the corresponding vendor CLI to be installed and signed in. GoshCoder cannot verify every third-party CLI version or every vendor's terms for external automation.
 - Provider and model availability depends on your account, region, gateway, and the installed agent version. A catalog entry does not prove that a model is available to you.
-- Screenshots in the handbook and this repository are release artifacts. They have not been recaptured for 2.4.3, so they document the 2.4.0 interface rather than a freshly verified 2.4.3 session.
-- Auto Mode classification quality depends on the configured decision provider and rubric. Deterministic tests cover policy enforcement, not live model accuracy. Evaluate your own rubric before unattended use.
-- The documentation evidence records distinguish repository tests and historical release acceptance from production behavior. Passing tests do not establish security, reliability, accessibility, or production readiness.
+- Screenshots in the handbook and this repository are release artifacts from 2.4.0 and have not yet been recaptured for 3.0.
+- The quality of reviews and decisions depends on the configured models. The engine makes the process deterministic and bounded; it does not make a model's judgment correct.
+- The documentation evidence records distinguish repository tests and release acceptance from production behavior. Passing tests do not establish security, reliability, accessibility, or production readiness.
 
 ## Contributing
 

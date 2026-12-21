@@ -78,7 +78,9 @@ pub struct PendingCoder {
     pub activity: String,
 }
 
-/// What a worker thread hands back.
+/// What a worker thread hands back. A handful of these exist at a time, so
+/// the size difference between variants does not matter.
+#[allow(clippy::large_enum_variant)]
 enum Worker {
     Result {
         input: Input,
@@ -133,6 +135,7 @@ struct Inner {
     store: MissionStore,
     team: Mutex<TeamSettings>,
     team_sources: Vec<PathBuf>,
+    project_trusted: Mutex<bool>,
     policy: Mutex<Policy>,
     mission: Mutex<Option<Mission>>,
     service: advisor::Service,
@@ -227,6 +230,7 @@ impl MissionRuntime {
                 store,
                 team: Mutex::new(team),
                 team_sources,
+                project_trusted: Mutex::new(project_trusted),
                 policy: Mutex::new(policy),
                 mission: Mutex::new(mission),
                 service: advisor::Service::new(catalog, responder),
@@ -1623,6 +1627,397 @@ impl MissionRuntime {
     // -----------------------------------------------------------------------
     // Status
 
+    // -----------------------------------------------------------------------
+    // Team and labels
+
+    /// Reloads `team.json` after the wizard or a CLI edit saved it.
+    pub fn reload_team(&self) {
+        let trusted = *lock(&self.inner.project_trusted);
+        match team::load_effective(
+            &self.inner.agent_dir,
+            Some(&self.inner.workspace_root),
+            trusted,
+        ) {
+            Ok((team, _)) => {
+                self.set_team(team);
+                *lock(&self.inner.load_error) = None;
+            }
+            Err(error) => *lock(&self.inner.load_error) = Some(error.to_string()),
+        }
+    }
+
+    /// Follows a change of the project's trust: a trusted project's
+    /// `team.json` overrides apply, an untrusted one's never do.
+    pub fn set_project_trusted(&self, trusted: bool) {
+        *lock(&self.inner.project_trusted) = trusted;
+        self.reload_team();
+    }
+
+    /// The phase as a short label for job records.
+    pub fn phase_label(&self) -> String {
+        lock(&self.inner.mission)
+            .as_ref()
+            .map(|m| m.phase.as_str().to_owned())
+            .unwrap_or_else(|| "interactive".to_owned())
+    }
+
+    /// Changes whenever the session title should be rebuilt.
+    pub fn label_key(&self) -> String {
+        lock(&self.inner.mission)
+            .as_ref()
+            .map(|m| {
+                format!(
+                    "{}:{}:{}:{}",
+                    m.id,
+                    m.phase.as_str(),
+                    m.paused_by_operator,
+                    m.current_assignment.unwrap_or(0)
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// The session title while a mission is active.
+    pub fn session_label(&self) -> Option<String> {
+        let guard = lock(&self.inner.mission);
+        let mission = guard.as_ref().filter(|m| !m.phase.is_terminal())?;
+        Some(format!(
+            "Mission: {} · {}",
+            mission.title,
+            mission.phase.title()
+        ))
+    }
+
+    /// What the status line says while nothing is running.
+    pub fn idle_status_label(&self) -> Option<String> {
+        let guard = lock(&self.inner.mission);
+        let mission = guard.as_ref().filter(|m| !m.phase.is_terminal())?;
+        if mission.paused_by_operator {
+            return Some(match mission.pause_note.as_deref() {
+                Some(note) => format!("Mission paused · {note}"),
+                None => "Mission paused · /mission resume".to_owned(),
+            });
+        }
+        if mission.phase == Phase::AwaitingHuman {
+            return Some("Mission awaiting your decision · /mission decide".to_owned());
+        }
+        if !mission.waiting_for_jobs.is_empty() {
+            return Some(format!(
+                "Mission waiting for {} verification job(s)",
+                mission.waiting_for_jobs.len()
+            ));
+        }
+        None
+    }
+
+    /// One line for `/status`.
+    pub fn status_line(&self) -> Option<String> {
+        let guard = lock(&self.inner.mission);
+        let mission = guard.as_ref()?;
+        let mut line = format!("{} · {}", mission.title, mission.phase.title());
+        if let Some(current) = mission.current() {
+            line.push_str(&format!(" · #{} {}", current.id, current.title));
+        }
+        if mission.paused_by_operator {
+            line.push_str(" · paused");
+        }
+        Some(line)
+    }
+
+    // -----------------------------------------------------------------------
+    // Git, on the human's request
+
+    fn git_settings(&self, mode: GitMode) -> git_auto::GitAutomationSettings {
+        let team = self.team();
+        git_auto::GitAutomationSettings {
+            mode: match mode {
+                GitMode::Manual => git_auto::GitAutomationMode::Manual,
+                GitMode::LocalCheckpoints => git_auto::GitAutomationMode::LocalCheckpoints,
+                GitMode::VerifiedPublish => git_auto::GitAutomationMode::VerifiedPublish,
+            },
+            triggers: git_auto::GitCheckpointTriggers::default(),
+            allow_intermediate_local_checkpoints: true,
+            secret_scanning: team.git.secret_scanning,
+            command_timeout_seconds: GIT_TIMEOUT_SECS,
+            authorized_repositories: team.git.authorized_repositories.clone(),
+        }
+    }
+
+    fn manual_gate(mission: &Mission, verified_required: bool) -> git_auto::GitGateContext {
+        let digest = mission
+            .assignments
+            .iter()
+            .rev()
+            .find_map(|a| a.verified_digest.clone());
+        git_auto::GitGateContext {
+            in_read_only_audit: false,
+            verification_passed: !verified_required || digest.is_some(),
+            failed_verification_checks: 0,
+            advisor_required: false,
+            advisor_approval_valid: true,
+            open_blocking_findings: 0,
+            pending_background_jobs: mission.waiting_for_jobs.len(),
+            is_hardening_release: false,
+            task_id: 1,
+            phase: mission.phase.as_str().to_owned(),
+            verification_fingerprint: None,
+            advisor_approval_id: None,
+            verified_implementation_digest: digest.clone(),
+            approved_implementation_digest: digest,
+        }
+    }
+
+    /// `goshcoder git status`.
+    pub fn git_status_report(&self, cancel: Option<&CancellationToken>) -> String {
+        let (mode, state, has_mission) = {
+            let guard = lock(&self.inner.mission);
+            match guard.as_ref() {
+                Some(m) => (m.authorization.git_mode, m.git.clone(), true),
+                None => (
+                    self.team().git.mode,
+                    git_auto::GitAutomationState::default(),
+                    false,
+                ),
+            }
+        };
+        let settings = self.git_settings(mode);
+        let mut report = git_auto::format_git_status_report_cancellable(
+            &self.inner.workspace_root,
+            &settings,
+            &state,
+            cancel,
+        );
+        if !has_mission {
+            report.push_str("\nNo mission in this workspace; the mode shown is the team default.");
+        }
+        report
+    }
+
+    /// `goshcoder git checkpoint`: a local commit of the team's changes made
+    /// on the human's request.
+    pub fn manual_checkpoint(
+        &self,
+        message: Option<&str>,
+        allow_unverified: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<String, String> {
+        if self.inner.read_only {
+            return Err("this session is read-only".to_owned());
+        }
+        let mut guard = lock(&self.inner.mission);
+        let Some(mission) = guard.as_mut() else {
+            return Err(
+                "No mission in this workspace; checkpoints record the team's work. Commit by hand instead."
+                    .to_owned(),
+            );
+        };
+        let settings = self.git_settings(mission.authorization.git_mode);
+        let gate = Self::manual_gate(mission, !allow_unverified);
+        let key = format!("manual-{}", now_ms());
+        let outcome = git_auto::create_checkpoint_cancellable(
+            &self.inner.workspace_root,
+            &settings,
+            &mut mission.git,
+            git_auto::GitCheckpointTrigger::Manual,
+            &key,
+            message,
+            &gate,
+            true,
+            true,
+            cancel,
+        );
+        let text = outcome.summary();
+        let ok = match &outcome {
+            git_auto::GitOperationOutcome::Committed { record, .. } => {
+                mission.checkpoints.push(crate::mission::Checkpoint {
+                    commit_sha: record.commit_sha.clone(),
+                    short_sha: record.short_sha.clone(),
+                    message: message.unwrap_or("manual checkpoint").to_owned(),
+                    assignment_id: mission.current_assignment,
+                    verification_id: None,
+                    published: false,
+                    created_at_ms: now_ms(),
+                });
+                mission.metrics.checkpoints += 1;
+                true
+            }
+            git_auto::GitOperationOutcome::SkippedNoChanges
+            | git_auto::GitOperationOutcome::SkippedDuplicateCheckpoint { .. } => true,
+            _ => false,
+        };
+        mission.touch(now_ms());
+        self.inner.store.save(mission).map_err(|e| e.to_string())?;
+        if ok { Ok(text) } else { Err(text) }
+    }
+
+    /// `goshcoder git publish`: pushes verified checkpoints to the remote the
+    /// human authorized. Never a force push.
+    pub fn publish(
+        &self,
+        dry_run: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<String, String> {
+        if self.inner.read_only {
+            return Err("this session is read-only".to_owned());
+        }
+        let mut guard = lock(&self.inner.mission);
+        let Some(mission) = guard.as_mut() else {
+            return Err(
+                "No mission in this workspace; publication covers the checkpoints a mission made."
+                    .to_owned(),
+            );
+        };
+        if mission.authorization.git_mode != GitMode::VerifiedPublish {
+            return Err(format!(
+                "Publication is not authorized for this mission (Git mode `{}`). Authorize the remote with `goshcoder git authorize` and start the mission with Git mode `verified-publish`.",
+                mission.authorization.git_mode.as_str()
+            ));
+        }
+        let settings = self.git_settings(mission.authorization.git_mode);
+        let gate = Self::manual_gate(mission, true);
+        let mut git_state = mission.git.clone();
+        let snapshot = mission.clone();
+        let store = &self.inner.store;
+        let outcome = git_auto::publish_verified_changes_cancellable(
+            &self.inner.workspace_root,
+            &settings,
+            &mut git_state,
+            &gate,
+            true,
+            dry_run,
+            cancel,
+            |state| {
+                let mut pending = snapshot.clone();
+                pending.git = state.clone();
+                store.save(&pending).map_err(|e| e.to_string())
+            },
+        );
+        mission.git = git_state;
+        let text = outcome.summary();
+        let ok = matches!(
+            outcome,
+            git_auto::GitOperationOutcome::Published { .. }
+                | git_auto::GitOperationOutcome::ReconciledAlreadyPublished { .. }
+                | git_auto::GitOperationOutcome::AlreadyPublished { .. }
+        );
+        if ok && !dry_run {
+            for checkpoint in &mut mission.checkpoints {
+                checkpoint.published = true;
+            }
+        }
+        mission.touch(now_ms());
+        self.inner.store.save(mission).map_err(|e| e.to_string())?;
+        if ok { Ok(text) } else { Err(text) }
+    }
+
+    /// `goshcoder git authorize`: records in the global `team.json` that this
+    /// repository may be published to `remote`/`branch`.
+    pub fn authorize_repository(
+        &self,
+        project_scope: bool,
+        remote: &str,
+        branch: &str,
+        allow_publish: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<String, String> {
+        if project_scope {
+            return Err(
+                "Repository authorization lives in the global team.json so a project cannot widen its own permissions; omit --project."
+                    .to_owned(),
+            );
+        }
+        let repo = git_auto::inspect_repository_cancellable(
+            &self.inner.workspace_root,
+            GIT_TIMEOUT_SECS,
+            cancel,
+        );
+        if !repo.is_git_repo {
+            return Err("the workspace is not a Git repository".to_owned());
+        }
+        if let Some(error) = repo.inspection_error.as_deref() {
+            return Err(format!("cannot inspect the repository: {error}"));
+        }
+        let Some(url) = repo.effective_push_url(remote) else {
+            return Err(format!(
+                "remote `{remote}` is not configured, or has several push URLs; see `git remote -v`"
+            ));
+        };
+        let auth = git_auto::AuthorizedGitRepository {
+            repo_id: repo.repo_identity(),
+            repo_root: repo.repo_root.as_ref().map(|p| p.display().to_string()),
+            remote_name: remote.to_owned(),
+            remote_url: url.to_owned(),
+            destination_branch: branch.to_owned(),
+            allow_publish,
+            allow_hardening_fast_forward: false,
+            require_verification: true,
+            require_advisor_approval: true,
+            authorized_at_ms: now_ms(),
+        };
+        let path = team::global_path(&self.inner.agent_dir);
+        let mut file = team::load_file(&path)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let mut settings = git_auto::GitAutomationSettings {
+            authorized_repositories: std::mem::take(&mut file.git.authorized_repositories),
+            ..git_auto::GitAutomationSettings::default()
+        };
+        settings.authorize_repository(auth);
+        file.git.authorized_repositories = settings.authorized_repositories;
+        team::save_file(&path, &file).map_err(|e| e.to_string())?;
+        self.reload_team();
+        Ok(format!(
+            "Authorized {remote}/{branch} ({url}) for {} in {}.",
+            if allow_publish {
+                "verified publication"
+            } else {
+                "local checkpoints only"
+            },
+            path.display()
+        ))
+    }
+
+    /// `goshcoder git revoke`: removes this repository's publication
+    /// authorization from the global `team.json`.
+    pub fn revoke_repository(
+        &self,
+        project_scope: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<String, String> {
+        if project_scope {
+            return Err(
+                "Repository authorization lives in the global team.json; omit --project."
+                    .to_owned(),
+            );
+        }
+        let repo = git_auto::inspect_repository_cancellable(
+            &self.inner.workspace_root,
+            GIT_TIMEOUT_SECS,
+            cancel,
+        );
+        if !repo.is_git_repo {
+            return Err("the workspace is not a Git repository".to_owned());
+        }
+        let repo_id = repo.repo_identity();
+        let path = team::global_path(&self.inner.agent_dir);
+        let mut file = team::load_file(&path)
+            .map_err(|e| e.to_string())?
+            .unwrap_or_default();
+        let before = file.git.authorized_repositories.len();
+        file.git
+            .authorized_repositories
+            .retain(|auth| auth.repo_id != repo_id);
+        if file.git.authorized_repositories.len() == before {
+            return Ok("Nothing to revoke: this repository had no authorization.".to_owned());
+        }
+        team::save_file(&path, &file).map_err(|e| e.to_string())?;
+        self.reload_team();
+        Ok(format!(
+            "Revoked remote publication for this repository in {}.",
+            path.display()
+        ))
+    }
+
     /// A multi-line status for the CLI and the `/mission` command.
     pub fn status_text(&self) -> String {
         let team = self.team();
@@ -1874,8 +2269,8 @@ fn classify_advisor_failure(kind: advisor::FailureKind) -> FailureClass {
 }
 
 fn classify_text(provider: &str, model: &str, detail: &str) -> FailureClass {
-    use crate::failover::ProviderFailureClass as P;
-    let report = crate::failover::classify_provider_failure(
+    use crate::provider_failure::ProviderFailureClass as P;
+    let report = crate::provider_failure::classify_provider_failure(
         provider, model, None, None, detail, None, None, None,
     );
     match report.class {
@@ -1912,7 +2307,7 @@ fn load_roadmap(workspace: &Path, paths: &[String], now_ms: i64) -> Option<Roadm
         let Ok(content) = fs::read_to_string(&path) else {
             continue;
         };
-        let parsed = crate::mission_scope::parse_roadmap_markdown(&content, Some(rel));
+        let parsed = crate::roadmap::parse_roadmap_markdown(&content, Some(rel));
         if parsed.phases.is_empty() {
             continue;
         }
@@ -1931,16 +2326,12 @@ fn load_roadmap(workspace: &Path, paths: &[String], now_ms: i64) -> Option<Roadm
                 title: phase.title,
                 objectives: phase.objectives,
                 status: match phase.status {
-                    crate::mission_scope::RoadmapPhaseStatus::Completed => {
-                        RoadmapPhaseStatus::Completed
-                    }
-                    crate::mission_scope::RoadmapPhaseStatus::Deferred => {
-                        RoadmapPhaseStatus::Deferred
-                    }
-                    crate::mission_scope::RoadmapPhaseStatus::InProgress => {
+                    crate::roadmap::RoadmapPhaseStatus::Completed => RoadmapPhaseStatus::Completed,
+                    crate::roadmap::RoadmapPhaseStatus::Deferred => RoadmapPhaseStatus::Deferred,
+                    crate::roadmap::RoadmapPhaseStatus::InProgress => {
                         RoadmapPhaseStatus::InProgress
                     }
-                    crate::mission_scope::RoadmapPhaseStatus::AuthorizedPending => {
+                    crate::roadmap::RoadmapPhaseStatus::AuthorizedPending => {
                         RoadmapPhaseStatus::Pending
                     }
                 },

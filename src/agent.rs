@@ -569,7 +569,18 @@ pub fn single_user_message_digest(msg: &llm::Message) -> String {
     } else {
         raw.push(b'O');
     }
-    crate::presets::sha256_bytes_hex(&raw)
+    sha256_bytes_hex(&raw)
+}
+
+fn sha256_bytes_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// Computes a deterministic, injective SHA-256 fingerprint over `(session_id, logical_turn_users)`
@@ -587,7 +598,7 @@ pub fn trailing_users_digest(session_id: &str, trailing: &[(usize, llm::Message)
         raw.extend_from_slice(&(d.len() as u64).to_le_bytes());
         raw.extend_from_slice(d.as_bytes());
     }
-    crate::presets::sha256_bytes_hex(&raw)
+    sha256_bytes_hex(&raw)
 }
 
 /// Final engine-level guard invoked immediately before recording pending user
@@ -1438,36 +1449,6 @@ impl Agent {
             committed: false,
             finished: false,
             _not_send_sync: std::marker::PhantomData,
-        }
-    }
-
-    /// R29-P1-04 + R31-P1-04: Marks any buffered `ContextCompacted` event on the current thread
-    /// matching `(timestamp, summary)` as already durably recorded into its originating session JSONL.
-    pub(crate) fn mark_deferred_compaction_recorded(&self, timestamp: i64, summary: &str) {
-        let tid = std::thread::current().id();
-        let mut map = lock(&self.inner.event_deferrals);
-        if let Some(state) = map.get_mut(&tid) {
-            for entry in &mut state.entries {
-                let ev = &mut entry.event;
-                if ev.kind == EventKind::ContextCompacted
-                    && ev
-                        .compaction
-                        .as_ref()
-                        .is_some_and(|c| c.timestamp == timestamp && c.summary == summary)
-                {
-                    ev.recorded_in_session_log = true;
-                }
-            }
-            for ev in &mut state.flush_queue {
-                if ev.kind == EventKind::ContextCompacted
-                    && ev
-                        .compaction
-                        .as_ref()
-                        .is_some_and(|c| c.timestamp == timestamp && c.summary == summary)
-                {
-                    ev.recorded_in_session_log = true;
-                }
-            }
         }
     }
 

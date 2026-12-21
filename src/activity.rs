@@ -35,7 +35,6 @@ pub enum ActivityState {
     ReviewingRevisedSubmission,
     ConsultingArbitrator,
     WaitingForArbitration,
-    WaitingForJev,
     SummarizingContext,
     RotatingContext,
     PersistingSession,
@@ -66,7 +65,6 @@ impl ActivityState {
             Self::ReviewingRevisedSubmission => "Reviewing revised submission",
             Self::ConsultingArbitrator => "Consulting arbitrator",
             Self::WaitingForArbitration => "Waiting for arbitration",
-            Self::WaitingForJev => "Waiting for Jev",
             Self::SummarizingContext => "Summarizing context",
             Self::RotatingContext => "Rotating context",
             Self::PersistingSession => "Persisting session",
@@ -97,7 +95,6 @@ impl ActivityState {
             Self::ReviewingRevisedSubmission => "reviewing-revised-submission",
             Self::ConsultingArbitrator => "consulting-arbitrator",
             Self::WaitingForArbitration => "waiting-for-arbitration",
-            Self::WaitingForJev => "waiting-for-jev",
             Self::SummarizingContext => "summarizing-context",
             Self::RotatingContext => "rotating-context",
             Self::PersistingSession => "persisting-session",
@@ -132,7 +129,6 @@ impl ActivityState {
                 | Self::WaitingForBackgroundProcess
                 | Self::WaitingForAdvisor
                 | Self::WaitingForArbitration
-                | Self::WaitingForJev
                 | Self::RetryingProvider
                 | Self::RateLimited
                 | Self::WaitingForUserApproval
@@ -150,7 +146,6 @@ pub enum RoleId {
     Executor,
     Advisor,
     Arbitrator,
-    DecisionEngine,
     Summarizer,
     MissionManager,
     Lifecycle,
@@ -160,13 +155,12 @@ pub enum RoleId {
 impl RoleId {
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Executor => "Executor",
+            Self::Executor => "Coder",
             Self::Advisor => "Advisor",
-            Self::Arbitrator => "Arbitrator",
-            Self::DecisionEngine => "Decision engine",
+            Self::Arbitrator => "Engineering Lead",
             Self::Summarizer => "Summarizer",
-            Self::MissionManager => "Mission manager",
-            Self::Lifecycle => "Lifecycle",
+            Self::MissionManager => "Ralph",
+            Self::Lifecycle => "Mission",
             Self::BackgroundJobs => "Background verification",
         }
     }
@@ -177,7 +171,7 @@ impl RoleId {
 #[serde(default, rename_all = "camelCase")]
 pub struct RoleActivity {
     pub state: ActivityState,
-    /// Readable owner label (e.g. "Opus 5.5", "Gemini Neon", "Jev 1.14").
+    /// Readable owner label (e.g. "Opus 5.5", "Gemini Neon", "Ember 1.1").
     pub owner: String,
     /// Concise live detail (e.g. "Executing verification", "Reviewing hardening").
     pub detail: String,
@@ -280,14 +274,13 @@ impl ActivitySnapshot {
     }
 
     /// Returns the most urgent active role (prioritizing cancellation, user
-    /// approval, rate-limiting/retrying, arbitration, advisor, Jev, summarizer,
+    /// approval, rate-limiting/retrying, arbitration, advisor, summarizer,
     /// context rotation, background wait, then executor).
     pub fn focal_active(&self) -> Option<(RoleId, &RoleActivity)> {
         let priority = [
             RoleId::Lifecycle,
             RoleId::Arbitrator,
             RoleId::Advisor,
-            RoleId::DecisionEngine,
             RoleId::Summarizer,
             RoleId::BackgroundJobs,
             RoleId::Executor,
@@ -521,7 +514,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_25_activity_states_have_distinct_canonical_names_and_wait_classification() {
+    fn all_activity_states_have_distinct_canonical_names_and_wait_classification() {
         let all = [
             ActivityState::Idle,
             ActivityState::Ready,
@@ -537,7 +530,6 @@ mod tests {
             ActivityState::ReviewingRevisedSubmission,
             ActivityState::ConsultingArbitrator,
             ActivityState::WaitingForArbitration,
-            ActivityState::WaitingForJev,
             ActivityState::SummarizingContext,
             ActivityState::RotatingContext,
             ActivityState::PersistingSession,
@@ -549,15 +541,14 @@ mod tests {
             ActivityState::Failed,
             ActivityState::Completed,
         ];
-        assert_eq!(all.len(), 25);
+        assert_eq!(all.len(), 24);
         let unique: std::collections::BTreeSet<&str> = all.iter().map(|s| s.as_str()).collect();
-        assert_eq!(unique.len(), 25);
+        assert_eq!(unique.len(), 24);
         assert!(!ActivityState::Idle.is_active());
         assert!(!ActivityState::Ready.is_active());
         assert!(!ActivityState::Paused.is_active());
         assert!(ActivityState::WaitingForModel.is_waiting());
         assert!(!ActivityState::ReceivingModelOutput.is_waiting());
-        assert!(ActivityState::WaitingForJev.is_waiting());
         assert!(ActivityState::WaitingForBackgroundProcess.is_waiting());
         assert!(!ActivityState::ExecutingTool.is_waiting());
     }

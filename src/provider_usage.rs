@@ -22,11 +22,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     advisor::BillingKind,
     agents::{self, AllowanceKind, AllowanceSnapshot, AllowanceWindow},
     providers::OpenRouterKeyBalance,
-    summarizer::BudgetSnapshot,
 };
 
 /// Truthful freshness / availability state of a provider quota or balance snapshot.
@@ -1265,6 +1266,178 @@ pub fn unique_configured_agent_providers(targets: &[ConfiguredProviderTarget]) -
         }
     }
     out
+}
+
+// ---------------------------------------------------------------------------
+// Persisted usage counters (formerly part of the removed summarizer module)
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RoleUsageCounter {
+    pub calls: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub metered_cost_usd: f64,
+    pub is_subscription_or_agent: bool,
+}
+
+pub const MAX_TRACKED_BUDGET_MODELS: usize = 128;
+
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ModelUsageCounter {
+    pub provider: String,
+    pub model: String,
+    pub calls: u32,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub metered_cost_usd: f64,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub unknown_cost_calls: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles: Vec<String>,
+}
+
+/// Usage per role and per model, as the sidebar and budget views read it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct BudgetSnapshot {
+    pub executor: RoleUsageCounter,
+    pub advisor: RoleUsageCounter,
+    pub arbitrator: RoleUsageCounter,
+    pub decision_engine: RoleUsageCounter,
+    pub summarizer: RoleUsageCounter,
+    pub specialist: RoleUsageCounter,
+    pub audits: RoleUsageCounter,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub by_model: BTreeMap<String, ModelUsageCounter>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub has_unknown_metered_costs: bool,
+}
+
+impl BudgetSnapshot {
+    pub fn model_key(provider: &str, model: &str) -> String {
+        let p = provider.trim().to_ascii_lowercase();
+        let m = model.trim();
+        let m_stripped = m.strip_prefix(&format!("{p}/")).unwrap_or(m).trim();
+        if p.is_empty() {
+            m_stripped.to_owned()
+        } else {
+            format!("{p}/{m_stripped}")
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_model_usage(
+        &mut self,
+        provider: &str,
+        model: &str,
+        role: &str,
+        calls: u32,
+        input_tokens: u64,
+        output_tokens: u64,
+        cost_usd: f64,
+        unknown_cost_calls: u32,
+    ) {
+        let provider_norm = provider.trim().to_ascii_lowercase();
+        let model_raw = model.trim();
+        let model_norm = model_raw
+            .strip_prefix(&format!("{provider_norm}/"))
+            .unwrap_or(model_raw)
+            .trim();
+        if provider_norm.is_empty() && model_norm.is_empty() {
+            return;
+        }
+        let mut key = Self::model_key(&provider_norm, model_norm);
+        let overflow =
+            !self.by_model.contains_key(&key) && self.by_model.len() >= MAX_TRACKED_BUDGET_MODELS;
+        if overflow {
+            key = if provider_norm.is_empty() {
+                "other/overflow".to_owned()
+            } else {
+                format!("{provider_norm}/other")
+            };
+        }
+        let entry = self
+            .by_model
+            .entry(key)
+            .or_insert_with(|| ModelUsageCounter {
+                provider: if provider_norm.is_empty() {
+                    "other".to_owned()
+                } else {
+                    provider_norm.clone()
+                },
+                model: if overflow {
+                    "other".to_owned()
+                } else {
+                    model_norm.to_owned()
+                },
+                ..ModelUsageCounter::default()
+            });
+        entry.calls = entry.calls.saturating_add(calls);
+        entry.input_tokens = entry.input_tokens.saturating_add(input_tokens);
+        entry.output_tokens = entry.output_tokens.saturating_add(output_tokens);
+        if cost_usd.is_finite() && cost_usd > 0.0 {
+            entry.metered_cost_usd += cost_usd;
+        }
+        if unknown_cost_calls > 0 {
+            entry.unknown_cost_calls = entry.unknown_cost_calls.saturating_add(unknown_cost_calls);
+            self.has_unknown_metered_costs = true;
+        }
+        let role_trim = role.trim();
+        if !role_trim.is_empty()
+            && entry.roles.len() < 8
+            && !entry.roles.iter().any(|r| r == role_trim)
+        {
+            entry.roles.push(role_trim.to_owned());
+        }
+    }
+
+    pub fn total_metered_cost_usd(&self) -> f64 {
+        self.executor.metered_cost_usd
+            + self.advisor.metered_cost_usd
+            + self.arbitrator.metered_cost_usd
+            + self.decision_engine.metered_cost_usd
+            + self.summarizer.metered_cost_usd
+            + self.specialist.metered_cost_usd
+            + self.audits.metered_cost_usd
+    }
+
+    pub fn total_tokens(&self) -> u64 {
+        let sum = |c: &RoleUsageCounter| c.input_tokens.saturating_add(c.output_tokens);
+        sum(&self.executor)
+            .saturating_add(sum(&self.advisor))
+            .saturating_add(sum(&self.arbitrator))
+            .saturating_add(sum(&self.decision_engine))
+            .saturating_add(sum(&self.summarizer))
+            .saturating_add(sum(&self.specialist))
+            .saturating_add(sum(&self.audits))
+    }
+
+    pub fn total_calls(&self) -> u32 {
+        self.executor
+            .calls
+            .saturating_add(self.advisor.calls)
+            .saturating_add(self.arbitrator.calls)
+            .saturating_add(self.decision_engine.calls)
+            .saturating_add(self.summarizer.calls)
+            .saturating_add(self.specialist.calls)
+            .saturating_add(self.audits.calls)
+    }
+}
+
+/// The last segment of a model reference, for compact labels.
+pub fn short_model_display(raw: &str) -> String {
+    let tail = raw.rsplit('/').next().unwrap_or(raw).trim();
+    if tail.is_empty() {
+        "Unselected".to_owned()
+    } else {
+        tail.to_owned()
+    }
 }
 
 #[cfg(test)]

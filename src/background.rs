@@ -1233,7 +1233,7 @@ impl BackgroundJobManager {
                         }
                         ProcessConflictCheck::CheckUnavailable { reason } => {
                             let note = format!(
-                                "Could not inspect running processes ({reason}); keeping job unmonitored (use `/auto jobs recover {}` if confirmed stopped)",
+                                "Could not inspect running processes ({reason}); keeping job {} unmonitored until its process exits or the mission runtime reconciles it",
                                 job.id
                             );
                             self.touch_activity(&job.id, note.clone());

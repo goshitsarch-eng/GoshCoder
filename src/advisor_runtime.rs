@@ -255,69 +255,10 @@ pub struct ActiveReviewEvidence {
     pub hardening_resolution_digest: Option<String>,
 }
 
-/// Outcome of mandatory audit-phase or hardening-phase advisor review executed
-/// before exiting the phase.
-#[derive(Clone, Debug)]
-pub enum AuditAdvisorReviewOutcome {
-    /// Advisor reviewed and approved the structured audit/hardening artifact (`proceed`).
-    Approved {
-        consultation_id: u64,
-        /// Distinct independent arbitration record ID when approved via arbitration (R6-12).
-        arbitration_id: Option<u64>,
-        summary: String,
-        advisor_identity: String,
-        timestamp_ms: i64,
-        verdict: String,
-        review_purpose: String,
-        /// Immutable dispute/review evidence captured at consultation time (R6-12).
-        audit_id: Option<String>,
-        audit_stage: Option<u8>,
-        audit_revision: Option<u32>,
-        audit_content_hash: Option<String>,
-        hardening_resolution_digest: Option<String>,
-        implementation_digest: Option<String>,
-        auto_task_id: Option<u64>,
-        task: u64,
-    },
-    /// Advisor or arbitrator returned `revise`; stay in phase and pass the gate prompt
-    /// back to the executor to address the objections.
-    Revise {
-        consultation_id: u64,
-        prompt: String,
-        summary: String,
-        /// Originating Auto task identity when produced by standoff arbitration (R10-07).
-        auto_task_id: Option<u64>,
-    },
-    /// Advisor escalated to the user, hit standoff, or paused for operator resolution.
-    Paused { reason: String },
-    /// Advisor call failed due to a typed provider/transport/auth/rate-limit error
-    /// eligible for provider failover (never escalation, standoff, cancellation, or
-    /// revision limit; S09).
-    ProviderUnavailable {
-        reason: String,
-        provider: String,
-        model: String,
-        failure_kind: String,
-        http_status: Option<u16>,
-    },
-    /// Active standoff triggered independent arbitration, and the arbitrator provider
-    /// itself failed (eligible for arbitrator failover during an active standoff; S07, S09).
-    ArbitratorUnavailable {
-        reason: String,
-        provider: String,
-        model: String,
-        failure_kind: String,
-        http_status: Option<u16>,
-    },
-}
-
 thread_local! {
-    /// R22-P0-07 / Section 5.2: Reentrancy and total lock-order depth counter for
-    /// `AdvisorRuntime.core.store_edit_lock` (rank 2, strictly below `AutoRuntime.config_write_lock`
-    /// R20-P1-05 + R23-P0-02 + R24-P0-01: Per-thread stack of `Arc::as_ptr(&core) as usize`
-    /// pointers currently holding `AdvisorRuntime.core.store_edit_lock` (Rank 2). Enforces strict
-    /// global rank ordering AND distinguishes owning THIS runtime's mutex from owning a DIFFERENT
-    /// `AdvisorRuntime`'s mutex!
+    /// Per-thread stack of `Arc::as_ptr(&core) as usize` pointers currently holding
+    /// `AdvisorRuntime.core.store_edit_lock`, so a thread can tell owning this
+    /// runtime's mutex from owning a different `AdvisorRuntime`'s.
     static ADVISOR_STORE_EDIT_OWNED: std::cell::RefCell<Vec<usize>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -388,7 +329,6 @@ pub struct FullOverrideSnapshot {
     _rollback_guard: SnapshotRollbackGuard,
     settings: Settings,
     usage: AdvisorUse,
-    active_profile_override: Option<crate::auto_config::EngineeringProfile>,
     tracker: Tracker,
     unavailable_cooldowns: BTreeMap<String, (i64, String)>,
     target: Option<TargetStatus>,
@@ -413,8 +353,6 @@ pub struct FullOverrideSnapshot {
     task_base: Option<(u64, Option<String>)>,
     standoff: Option<String>,
     was_substituted: bool,
-    lifecycle_phase: crate::auto_lifecycle::LifecyclePhase,
-    last_hardening_proceed_id: Option<u64>,
     pending_standoff_arbitration: Option<PendingStandoffArbitration>,
     accounting_log_id: String,
 }
@@ -985,12 +923,6 @@ struct State {
     task_base: Option<(u64, Option<String>)>,
     standoff: Option<String>,
     was_substituted: bool,
-    lifecycle_phase: crate::auto_lifecycle::LifecyclePhase,
-    last_hardening_proceed_id: Option<u64>,
-    /// Active Auto Mode profile override retained so `reconfigure()` and
-    /// subsequent profile transitions always rebase cleanly onto `advisor.json`
-    /// without leaking timeouts/retries/substitution opt-ins across profiles.
-    active_profile_override: Option<crate::auto_config::EngineeringProfile>,
     /// Bounded cooldown map suppressing repeated identical consultations to a
     /// recently unavailable advisor while material evidence is unchanged.
     /// Key: `"{target_lower}|{category}|{evidence}"` -> `(failed_at_ms, reason)`.
@@ -1047,11 +979,43 @@ pub type BackgroundReconciler = Arc<
         + Sync,
 >;
 
-/// Callback invoked outside all `AdvisorRuntime` locks when durable advisor accounting
-/// journal append fails so `AutoRuntime` can durably persist the unpersisted fallback
-/// event alongside `accounting_recovery_blocker` (R11-02 Round 17).
-pub type AdvisorJournalErrorHook =
-    Arc<dyn Fn(crate::auto_lifecycle::JournaledAdvisorEvent, String) + Send + Sync>;
+/// One advisor or arbitrator accounting event, numbered in the order it
+/// happened within this process.
+#[derive(Clone, Debug)]
+pub struct JournaledAdvisorEvent {
+    pub seq: u64,
+    pub accounting_id: String,
+    pub payload: AdvisorAccountingPayload,
+}
+
+#[derive(Clone, Debug)]
+pub enum AdvisorAccountingPayload {
+    Consultation(Box<Record>),
+    Failure(FailureRecord),
+    Arbitration(Box<ArbitrationRecord>),
+    ArbitrationFailure(ArbitrationFailureRecord),
+}
+
+/// A verification check the policy tracker recorded, for briefs and handovers.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedCheck {
+    pub command: String,
+    pub outcome: CheckOutcome,
+    pub fresh: bool,
+    pub summary: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckOutcome {
+    Passed,
+    Failed,
+    Pending,
+    Unconfirmed,
+}
+
+/// Accounting events kept in memory for inspection; the mission record is
+/// the durable ledger.
+const MAX_PENDING_ACCOUNTING_EVENTS: usize = 256;
 
 struct Links {
     service: Service,
@@ -1089,23 +1053,11 @@ struct Observing {
 struct AdvisorAccountingLedger {
     next_seq: u64,
     /// Sequenced events durably persisted to `advisor-events-*.jsonl` (`seq >= 1`).
-    pending: Vec<crate::auto_lifecycle::JournaledAdvisorEvent>,
-    /// In-memory fallback events when disk journal append failed or no journal is attached (`seq == 0`).
-    unpersisted_pending: Vec<crate::auto_lifecycle::JournaledAdvisorEvent>,
-    journal_error: Option<String>,
+    pending: Vec<JournaledAdvisorEvent>,
     /// R21-P0-05 + R22-P2-03: Monotonic COW `Arc<BTreeMap>` of `accounting_id -> assigned journal_seq`
     /// that survives rollback snapshots (preventing resurrection of already-sequenced consultations),
     /// clones in O(1) on snapshot/sync, and prunes `seq <= hwm` whenever `active_rollback_snapshots == 0`!
     assigned_journal_seqs: Arc<BTreeMap<String, u64>>,
-}
-
-/// Expected precondition on `state.pending_standoff_arbitration` when executing
-/// `run_arbitration` so a stale arbitration failure NEVER overwrites a newer dispute
-/// or resurrects an already-resolved dispute (R10-07).
-#[derive(Clone, Copy)]
-enum ArbitrationDisputePrecondition<'a> {
-    FreshStandoff,
-    ResumedDispute(&'a serde_json::Value),
 }
 
 /// Verifies COMPLETE canonical typed equality between two serialized
@@ -1226,18 +1178,17 @@ struct Core {
     /// STRICTLY ABOVE `state` so callbacks run outside `state` WITHOUT losing concurrent updates!
     store_edit_lock: Mutex<()>,
     state: Mutex<State>,
-    /// R10-04 A1/A2: Workspace durable advisor accounting journal `(agent_dir, workspace_root)`.
-    accounting_journal: Mutex<Option<(PathBuf, PathBuf)>>,
     /// R10-04 A1/A2: Monotonically sequenced pending accounting ledger untouched by `reset()`.
     accounting_events: Mutex<AdvisorAccountingLedger>,
-    /// R11-02 (Round 17): Hook persisting failed advisor journal fallback events into workspace state.
-    accounting_journal_error_hook: Mutex<Option<AdvisorJournalErrorHook>>,
     links: Mutex<Option<Arc<Links>>>,
     applier: Mutex<Option<PromptApplier>>,
     versioned_applier: Mutex<Option<VersionedPromptApplier>>,
     prompt_agent: Mutex<Option<agent::Agent>>,
     planner: Mutex<Option<PlannerProbe>>,
     loop_probe: Mutex<Option<LoopProbe>>,
+    /// Whether a mission is running, in which case the mission's own Advisor
+    /// reviews the Coder's turns and this runtime leaves them alone.
+    mission_probe: Mutex<Option<LoopProbe>>,
     activity: Mutex<Option<crate::activity::ActivityTracker>>,
     attempt_budget_gate: Mutex<Option<advisor::AttemptBudgetGate>>,
     arbitrator_attempt_budget_gate: Mutex<Option<advisor::AttemptBudgetGate>>,
@@ -1362,7 +1313,7 @@ impl Drop for AdvisorRuntime {
         let prev_gate = lock(&self.core.attempt_budget_gate).take();
         let prev_arb_gate = lock(&self.core.arbitrator_attempt_budget_gate).take();
         let prev_loop_probe = lock(&self.core.loop_probe).take();
-        let prev_err_hook = lock(&self.core.accounting_journal_error_hook).take();
+        let prev_mission_probe = lock(&self.core.mission_probe).take();
         let prev_boundary_guard = lock(&self.core.state).mission_boundary_guard.take();
         drop(prev_versioned_applier);
         drop(prev_prompt_agent);
@@ -1373,7 +1324,7 @@ impl Drop for AdvisorRuntime {
             prev_gate,
             prev_arb_gate,
             prev_loop_probe,
-            prev_err_hook,
+            prev_mission_probe,
             prev_boundary_guard,
         ));
     }
@@ -1385,10 +1336,19 @@ impl Core {
     /// type level!
     fn lock_store_edit(
         &self,
-        _rank2_token: &crate::auto_lifecycle::AdvisorEditFileLockGuard,
+        _rank2_token: &crate::file_lock::EditLockGuard,
     ) -> MutexGuard<'_, ()> {
         lock(&self.store_edit_lock)
     }
+}
+
+/// Whether invoking catalog environment callbacks here could re-enter a lock
+/// this thread already holds (the trust operation lock or a configuration
+/// edit lock), in which case target statuses are refreshed later instead.
+fn catalog_callbacks_unsafe_here() -> bool {
+    crate::runtime::is_trust_op_lock_active_on_current_thread()
+        || crate::file_lock::is_edit_lock_active_on_current_thread()
+        || is_advisor_store_edit_active_on_current_thread()
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1420,178 +1380,6 @@ fn arbitration_limits(settings: &Settings) -> ArbitrationLimits {
         per_session: settings.arbitrator.max_per_session,
         max_attempts_per_dispute: settings.arbitrator.max_attempts_per_dispute,
     }
-}
-
-/// Shared helper applying ALL profile-specific advisor & arbitrator operating
-/// limits (max_per_task, fallback, on_unavailable, timeout, retries, retry_on_timeout,
-/// arbitrator-as-substitute opt-in, and arbitrator max_per_task) identically for
-/// both routine profile transitions and temporary failover overrides (N05).
-fn apply_profile_operating_limits(
-    next: &mut Settings,
-    profile: &crate::auto_config::EngineeringProfile,
-) {
-    if profile.advisor_enabled {
-        if let Some(limit) = profile.advisor_max_per_task {
-            next.max_per_task = limit;
-        }
-        if let Some(fb) = profile.advisor_fallback.as_ref() {
-            next.fallback = Some(AdvisorRef {
-                provider: fb.provider.clone(),
-                model: fb.model.clone(),
-                auth: fb.auth,
-                thinking: fb.thinking.clone(),
-            });
-            if profile.advisor_on_unavailable.is_none() {
-                next.on_unavailable = Unavailable::Fallback;
-            }
-        }
-        if let Some(on_unavail) = profile.advisor_on_unavailable {
-            next.on_unavailable = on_unavail;
-        }
-        if let Some(timeout) = profile.advisor_timeout_seconds {
-            next.timeout_seconds = timeout;
-        }
-        if let Some(retries) = profile.advisor_retries {
-            next.retries = retries;
-        }
-        next.retry_on_timeout = profile.advisor_retry_on_timeout;
-        next.allow_arbitrator_as_substitute = profile.allow_arbitrator_as_substitute_advisor;
-    }
-    if profile.arbitrator_enabled
-        && let Some(limit) = profile.arbitrator_max_per_task
-    {
-        next.arbitrator.max_per_task = limit;
-    }
-}
-
-/// Rebases `state.settings` onto `advisor.json` (`effective(&state.store, state.usage)`)
-/// and then applies `profile`'s explicit advisor & arbitrator bindings cleanly so
-/// per-profile timeouts, retry flags, and substitute-advisor opt-ins never leak
-/// from a previously active engineering profile.
-fn apply_profile_override_to_state_without_catalog(
-    state: &mut State,
-    profile: &crate::auto_config::EngineeringProfile,
-) -> bool {
-    fn policy_rank(policy: advisor::Policy) -> u8 {
-        match policy {
-            advisor::Policy::Disabled => 0,
-            advisor::Policy::OnDemand => 1,
-            advisor::Policy::Balanced | advisor::Policy::Custom => 2,
-            advisor::Policy::Strict => 3,
-        }
-    }
-    let prev_settings = state.settings.clone();
-    let base = effective(&state.store, state.usage);
-    let snap = state.tracker.snapshot();
-    let mandatory_review_pending = snap.objection.is_some()
-        || snap.standoff
-        || snap.final_review_due
-        || !snap.waiting.is_empty()
-        || snap.paused.is_some();
-    let mut suppressed_weakening = false;
-
-    // Start from fresh base `advisor.json` settings so profile-specific values
-    // (timeoutSeconds, retries, retryOnTimeout, allowArbitratorAsSubstitute)
-    // NEVER leak across profile switches.
-    let mut next = base.clone();
-
-    if profile.advisor_enabled {
-        if mandatory_review_pending && prev_settings.enabled {
-            // Section 9: Never downgrade advisor policy or swap the advisor model
-            // away mid-objection / pending review within the same phase.
-            next.enabled = true;
-            next.provider = prev_settings.provider.clone();
-            next.model = prev_settings.model.clone();
-            next.auth = prev_settings.auth;
-            next.thinking = prev_settings.thinking.clone();
-            if policy_rank(profile.advisor_policy) < policy_rank(prev_settings.policy) {
-                next.policy = prev_settings.policy;
-                suppressed_weakening = true;
-            } else {
-                next.policy = profile.advisor_policy;
-            }
-            if let Some(target) = profile.advisor.as_ref()
-                && target
-                    .reference()
-                    .eq_ignore_ascii_case(&prev_settings.target().reference())
-                && !target.thinking.trim().is_empty()
-            {
-                next.thinking = target.thinking.clone();
-            } else if profile.advisor.is_some()
-                && profile.advisor.as_ref().is_some_and(|t| {
-                    !t.reference()
-                        .eq_ignore_ascii_case(&prev_settings.target().reference())
-                })
-            {
-                suppressed_weakening = true;
-            }
-        } else {
-            next.enabled = true;
-            state.usage = AdvisorUse::On;
-            next.policy = profile.advisor_policy;
-            if let Some(target) = profile.advisor.as_ref() {
-                next.provider = target.provider.clone();
-                next.model = target.model.clone();
-                next.auth = target.auth;
-                if !target.thinking.trim().is_empty() {
-                    next.thinking = target.thinking.clone();
-                }
-            }
-        }
-        apply_profile_operating_limits(&mut next, profile);
-    } else if mandatory_review_pending && prev_settings.enabled {
-        // Section 9/17/20: Switching profiles must NEVER silently erase or
-        // disable unresolved mandatory advisory review requirements.
-        next = prev_settings;
-        suppressed_weakening = true;
-    } else {
-        next.enabled = false;
-        state.usage = AdvisorUse::Off;
-    }
-
-    if profile.arbitrator_enabled {
-        next.arbitrator.enabled = true;
-        if let Some(arb) = profile.arbitrator.as_ref() {
-            next.arbitrator.provider = arb.provider.clone();
-            next.arbitrator.model = arb.model.clone();
-            next.arbitrator.auth = arb.auth;
-            if !arb.thinking.trim().is_empty() {
-                next.arbitrator.thinking = arb.thinking.clone();
-            }
-        }
-        if let Some(limit) = profile.arbitrator_max_per_task {
-            next.arbitrator.max_per_task = limit;
-        }
-    } else if !snap.standoff && snap.objection.is_none() {
-        next.arbitrator.enabled = false;
-    }
-
-    state.active_profile_override = Some(profile.clone());
-    state.settings = next.sanitized();
-    let rules = state.settings.rules();
-    let lim = limits(&state.settings);
-    let arb_lim = arbitration_limits(&state.settings);
-    state.tracker.configure(rules, lim);
-    state.tracker.set_arbitration_limits(arb_lim);
-    // R31-P0-02B: NEVER invoke `Catalog` `EnvironmentLookup` callbacks while holding `Core.state`
-    // or Rank 2/Rank 3! Mark target statuses dirty and refresh them strictly outside all locks.
-    state.config_generation = state.config_generation.wrapping_add(1);
-    if !state.settings.target().is_configured() {
-        state.target = None;
-    }
-    if !state.settings.arbitrator.target().is_configured() {
-        state.arbitrator_target = None;
-    }
-    state.target_status_dirty = state.settings.target().is_configured()
-        || state.settings.arbitrator.target().is_configured();
-    if !state.target_status_dirty {
-        state.last_coherent_view = Some((
-            state.settings.clone(),
-            state.target.clone(),
-            state.arbitrator_target.clone(),
-        ));
-    }
-    !suppressed_weakening
 }
 
 impl AdvisorRuntime {
@@ -1657,9 +1445,6 @@ impl AdvisorRuntime {
                     task_base: None,
                     standoff: None,
                     was_substituted: false,
-                    lifecycle_phase: crate::auto_lifecycle::LifecyclePhase::Idle,
-                    last_hardening_proceed_id: None,
-                    active_profile_override: None,
                     unavailable_cooldowns: BTreeMap::new(),
                     pending_standoff_arbitration: None,
                     verified_implementation_digest: None,
@@ -1673,21 +1458,18 @@ impl AdvisorRuntime {
                     config_generation: 0,
                     target_status_dirty: false,
                 }),
-                accounting_journal: Mutex::new(None),
                 accounting_events: Mutex::new(AdvisorAccountingLedger {
                     next_seq: 1,
                     pending: Vec::new(),
-                    unpersisted_pending: Vec::new(),
-                    journal_error: None,
                     assigned_journal_seqs: Arc::new(BTreeMap::new()),
                 }),
-                accounting_journal_error_hook: Mutex::new(None),
                 links: Mutex::new(None),
                 applier: Mutex::new(None),
                 versioned_applier: Mutex::new(None),
                 prompt_agent: Mutex::new(None),
                 planner: Mutex::new(None),
                 loop_probe: Mutex::new(None),
+                mission_probe: Mutex::new(None),
                 activity: Mutex::new(None),
                 attempt_budget_gate: Mutex::new(None),
                 arbitrator_attempt_budget_gate: Mutex::new(None),
@@ -1730,44 +1512,6 @@ impl AdvisorRuntime {
         drop(prev);
     }
 
-    /// Synchronizes the current Auto Mode [`LifecyclePhase`] so mandatory audit
-    /// and hardening review pathways remain coordinated without double-consulting.
-    /// When returning from Audit/Hardening to Implementation, refreshes request
-    /// anchoring from `authoritative_objective` so stale hardening continuation
-    /// prompts never poison post-hardening advisor reviews (2.4.3).
-    pub fn set_phase_context(&self, phase: crate::auto_lifecycle::LifecyclePhase) {
-        let mut state = lock(&self.core.state);
-        let prev = state.lifecycle_phase;
-        if prev != phase {
-            if phase == crate::auto_lifecycle::LifecyclePhase::Hardening {
-                state.last_hardening_proceed_id = None;
-                if prev.is_audit() {
-                    state.tracker.reset_checks_for_hardening_entry();
-                }
-            }
-            if phase == crate::auto_lifecycle::LifecyclePhase::Implementation
-                && (prev.is_audit() || prev == crate::auto_lifecycle::LifecyclePhase::Hardening)
-            {
-                state.digest.requests.clear();
-                if let Some(obj) = state.authoritative_objective.clone() {
-                    state.digest.request(&obj);
-                }
-            }
-            state.lifecycle_phase = phase;
-        }
-    }
-
-    /// Returns the consultation ID of the most recent advisor `proceed` verdict
-    /// recorded during the current Hardening cycle, if any.
-    pub fn last_hardening_proceed_id(&self) -> Option<u64> {
-        lock(&self.core.state).last_hardening_proceed_id
-    }
-
-    /// Clears the hardening proceed marker after Auto Mode records it.
-    pub fn clear_hardening_proceed_marker(&self) {
-        lock(&self.core.state).last_hardening_proceed_id = None;
-    }
-
     /// Connects the advisor to the opened session: its responder, its log,
     /// its notices and its events. Earlier consultations in the log are
     /// restored.
@@ -1791,6 +1535,13 @@ impl AdvisorRuntime {
     /// Tells the advisor how to find out whether a Ralph loop is active. On
     /// a coding agent such a loop decides at each turn's end whether the
     /// work goes on, and asks for what the policy requires as it does.
+    /// Tells the advisor how to learn whether a mission is running; its
+    /// Coder turns are reviewed by the mission's Advisor, not here.
+    pub fn set_mission_probe(&self, probe: LoopProbe) {
+        let prev = lock(&self.core.mission_probe).replace(probe);
+        drop(prev);
+    }
+
     pub fn set_loop_probe(&self, probe: LoopProbe) {
         let prev = lock(&self.core.loop_probe).replace(probe);
         drop(prev);
@@ -2050,17 +1801,9 @@ impl AdvisorRuntime {
                     .to_owned(),
             );
         }
-        if crate::auto_runtime::is_auto_transition_lock_active_on_current_thread()
-            || crate::auto_lifecycle::is_config_tx_lock_active_on_current_thread()
-        {
-            return Err(
-                "cannot edit advisor settings while an Auto Mode lifecycle transition or configuration transaction is active on this thread"
-                    .to_owned(),
-            );
-        }
         let core_ptr = Arc::as_ptr(&self.core) as usize;
         let global_path = lock(&self.core.state).store.global_path().to_path_buf();
-        let shared_edit_guard = crate::auto_lifecycle::lock_advisor_store_edit_io(&global_path)?;
+        let shared_edit_guard = crate::file_lock::lock_edit(&global_path)?;
         let _store_guard = self.core.lock_store_edit(&shared_edit_guard);
         let _depth_guard = AdvisorStoreEditScopeGuard::enter(core_ptr);
         // R24-P1-06: Refuse partial edits if any existing on-disk config layer is oversized or
@@ -2117,17 +1860,9 @@ impl AdvisorRuntime {
                     .to_owned(),
             );
         }
-        if crate::auto_runtime::is_auto_transition_lock_active_on_current_thread()
-            || crate::auto_lifecycle::is_config_tx_lock_active_on_current_thread()
-        {
-            return Err(
-                "cannot change advisor enabled setting while an Auto Mode lifecycle transition or configuration transaction is active on this thread"
-                    .to_owned(),
-            );
-        }
         let core_ptr = Arc::as_ptr(&self.core) as usize;
         let global_path = lock(&self.core.state).store.global_path().to_path_buf();
-        let shared_edit_guard = crate::auto_lifecycle::lock_advisor_store_edit_io(&global_path)?;
+        let shared_edit_guard = crate::file_lock::lock_edit(&global_path)?;
         let _store_guard = self.core.lock_store_edit(&shared_edit_guard);
         let _depth_guard = AdvisorStoreEditScopeGuard::enter(core_ptr);
         // R24-P1-06: Refuse edits over unreadable/oversized advisor config layers!
@@ -2186,27 +1921,15 @@ impl AdvisorRuntime {
     pub fn reload_store(&self, store: Store) -> Result<(), String> {
         let core_ptr = Arc::as_ptr(&self.core) as usize;
         let owned_here = is_this_advisor_store_edit_owned_on_current_thread(core_ptr);
-        if !owned_here {
-            if is_advisor_store_edit_active_on_current_thread() {
-                return Err(
-                    "cannot reload advisor store while a different advisor store edit is active on this thread"
-                        .to_owned(),
-                );
-            }
-            if crate::auto_runtime::is_auto_transition_lock_active_on_current_thread()
-                || crate::auto_lifecycle::is_config_tx_lock_active_on_current_thread()
-            {
-                return Err(
-                    "cannot reload advisor store while an Auto Mode lifecycle transition or configuration transaction is active on this thread"
-                        .to_owned(),
-                );
-            }
+        if !owned_here && is_advisor_store_edit_active_on_current_thread() {
+            return Err(
+                "cannot reload advisor store while a different advisor store edit is active on this thread"
+                    .to_owned(),
+            );
         }
         let global_path = lock(&self.core.state).store.global_path().to_path_buf();
         let shared_edit_guard = if !owned_here {
-            Some(crate::auto_lifecycle::lock_advisor_store_edit_io(
-                &global_path,
-            )?)
+            Some(crate::file_lock::lock_edit(&global_path)?)
         } else {
             None
         };
@@ -2224,7 +1947,7 @@ impl AdvisorRuntime {
         drop(shared_edit_guard);
         // R31-P0-02B + R33-P0-02: Refresh catalog target statuses strictly OUTSIDE `Core.state`,
         // Rank 2, and `trust_op_lock`!
-        if !crate::auto_runtime::any_serialization_or_ranked_lock_active_on_current_thread() {
+        if !catalog_callbacks_unsafe_here() {
             self.core.refresh_target_statuses_unlocked();
         }
         Ok(())
@@ -2238,7 +1961,6 @@ impl AdvisorRuntime {
     pub fn force_untrusted_store_without_file_lock(&self, untrusted_store: advisor::Store) {
         let mut state = lock(&self.core.state);
         state.store = untrusted_store;
-        state.active_profile_override = None;
         self.core.reconfigure_without_catalog(&mut state);
     }
 
@@ -2248,7 +1970,6 @@ impl AdvisorRuntime {
     /// releasing locks, which also refreshes target statuses outside all locks).
     pub fn clear_profile_override_without_prompt(&self) {
         let mut state = lock(&self.core.state);
-        state.active_profile_override = None;
         self.core.reconfigure_without_catalog(&mut state);
     }
 
@@ -2256,7 +1977,7 @@ impl AdvisorRuntime {
     /// current `Advisor` store, refreshes target statuses unlocked, and publishes the updated prompt.
     pub fn clear_profile_override(&self) {
         self.clear_profile_override_without_prompt();
-        if !crate::auto_runtime::any_serialization_or_ranked_lock_active_on_current_thread() {
+        if !catalog_callbacks_unsafe_here() {
             self.core.refresh_target_statuses_unlocked();
         }
         self.apply_prompt();
@@ -2293,7 +2014,6 @@ impl AdvisorRuntime {
             _rollback_guard: rollback_guard,
             settings: state.settings.clone(),
             usage: state.usage,
-            active_profile_override: state.active_profile_override.clone(),
             tracker: state.tracker.clone(),
             unavailable_cooldowns: state.unavailable_cooldowns.clone(),
             target: state.target.clone(),
@@ -2318,8 +2038,6 @@ impl AdvisorRuntime {
             task_base: state.task_base.clone(),
             standoff: state.standoff.clone(),
             was_substituted: state.was_substituted,
-            lifecycle_phase: state.lifecycle_phase,
-            last_hardening_proceed_id: state.last_hardening_proceed_id,
             pending_standoff_arbitration: state.pending_standoff_arbitration.clone(),
             accounting_log_id: state.accounting_log_id.clone(),
         }
@@ -2414,7 +2132,6 @@ impl AdvisorRuntime {
                 .store(state.session_generation, Ordering::Release);
             state.settings = snap.settings;
             state.usage = snap.usage;
-            state.active_profile_override = snap.active_profile_override;
             state.tracker = snap.tracker;
             state.unavailable_cooldowns = snap.unavailable_cooldowns;
             state.target = snap.target;
@@ -2439,8 +2156,6 @@ impl AdvisorRuntime {
             state.task_base = snap.task_base;
             state.standoff = snap.standoff;
             state.was_substituted = snap.was_substituted;
-            state.lifecycle_phase = snap.lifecycle_phase;
-            state.last_hardening_proceed_id = snap.last_hardening_proceed_id;
             state.pending_standoff_arbitration = snap.pending_standoff_arbitration;
             state.accounting_log_id = snap.accounting_log_id;
         }
@@ -2506,23 +2221,10 @@ impl AdvisorRuntime {
             ));
         }
         drop(state);
-        if !crate::auto_runtime::any_serialization_or_ranked_lock_active_on_current_thread() {
+        if !catalog_callbacks_unsafe_here() {
             self.core.refresh_target_statuses_unlocked();
         }
         self.apply_prompt();
-    }
-
-    /// Applies an Auto Mode engineering profile's advisor and arbitrator target
-    /// configuration in memory without overwriting saved `advisor.json` and
-    /// without resetting consultation/arbitration counters or unresolved objections.
-    ///
-    /// Returns `false` if disabling or weakening the advisor was suppressed because an
-    /// Rebase onto `advisor.json` (`effective(&state.store, state.usage)`) and
-    /// apply an Auto Mode [`crate::auto_config::EngineeringProfile`]'s advisor
-    /// and arbitrator configuration without leaking timeout, retry, or
-    /// substitute-advisor opt-ins from a previous profile.
-    pub fn apply_profile_override(&self, profile: &crate::auto_config::EngineeringProfile) -> bool {
-        self.apply_profile_override_for_transition(profile, false)
     }
 
     /// Advances `state.session_generation` atomically inside `Core.state` and cancels any
@@ -2583,167 +2285,6 @@ impl AdvisorRuntime {
     pub fn quarantine_for_stranded_session(&self) {
         self.quarantine_for_stranded_session_without_prompt();
         self.core.apply_prompt(false);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_plan_context_for_test(
-        &self,
-        plan_file: Option<String>,
-        task_base: Option<(u64, Option<String>)>,
-        awaiting_prompt: bool,
-    ) {
-        let mut state = lock(&self.core.state);
-        state.plan_file = plan_file;
-        state.task_base = task_base;
-        state.awaiting_prompt = awaiting_prompt;
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_plan_context_for_test(&self) -> bool {
-        let state = lock(&self.core.state);
-        state.plan_file.is_some() || state.task_base.is_some() || state.awaiting_prompt
-    }
-
-    /// R23-P0-02: Same as [`Self::apply_profile_override_for_transition`] without invoking
-    /// the external `applier` prompt callback so callers holding configuration/transition
-    /// locks can release ALL locks before calling [`Self::apply_prompt`].
-    pub fn apply_profile_override_for_transition_without_prompt(
-        &self,
-        profile: &crate::auto_config::EngineeringProfile,
-        phase_changed: bool,
-    ) -> bool {
-        let mut state = lock(&self.core.state);
-        if phase_changed {
-            state.tracker.clear_phase_gates_for_transition();
-            state.unavailable_cooldowns.clear();
-        }
-        apply_profile_override_to_state_without_catalog(&mut state, profile)
-    }
-
-    /// Same as [`Self::apply_profile_override`], and when `phase_changed` is
-    /// `true` (a validated lifecycle phase transition such as Stage 2 -> Hardening
-    /// or Hardening -> Sustained), clears stale prior-phase pending gates so the
-    /// destination phase's advisor and arbitrator bind cleanly and atomically.
-    pub fn apply_profile_override_for_transition(
-        &self,
-        profile: &crate::auto_config::EngineeringProfile,
-        phase_changed: bool,
-    ) -> bool {
-        let applied =
-            self.apply_profile_override_for_transition_without_prompt(profile, phase_changed);
-        if !crate::auto_runtime::any_ranked_lock_active_on_current_thread() {
-            self.core.refresh_target_statuses_unlocked();
-        }
-        self.apply_prompt();
-        applied
-    }
-
-    /// Explicitly applies a validated temporary failover advisor/arbitrator team
-    /// when the previous advisor is genuinely unavailable due to provider failure (B09).
-    ///
-    /// Unlike routine [`Self::apply_profile_override`] (which deliberately blocks
-    /// swapping a healthy advisor mid-review), this method replaces an unavailable
-    /// reviewer cleanly while preserving all pending review obligations, historical
-    /// approvals (bound to their original reviewer identity), and audit trails.
-    /// Returns the actual applied effective advisor reference (or `"off"`).
-    /// R27-P1-04: Same as [`Self::apply_failover_profile_override`] WITHOUT invoking the
-    /// external prompt applier callback (callers holding ranked Auto locks must invoke
-    /// `publish_composed_prompt()` strictly AFTER releasing all ranked locks!).
-    pub fn apply_failover_profile_override_without_prompt(
-        &self,
-        profile: &crate::auto_config::EngineeringProfile,
-    ) -> Result<String, String> {
-        let mut state = lock(&self.core.state);
-        let prev_settings = state.settings.clone();
-        let base = effective(&state.store, state.usage);
-        let mut next = base;
-
-        if profile.advisor_enabled {
-            let Some(target) = profile.advisor.as_ref().filter(|t| t.is_configured()) else {
-                return Err("failover profile has advisor enabled but no advisor target".to_owned());
-            };
-            next.enabled = true;
-            state.usage = AdvisorUse::On;
-            next.policy = profile.advisor_policy;
-            next.provider = target.provider.clone();
-            next.model = target.model.clone();
-            next.auth = target.auth;
-            if !target.thinking.trim().is_empty() {
-                next.thinking = target.thinking.clone();
-            } else {
-                next.thinking = prev_settings.thinking.clone();
-            }
-        } else {
-            next.enabled = false;
-            state.usage = AdvisorUse::Off;
-        }
-
-        if profile.arbitrator_enabled {
-            next.arbitrator.enabled = true;
-            if let Some(arb) = profile.arbitrator.as_ref() {
-                next.arbitrator.provider = arb.provider.clone();
-                next.arbitrator.model = arb.model.clone();
-                next.arbitrator.auth = arb.auth;
-                if !arb.thinking.trim().is_empty() {
-                    next.arbitrator.thinking = arb.thinking.clone();
-                }
-            }
-        } else {
-            next.arbitrator.enabled = false;
-        }
-
-        // N05: Apply ALL profile operating limits (timeout, retries, retry_on_timeout,
-        // fallback, on_unavailable, substitute permission, arbitrator limits) through
-        // the exact same shared helper as normal profile overrides!
-        apply_profile_operating_limits(&mut next, profile);
-
-        state.active_profile_override = Some(profile.clone());
-        state.settings = next.sanitized();
-        let rules = state.settings.rules();
-        let lim = limits(&state.settings);
-        let arb_lim = arbitration_limits(&state.settings);
-        state.tracker.configure(rules, lim);
-        state.tracker.set_arbitration_limits(arb_lim);
-        // R31-P0-02B: Defer catalog target status resolution outside `Core.state` and Rank 3!
-        state.config_generation = state.config_generation.wrapping_add(1);
-        if !state.settings.target().is_configured() {
-            state.target = None;
-        }
-        if !state.settings.arbitrator.target().is_configured() {
-            state.arbitrator_target = None;
-        }
-        state.target_status_dirty = state.settings.target().is_configured()
-            || state.settings.arbitrator.target().is_configured();
-        if !state.target_status_dirty {
-            state.last_coherent_view = Some((
-                state.settings.clone(),
-                state.target.clone(),
-                state.arbitrator_target.clone(),
-            ));
-        }
-        state.unavailable_cooldowns.clear();
-        // Lift any prior provider-outage pause so the replacement reviewer/arbitrator
-        // can execute immediately while preserving any real standoff/objection gates.
-        state.tracker.clear_provider_pause();
-
-        let applied_ref = if state.settings.enabled {
-            state.settings.target().reference()
-        } else {
-            "off".to_owned()
-        };
-        Ok(applied_ref)
-    }
-
-    pub fn apply_failover_profile_override(
-        &self,
-        profile: &crate::auto_config::EngineeringProfile,
-    ) -> Result<String, String> {
-        let applied_ref = self.apply_failover_profile_override_without_prompt(profile)?;
-        if !crate::auto_runtime::any_ranked_lock_active_on_current_thread() {
-            self.core.refresh_target_statuses_unlocked();
-        }
-        self.apply_prompt();
-        Ok(applied_ref)
     }
 
     /// Returns the currently effective advisor model reference (`"provider/model"` or `"off"`).
@@ -3156,29 +2697,6 @@ impl AdvisorRuntime {
             .and_then(|p| serde_json::to_value(p).ok())
     }
 
-    /// Restores a persisted standoff arbitration dispute back into runtime memory
-    /// across restarts when no newer dispute is already active (S07).
-    pub fn restore_pending_standoff_arbitration(&self, value: &serde_json::Value) -> bool {
-        let Ok(parsed) = serde_json::from_value::<PendingStandoffArbitration>(value.clone()) else {
-            return false;
-        };
-        if parsed.last_record.id == 0
-            || parsed.request.objective.trim().is_empty()
-            || (parsed.task == 0 && parsed.auto_task_id.is_none())
-            || parsed.session_id.trim().is_empty()
-            || parsed.standoff_brief_text.trim().is_empty()
-        {
-            return false;
-        }
-        let mut state = lock(&self.core.state);
-        if state.pending_standoff_arbitration.is_none() {
-            state.pending_standoff_arbitration = Some(parsed);
-            true
-        } else {
-            false
-        }
-    }
-
     /// Clears the in-memory pending standoff arbitration dispute AFTER the caller has
     /// durably committed the arbitration outcome (or rejected a stale dispute) (R6-12).
     pub fn clear_pending_standoff_arbitration(&self) {
@@ -3207,421 +2725,10 @@ impl AdvisorRuntime {
         }
     }
 
-    /// Returns the immutable originating Auto task ID bound to any pending standoff
-    /// arbitration dispute (`None` if no pending standoff exists; `Some(None)` if a
-    /// legacy persisted dispute lacks top-level `auto_task_id`) (R8-09, R10-07).
-    pub fn pending_standoff_auto_task_id(&self) -> Option<Option<u64>> {
-        lock(&self.core.state)
-            .pending_standoff_arbitration
-            .as_ref()
-            .map(|p| p.auto_task_id)
-    }
-
-    /// R10-07 (Round 15): Verifies COMPLETE canonical equality between the advisor
-    /// runtime's in-memory `pending_standoff_arbitration` and the durable
-    /// `pending_arbitration_dispute` JSON persisted in `AutoRuntime` via the single
-    /// unified `canonical_pending_standoff_eq` comparator.
-    pub fn pending_standoff_matches_json(&self, durable_json: &serde_json::Value) -> bool {
-        let state = lock(&self.core.state);
-        state
-            .pending_standoff_arbitration
-            .as_ref()
-            .and_then(|p| serde_json::to_value(p).ok())
-            .is_some_and(|live_json| canonical_pending_standoff_eq(&live_json, durable_json))
-    }
-
-    /// R10-07 (Round 15): Resumes an interrupted standoff arbitration strictly against ONE
-    /// immutable pre-validated dispute snapshot (`expected_dispute_json`), confirming the live
-    /// advisor-side dispute STILL canonically matches via `canonical_pending_standoff_eq`!
-    pub fn resume_standoff_arbitration_for_snapshot(
-        &self,
-        expected_auto_task_id: u64,
-        expected_dispute_json: &serde_json::Value,
-        cancellation: &agent::CancellationToken,
-    ) -> Option<AuditAdvisorReviewOutcome> {
-        if serde_json::from_value::<PendingStandoffArbitration>(expected_dispute_json.clone())
-            .is_err()
-        {
-            return Some(AuditAdvisorReviewOutcome::Paused {
-                reason: "Replacement arbitration rejected: pre-validated pending arbitration dispute snapshot is unreadable; preserving live dispute".to_owned(),
-            });
-        }
-        let pending = {
-            let state = lock(&self.core.state);
-            let live = state.pending_standoff_arbitration.as_ref()?;
-            let live_json = serde_json::to_value(live).ok()?;
-            if !canonical_pending_standoff_eq(&live_json, expected_dispute_json) {
-                return Some(AuditAdvisorReviewOutcome::Paused {
-                    reason: "Replacement arbitration rejected: advisor in-memory standoff dispute changed concurrently before invocation; preserving live dispute".to_owned(),
-                });
-            }
-            live.clone()
-        };
-        self.resume_standoff_arbitration_inner(
-            expected_auto_task_id,
-            pending,
-            Some(expected_dispute_json),
-            cancellation,
-        )
-    }
-
-    /// Resumes an interrupted standoff arbitration directly against the preserved
-    /// dispute and evidence using the currently installed replacement arbitrator (S07),
-    /// bypassing `admit()`'s standoff rejection so the replacement arbitrator genuinely
-    /// adjudicates the preserved disagreement.
-    ///
-    /// R6-12 + R10-07: Validates immutable originating `auto_task_id` INSIDE this common
-    /// resume entry point before calling `run_arbitration`, and does NOT clear
-    /// `pending_standoff_arbitration` before the caller commits durable lifecycle state.
-    pub fn resume_standoff_arbitration(
-        &self,
-        expected_auto_task_id: u64,
-        cancellation: &agent::CancellationToken,
-    ) -> Option<AuditAdvisorReviewOutcome> {
-        let pending = lock(&self.core.state)
-            .pending_standoff_arbitration
-            .clone()?;
-        let pending_json = serde_json::to_value(&pending).ok();
-        self.resume_standoff_arbitration_inner(
-            expected_auto_task_id,
-            pending,
-            pending_json.as_ref(),
-            cancellation,
-        )
-    }
-
-    fn resume_standoff_arbitration_inner(
-        &self,
-        expected_auto_task_id: u64,
-        pending: PendingStandoffArbitration,
-        expected_dispute_json: Option<&serde_json::Value>,
-        cancellation: &agent::CancellationToken,
-    ) -> Option<AuditAdvisorReviewOutcome> {
-        // R10-07: Enforce immutable originating Auto task identity right inside the
-        // common resume method so NO caller can resume a stale/legacy dispute!
-        if pending.auto_task_id != Some(expected_auto_task_id) {
-            let reason = match pending.auto_task_id {
-                None => format!(
-                    "stale arbitration dispute: missing immutable originating Auto task identity (live task #{expected_auto_task_id}); fresh independent review is required"
-                ),
-                Some(origin) => format!(
-                    "stale arbitration dispute: originated in task #{origin} (live task #{expected_auto_task_id}); fresh independent review is required"
-                ),
-            };
-            return Some(AuditAdvisorReviewOutcome::Paused { reason });
-        }
-        let links = lock(&self.core.links).clone()?;
-        let persist_session_id = links
-            .recorder
-            .session_id()
-            .unwrap_or_else(|| links.session_id.get());
-        let (settings, generation) = {
-            let state = lock(&self.core.state);
-            (state.settings.clone(), state.session_generation)
-        };
-        let redactor = Redactor::for_catalog(&self.core.catalog, std::env::vars());
-        let note_core = Arc::clone(&self.core);
-        let note = move |text: String| note_core.notify(text);
-        let precondition = expected_dispute_json.map_or(
-            ArbitrationDisputePrecondition::FreshStandoff,
-            ArbitrationDisputePrecondition::ResumedDispute,
-        );
-        match self.core.run_arbitration(
-            &links,
-            &settings,
-            &pending.request,
-            &pending.last_record,
-            &pending.context,
-            &redactor,
-            &pending.decision,
-            pending.rounds,
-            pending.dispute_kind_hint,
-            &pending.standoff_brief_text,
-            pending.task,
-            &pending.session_id,
-            &persist_session_id,
-            generation,
-            precondition,
-            cancellation,
-            &note,
-        ) {
-            Ok((_standoff, Some(arb))) => {
-                // R6-12: Preserve distinct consultation_id vs arbitration_id and carry the
-                // immutable evidence bindings from the original disputed consultation.
-                let audit_id = pending.audit_id.or(pending.last_record.audit_id.clone());
-                let audit_stage = pending.audit_stage.or(pending.last_record.audit_stage);
-                let audit_revision = pending
-                    .audit_revision
-                    .or(pending.last_record.audit_revision);
-                let audit_content_hash = pending
-                    .audit_content_hash
-                    .or(pending.last_record.audit_content_hash.clone());
-                let hardening_resolution_digest = pending
-                    .hardening_resolution_digest
-                    .or(pending.last_record.hardening_resolution_digest.clone());
-                let implementation_digest = pending
-                    .implementation_digest
-                    .or(pending.last_record.implementation_digest.clone());
-                let auto_task_id = pending.auto_task_id.or(pending.last_record.auto_task_id);
-                let out = match arb.effect {
-                    ArbitrationEffect::ResolvedProceed { summary, .. } => {
-                        AuditAdvisorReviewOutcome::Approved {
-                            consultation_id: pending.last_record.id,
-                            arbitration_id: Some(arb.record.id),
-                            summary,
-                            advisor_identity: arb.record.target,
-                            timestamp_ms: arb.record.at,
-                            verdict: "arbitrated-proceed".to_owned(),
-                            review_purpose: pending.review_purpose,
-                            audit_id,
-                            audit_stage,
-                            audit_revision,
-                            audit_content_hash,
-                            hardening_resolution_digest,
-                            implementation_digest,
-                            auto_task_id,
-                            task: pending.task,
-                        }
-                    }
-                    ArbitrationEffect::ContinueWork {
-                        summary,
-                        corrective_actions,
-                        required_verification,
-                        ..
-                    } => {
-                        let mut parts = vec![summary.clone()];
-                        if !corrective_actions.is_empty() {
-                            parts.push(format!("Actions: {}", corrective_actions.join("; ")));
-                        }
-                        if !required_verification.is_empty() {
-                            parts.push(format!(
-                                "Verification required: {}",
-                                required_verification.join("; ")
-                            ));
-                        }
-                        let tool_hint = if pending.is_hardening {
-                            crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME
-                        } else {
-                            crate::auto_lifecycle::AUDIT_RESULT_TOOL_NAME
-                        };
-                        AuditAdvisorReviewOutcome::Revise {
-                            consultation_id: arb.record.id,
-                            prompt: format!(
-                                "Advisor gate: Replacement arbitrator (#{}) directed corrective work:\n{}\n\nComplete the required work and submit updated evidence via `{tool_hint}`.",
-                                arb.record.id,
-                                parts.join("\n")
-                            ),
-                            summary,
-                            auto_task_id,
-                        }
-                    }
-                    ArbitrationEffect::PauseForUser { reason } => {
-                        AuditAdvisorReviewOutcome::Paused { reason }
-                    }
-                };
-                Some(out)
-            }
-            Ok((Some(reason), None)) => Some(AuditAdvisorReviewOutcome::Paused { reason }),
-            Ok((None, None)) => None,
-            Err(failure) if failure.kind == FailureKind::Cancelled => {
-                Some(AuditAdvisorReviewOutcome::Paused {
-                    reason: failure.message,
-                })
-            }
-            Err(failure) => {
-                let arb_cfg = settings.arbitrator.clone();
-                let http_status = match failure.kind {
-                    FailureKind::RateLimited => Some(429),
-                    FailureKind::AuthExpired | FailureKind::NotAuthenticated => Some(401),
-                    _ => None,
-                };
-                Some(AuditAdvisorReviewOutcome::ArbitratorUnavailable {
-                    reason: format!(
-                        "Replacement arbitration failed ({}): {}",
-                        failure.kind.as_str(),
-                        failure.message
-                    ),
-                    provider: arb_cfg.provider,
-                    model: arb_cfg.model,
-                    failure_kind: failure.kind.as_str().to_owned(),
-                    http_status,
-                })
-            }
-        }
-    }
-
     /// Clears unavailable-advisor consultation cooldowns (e.g. when the user
     /// resumes, changes advisor settings, or switches profiles).
     pub fn clear_unavailable_cooldowns(&self) {
         lock(&self.core.state).unavailable_cooldowns.clear();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn seed_unavailable_cooldown_for_test(&self, key: &str, msg: &str) {
-        lock(&self.core.state).unavailable_cooldowns.insert(
-            key.to_owned(),
-            (crate::advisor::now_millis(), msg.to_owned()),
-        );
-    }
-
-    #[cfg(test)]
-    pub(crate) fn unavailable_cooldown_keys_for_test(&self) -> Vec<String> {
-        lock(&self.core.state)
-            .unavailable_cooldowns
-            .keys()
-            .cloned()
-            .collect()
-    }
-
-    /// Searches recorded advisor history for an existing bound Hardening
-    /// completion approval matching `(audit_id, hardening_cycle, content_hash)`
-    /// so valid approvals are reused without redundant consultations.
-    /// When `required_reviewer` is `Some(identity)`, rejects historical approvals
-    /// issued by a different model (e.g. before advisor failover; B10).
-    pub fn find_matching_hardening_approval(
-        &self,
-        audit_id: &str,
-        hardening_cycle: u32,
-        content_hash: &str,
-        required_reviewer: Option<&str>,
-    ) -> Option<crate::auto_lifecycle::AdvisorAuditApproval> {
-        let state = lock(&self.core.state);
-        state.history.iter().rev().find_map(|rec| {
-            if !rec.status.eq_ignore_ascii_case("proceed") {
-                return None;
-            }
-            if let Some(req) = required_reviewer
-                && !req.trim().is_empty()
-                && !rec.target.eq_ignore_ascii_case(req.trim())
-            {
-                return None;
-            }
-            if rec.review_purpose.as_deref() != Some("hardening-review") {
-                return None;
-            }
-            if rec.audit_id.as_deref() != Some(audit_id) {
-                return None;
-            }
-            if rec.audit_revision != Some(hardening_cycle.max(1)) {
-                return None;
-            }
-            if content_hash.trim().is_empty()
-                || rec.audit_content_hash.as_deref() != Some(content_hash)
-            {
-                return None;
-            }
-            Some(crate::auto_lifecycle::AdvisorAuditApproval {
-                audit_id: audit_id.to_owned(),
-                stage: 0,
-                result_revision: hardening_cycle.max(1),
-                content_hash: content_hash.to_owned(),
-                advisor_identity: rec.target.clone(),
-                consultation_id: rec.id,
-                review_purpose: "hardening-review".to_owned(),
-                verdict: rec.status.clone(),
-                timestamp_ms: rec.at,
-                outstanding_objections: Vec::new(),
-                hardening_resolution_digest: rec.hardening_resolution_digest.clone(),
-                implementation_digest: rec.implementation_digest.clone(),
-            })
-        })
-    }
-
-    /// Constructs a strictly bound [`crate::auto_lifecycle::AdvisorAuditApproval`]
-    /// from an actual recorded `consult_advisor` consultation (`cid`) during Hardening.
-    ///
-    /// B06/B10: NEVER retroactively assigns caller-supplied `audit_id`, `hardening_cycle`,
-    /// `content_hash`, or synthesized fallback hashes/purposes onto an unbound consultation!
-    /// Every required field (`audit_id`, `audit_revision`, `audit_content_hash`,
-    /// `review_purpose` starting with `"hardening-"`, `hardening_resolution_digest`, and
-    /// `implementation_digest` when present) MUST already have been stamped onto `rec` at
-    /// consultation time and MUST match the current requirements!
-    #[allow(clippy::too_many_arguments)]
-    pub fn build_hardening_approval_from_consultation(
-        &self,
-        cid: u64,
-        audit_id: &str,
-        hardening_cycle: u32,
-        content_hash: &str,
-        expected_resolution_digest: &str,
-        expected_impl_digest: Option<&str>,
-        expected_reviewer: Option<&str>,
-        expected_substitute: Option<&str>,
-        expected_arbitrator: Option<&str>,
-    ) -> Option<crate::auto_lifecycle::AdvisorAuditApproval> {
-        let state = lock(&self.core.state);
-        let rec = state.history.iter().rev().find(|r| r.id == cid)?;
-        let is_proceed = rec.status.eq_ignore_ascii_case("proceed");
-        let is_arbitrated = rec.status.eq_ignore_ascii_case("arbitrated-proceed");
-        if (!is_proceed && !is_arbitrated) || rec.origin != Origin::Primary {
-            return None;
-        }
-        let purpose = rec
-            .review_purpose
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| p.to_ascii_lowercase().starts_with("hardening-"))?;
-        if rec.target.trim().is_empty() {
-            return None;
-        }
-        if audit_id.trim().is_empty() || rec.audit_id.as_deref() != Some(audit_id) {
-            return None;
-        }
-        if rec.audit_revision != Some(hardening_cycle.max(1)) {
-            return None;
-        }
-        if content_hash.trim().is_empty() || rec.audit_content_hash.as_deref() != Some(content_hash)
-        {
-            return None;
-        }
-        if expected_resolution_digest.trim().is_empty()
-            || rec.hardening_resolution_digest.as_deref() != Some(expected_resolution_digest)
-        {
-            return None;
-        }
-        if let Some(req_impl) = expected_impl_digest
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && rec.implementation_digest.as_deref().map(str::trim) != Some(req_impl)
-        {
-            return None;
-        }
-        let target_matches = if is_arbitrated {
-            expected_arbitrator.is_some_and(|arb| {
-                !arb.trim().is_empty()
-                    && !arb.eq_ignore_ascii_case("off")
-                    && rec.target.eq_ignore_ascii_case(arb.trim())
-            })
-        } else {
-            let matches_primary = expected_reviewer.is_some_and(|req| {
-                !req.trim().is_empty()
-                    && !req.eq_ignore_ascii_case("off")
-                    && rec.target.eq_ignore_ascii_case(req.trim())
-            });
-            let matches_sub = expected_substitute.is_some_and(|sub| {
-                !sub.trim().is_empty()
-                    && !sub.eq_ignore_ascii_case("off")
-                    && rec.target.eq_ignore_ascii_case(sub.trim())
-            });
-            matches_primary || matches_sub
-        };
-        if !target_matches {
-            return None;
-        }
-        Some(crate::auto_lifecycle::AdvisorAuditApproval {
-            audit_id: rec.audit_id.clone()?,
-            stage: 0,
-            result_revision: rec.audit_revision?,
-            content_hash: rec.audit_content_hash.clone()?,
-            advisor_identity: rec.target.clone(),
-            consultation_id: rec.id,
-            review_purpose: purpose.to_owned(),
-            verdict: rec.status.clone(),
-            timestamp_ms: rec.at,
-            outstanding_objections: Vec::new(),
-            hardening_resolution_digest: rec.hardening_resolution_digest.clone(),
-            implementation_digest: rec.implementation_digest.clone(),
-        })
     }
 
     /// Returns true if any mandatory advisor obligation (open objection, standoff,
@@ -3645,769 +2752,9 @@ impl AdvisorRuntime {
         snap.standoff || snap.paused.is_some()
     }
 
-    /// Inspects recorded consultations for an existing **strictly bound** audit
-    /// `proceed` (or `arbitrated-proceed` by the effective arbitrator) verdict
-    /// matching this exact `(audit_id, stage, revision_number, non-empty content_hash,
-    /// review_purpose)` and required reviewer identity (B10).
-    ///
-    /// Unbound consultations lacking structured audit binding are NEVER reconstructed
-    /// into synthetic approvals via heuristic text matching!
-    pub fn find_matching_audit_approval(
-        &self,
-        audit: &crate::auto_lifecycle::AuditResultRecord,
-        audit_started_at_ms: i64,
-        review_purpose: &str,
-        required_reviewer: Option<&str>,
-    ) -> Option<crate::auto_lifecycle::AdvisorAuditApproval> {
-        let state = lock(&self.core.state);
-        let snap = state.tracker.snapshot();
-        if snap.paused.is_some() || snap.standoff || snap.objection.is_some() {
-            return None;
-        }
-        let target_hash = audit.effective_content_hash();
-        if target_hash.trim().is_empty()
-            || audit.audit_id.trim().is_empty()
-            || audit.revision_number == 0
-        {
-            return None;
-        }
-        let effective_arb = if state.settings.arbitrator.enabled
-            && state.settings.arbitrator.target().is_configured()
-        {
-            Some(state.settings.arbitrator.target().reference())
-        } else {
-            None
-        };
-
-        for rec in state.history.iter().rev() {
-            if audit_started_at_ms > 0 && rec.at < audit_started_at_ms {
-                break;
-            }
-            if audit.revision_number > 1
-                && audit.submitted_at_ms > 0
-                && rec.at < audit.submitted_at_ms
-            {
-                break;
-            }
-            // B10: Require exact structured binding across audit_id, stage, revision,
-            // non-empty content_hash, AND review_purpose. Unbound history is NEVER accepted!
-            let explicitly_bound = rec.audit_id.as_deref() == Some(audit.audit_id.as_str())
-                && rec.audit_stage == Some(audit.stage)
-                && rec.audit_revision == Some(audit.revision_number)
-                && rec.audit_content_hash.as_deref() == Some(target_hash.as_str())
-                && rec
-                    .review_purpose
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(review_purpose));
-            if !explicitly_bound {
-                continue;
-            }
-            let is_arbitrated = rec.status.eq_ignore_ascii_case("arbitrated-proceed");
-            let is_proceed = rec.status.eq_ignore_ascii_case("proceed");
-            if !is_proceed && !is_arbitrated {
-                // Most recent bound verdict for this exact revision was `revise` or `escalate`.
-                return None;
-            }
-            if is_arbitrated {
-                let Some(arb_ref) = effective_arb.as_deref() else {
-                    continue;
-                };
-                if !rec.target.eq_ignore_ascii_case(arb_ref) {
-                    continue;
-                }
-            } else if let Some(req) = required_reviewer
-                && !req.trim().is_empty()
-                && !rec.target.eq_ignore_ascii_case(req.trim())
-            {
-                continue;
-            }
-            return Some(crate::auto_lifecycle::AdvisorAuditApproval {
-                audit_id: audit.audit_id.clone(),
-                stage: audit.stage,
-                result_revision: audit.revision_number,
-                content_hash: target_hash,
-                advisor_identity: rec.target.clone(),
-                consultation_id: rec.id,
-                review_purpose: rec
-                    .review_purpose
-                    .clone()
-                    .unwrap_or_else(|| review_purpose.to_owned()),
-                verdict: rec.status.clone(),
-                timestamp_ms: rec.at,
-                outstanding_objections: Vec::new(),
-                hardening_resolution_digest: rec.hardening_resolution_digest.clone(),
-                implementation_digest: rec.implementation_digest.clone(),
-            });
-        }
-        None
-    }
-
     /// Total completed advisor consultations in this session.
     pub fn consultation_count(&self) -> u32 {
         lock(&self.core.state).totals.consultations
-    }
-
-    /// Executes mandatory independent advisor review of a validated structured
-    /// audit result BEFORE advancing Stage 1 -> Stage 2 or exiting Stage 2.
-    pub fn review_audit_phase(
-        &self,
-        audit: &crate::auto_lifecycle::AuditResultRecord,
-        stage_narrative: &str,
-        cancellation: &agent::CancellationToken,
-    ) -> AuditAdvisorReviewOutcome {
-        let purpose = if audit.stage == 1 {
-            "audit-stage-1-review"
-        } else {
-            "audit-stage-2-review"
-        };
-        self.review_audit_phase_with_purpose(audit, stage_narrative, purpose, cancellation)
-    }
-
-    /// Executes mandatory independent advisor review of a validated structured
-    /// audit result with an explicit `review_purpose` bound directly onto the
-    /// persisted consultation record.
-    pub fn review_audit_phase_with_purpose(
-        &self,
-        audit: &crate::auto_lifecycle::AuditResultRecord,
-        stage_narrative: &str,
-        review_purpose: &str,
-        cancellation: &agent::CancellationToken,
-    ) -> AuditAdvisorReviewOutcome {
-        let audit_json =
-            serde_json::to_string_pretty(audit).unwrap_or_else(|_| audit.compact_summary());
-        let excerpt: String = stage_narrative.trim().chars().take(4_000).collect();
-        let prior_reqs = if audit.outstanding_review_requirements.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "\n\nPrior advisor review requirements addressed in revision #{}:\n- {}",
-                audit.revision_number,
-                audit.outstanding_review_requirements.join("\n- ")
-            )
-        };
-        let proposed = if excerpt.is_empty() {
-            format!(
-                "Structured audit result (revision #{}):\n{audit_json}{prior_reqs}",
-                audit.revision_number
-            )
-        } else {
-            format!(
-                "Structured audit result (revision #{}):\n{audit_json}{prior_reqs}\n\nLatest audit report narrative:\n{excerpt}",
-                audit.revision_number
-            )
-        };
-
-        // Populate `request.files` from concrete audited files so the advisor
-        // can verify findings against real workspace source excerpts.
-        let mut files = Vec::new();
-        let mut seen_files = BTreeSet::new();
-        let mut try_add_file = |candidate: &str| {
-            if files.len() >= FILES_READ {
-                return;
-            }
-            let cleaned = candidate
-                .trim()
-                .split(':')
-                .next()
-                .unwrap_or("")
-                .trim_matches(['`', '"', '\'']);
-            if cleaned.is_empty()
-                || cleaned.contains(' ')
-                || cleaned.starts_with('/')
-                || cleaned.contains("..")
-                || !seen_files.insert(cleaned.to_owned())
-            {
-                return;
-            }
-            if let Some(ref ws) = self.core.workspace
-                && ws.resolve_existing(cleaned).is_ok()
-            {
-                files.push(cleaned.to_owned());
-            }
-        };
-        for scope_item in &audit.scope_reviewed {
-            try_add_file(scope_item);
-        }
-        for f in &audit.confirmed_findings {
-            for comp in &f.affected_components {
-                try_add_file(comp);
-            }
-        }
-
-        let revision_note = if audit.revision_number > 1 {
-            format!(" (revised submission #{})", audit.revision_number)
-        } else {
-            String::new()
-        };
-        let stage_next_desc = if audit.stage == 1 && review_purpose == "audit-stage-1-review" {
-            "advance deterministically to Stage 2 reconciliation"
-        } else {
-            "enter Hardening (when blocking findings exist) or resume development (when clean)"
-        };
-        let request = Request {
-            category: Some(Category::CodeReview),
-            reason: format!(
-                "Mandatory read-only Independent Audit Stage {} review{} of audit `{}` (rev #{}, status={}, confirmedFindings={}, blockingFindings={}, purpose={}).",
-                audit.stage,
-                revision_note,
-                audit.audit_id,
-                audit.revision_number.max(1),
-                audit.status.as_str(),
-                audit.confirmed_findings.len(),
-                audit.open_blocking_count(),
-                review_purpose
-            ),
-            objective: format!(
-                "Review Independent Audit `{}` Stage {} (revision #{}, hash {}) for evidence quality, justified severity/blocking classifications, adequate scope coverage, appropriate corrective plan, identified verification requirements, and separation of strategic roadmap work from immediate defects. IMPORTANT: Independent Audit is READ-ONLY — a `proceed` verdict approves the audit report so GoshCoder can {stage_next_desc}. Audit approval does NOT require identified defects to already be fixed during the audit phase.",
-                audit.audit_id,
-                audit.stage,
-                audit.revision_number.max(1),
-                audit.effective_content_hash()
-            ),
-            proposed_approach: proposed,
-            files,
-            questions: vec![
-                "Are findings sufficiently supported by concrete evidence, are severity and blocking classifications justified, and is strategic roadmap work separated from immediate defects?".to_owned(),
-                format!("Is the audit scope adequately covered with an appropriate corrective plan and required verification identified so GoshCoder can {stage_next_desc}, or must the auditor revise the audit artifact first?"),
-            ],
-            ..Request::default()
-        };
-        let binding = AuditReviewBinding {
-            audit_id: Some(audit.audit_id.clone()),
-            audit_stage: Some(audit.stage),
-            audit_revision: Some(audit.revision_number),
-            audit_content_hash: Some(audit.effective_content_hash()),
-            review_purpose: Some(review_purpose.to_owned()),
-            hardening_resolution_digest: None,
-        };
-        match self.core.consult_with_binding(
-            request,
-            Origin::Primary,
-            cancellation,
-            &|_| {},
-            Some(binding),
-        ) {
-            Ok(consulted) => {
-                self.core.apply_prompt(false);
-                let budget = lock(&self.core.state).settings.max_response_tokens;
-                let advice = advisor::parse_advice(&consulted.record.advice);
-                let full_feedback = advice.for_primary(budget);
-                let compact_preview = advisor::clip_middle(&consulted.record.summary, 220);
-                self.core.notify(format!(
-                    "Audit review #{} (stage {}, rev {}, {}) → {}: {} [full response: /advisor history {}]",
-                    consulted.record.id,
-                    audit.stage,
-                    audit.revision_number,
-                    consulted.record.target,
-                    consulted.record.status,
-                    compact_preview,
-                    consulted.record.id
-                ));
-
-                // Handle independent arbitration outcomes explicitly so review
-                // cycles stay strictly bounded and never bypass arbitration!
-                if let Some(arb) = consulted.arbitration {
-                    return match arb.effect {
-                        ArbitrationEffect::ResolvedProceed { summary, .. } => {
-                            AuditAdvisorReviewOutcome::Approved {
-                                consultation_id: consulted.record.id,
-                                arbitration_id: Some(arb.record.id),
-                                summary: format!(
-                                    "Approved via independent arbitration #{} ({}): {summary}",
-                                    arb.record.id, arb.record.outcome
-                                ),
-                                advisor_identity: arb.record.target.clone(),
-                                timestamp_ms: arb.record.at,
-                                verdict: "arbitrated-proceed".to_owned(),
-                                review_purpose: review_purpose.to_owned(),
-                                audit_id: consulted.record.audit_id.clone(),
-                                audit_stage: consulted.record.audit_stage,
-                                audit_revision: consulted.record.audit_revision,
-                                audit_content_hash: consulted.record.audit_content_hash.clone(),
-                                hardening_resolution_digest: consulted
-                                    .record
-                                    .hardening_resolution_digest
-                                    .clone(),
-                                implementation_digest: consulted
-                                    .record
-                                    .implementation_digest
-                                    .clone(),
-                                auto_task_id: consulted.record.auto_task_id,
-                                task: consulted.record.task,
-                            }
-                        }
-                        ArbitrationEffect::ContinueWork {
-                            summary,
-                            corrective_actions,
-                            required_verification,
-                            ..
-                        } => {
-                            let mut body = format!(
-                                "Advisor gate: Mandatory audit review (#{}, stage {}, revision #{}) reached deadlock and independent arbitrator #{} ({}) directed revisions:\n{}\n",
-                                consulted.record.id,
-                                audit.stage,
-                                audit.revision_number,
-                                arb.record.id,
-                                arb.record.target,
-                                summary
-                            );
-                            if !arb.record.reasoning.is_empty() {
-                                body.push_str(&format!(
-                                    "\nArbitrator reasoning:\n{}\n",
-                                    advisor::clip_middle(&arb.record.reasoning, 2_000)
-                                ));
-                            }
-                            if !corrective_actions.is_empty() {
-                                body.push_str("\nRequired corrective actions:\n");
-                                for a in &corrective_actions {
-                                    body.push_str(&format!("- {a}\n"));
-                                }
-                            }
-                            if !required_verification.is_empty() {
-                                body.push_str("\nRequired verification:\n");
-                                for v in &required_verification {
-                                    body.push_str(&format!("- {v}\n"));
-                                }
-                            }
-                            body.push_str(&format!(
-                                "\nAddress these specific items and submit an updated structured audit result via `submit_audit_result` (or a ```{} JSON block).",
-                                crate::auto_lifecycle::AUDIT_RESULT_FENCE
-                            ));
-                            AuditAdvisorReviewOutcome::Revise {
-                                consultation_id: consulted.record.id,
-                                prompt: body,
-                                summary,
-                                auto_task_id: consulted.record.auto_task_id,
-                            }
-                        }
-                        ArbitrationEffect::PauseForUser { reason } => {
-                            AuditAdvisorReviewOutcome::Paused { reason }
-                        }
-                    };
-                }
-
-                if let Some(arb_fail) = consulted.arbitration_failure {
-                    let (prov, mdl) = arb_fail
-                        .target
-                        .split_once('/')
-                        .map(|(p, m)| (p.to_owned(), m.to_owned()))
-                        .unwrap_or_else(|| {
-                            let s = lock(&self.core.state).settings.arbitrator.clone();
-                            (s.provider, s.model)
-                        });
-                    let http_status = match arb_fail.failure.as_str() {
-                        "rate-limited" => Some(429),
-                        "auth-expired" | "not-authenticated" => Some(401),
-                        _ => None,
-                    };
-                    return AuditAdvisorReviewOutcome::ArbitratorUnavailable {
-                        reason: format!(
-                            "Audit arbitration failed ({}): {}",
-                            arb_fail.failure, arb_fail.message
-                        ),
-                        provider: prov,
-                        model: mdl,
-                        failure_kind: arb_fail.failure,
-                        http_status,
-                    };
-                }
-
-                if let Some(standoff) = consulted.standoff {
-                    return AuditAdvisorReviewOutcome::Paused {
-                        reason: format!(
-                            "Audit advisor review (#{}, stage {}, rev {}) reached bounded revision limit without resolution: {}",
-                            consulted.record.id,
-                            audit.stage,
-                            audit.revision_number,
-                            advisor::clip_middle(&standoff, 400)
-                        ),
-                    };
-                }
-
-                match consulted.record.status.trim().to_ascii_lowercase().as_str() {
-                    "proceed" => AuditAdvisorReviewOutcome::Approved {
-                        consultation_id: consulted.record.id,
-                        arbitration_id: None,
-                        summary: consulted.record.summary,
-                        advisor_identity: consulted.record.target,
-                        timestamp_ms: consulted.record.at,
-                        verdict: "proceed".to_owned(),
-                        review_purpose: review_purpose.to_owned(),
-                        audit_id: consulted.record.audit_id,
-                        audit_stage: consulted.record.audit_stage,
-                        audit_revision: consulted.record.audit_revision,
-                        audit_content_hash: consulted.record.audit_content_hash,
-                        hardening_resolution_digest: consulted.record.hardening_resolution_digest,
-                        implementation_digest: consulted.record.implementation_digest,
-                        auto_task_id: consulted.record.auto_task_id,
-                        task: consulted.record.task,
-                    },
-                    "revise" => {
-                        let prompt = format!(
-                            "Advisor gate: Mandatory audit-phase advisor review (#{}, stage {}, submission revision #{}, advisor `{}`) returned `revise`.\n\n\
-                             === Complete Actionable Advisor Feedback (#{}) ===\n\
-                             {}\n\
-                             === End Advisor Feedback (#{}) ===\n\n\
-                             Address EVERY actionable objection and evidence requirement above (full record also saved in session history under `/advisor history {}`). Do NOT call `consult_advisor` merely to re-fetch this feedback. Submit an updated structured audit result via `submit_audit_result` (or a ```{} JSON block).",
-                            consulted.record.id,
-                            audit.stage,
-                            audit.revision_number,
-                            consulted.record.target,
-                            consulted.record.id,
-                            full_feedback,
-                            consulted.record.id,
-                            consulted.record.id,
-                            crate::auto_lifecycle::AUDIT_RESULT_FENCE
-                        );
-                        AuditAdvisorReviewOutcome::Revise {
-                            consultation_id: consulted.record.id,
-                            prompt,
-                            summary: consulted.record.summary,
-                            auto_task_id: consulted.record.auto_task_id,
-                        }
-                    }
-                    "escalate" => AuditAdvisorReviewOutcome::Paused {
-                        reason: format!(
-                            "Audit-phase advisor review (#{}) escalated to user:\n{}",
-                            consulted.record.id, full_feedback
-                        ),
-                    },
-                    _ => AuditAdvisorReviewOutcome::Paused {
-                        reason: format!(
-                            "Audit-phase advisor review (#{}) returned unclear verdict ({:?}): {}",
-                            consulted.record.id, consulted.record.status, consulted.record.summary
-                        ),
-                    },
-                }
-            }
-            Err(refused) => {
-                let reason = format!(
-                    "Mandatory audit-phase advisor review failed ({}): {}",
-                    refused.failure.kind.as_str(),
-                    refused.failure.message
-                );
-                if matches!(
-                    refused.failure.kind,
-                    FailureKind::RateLimited
-                        | FailureKind::Provider
-                        | FailureKind::Network
-                        | FailureKind::Timeout
-                        | FailureKind::AuthExpired
-                        | FailureKind::NotAuthenticated
-                        | FailureKind::AuthMismatch
-                        | FailureKind::UnknownModel
-                        | FailureKind::Unsupported
-                ) {
-                    let s = lock(&self.core.state).settings.clone();
-                    let (eff_prov, eff_mod) = refused
-                        .target
-                        .as_deref()
-                        .and_then(|t| t.split_once('/'))
-                        .map(|(p, m)| (p.to_owned(), m.to_owned()))
-                        .unwrap_or((s.provider, s.model));
-                    let http_status = match refused.failure.kind {
-                        FailureKind::RateLimited => Some(429),
-                        FailureKind::AuthExpired | FailureKind::NotAuthenticated => Some(401),
-                        _ => None,
-                    };
-                    AuditAdvisorReviewOutcome::ProviderUnavailable {
-                        reason,
-                        provider: eff_prov,
-                        model: eff_mod,
-                        failure_kind: refused.failure.kind.as_str().to_owned(),
-                        http_status,
-                    }
-                } else {
-                    AuditAdvisorReviewOutcome::Paused { reason }
-                }
-            }
-        }
-    }
-
-    /// Executes mandatory independent advisor review of verified hardening
-    /// completion before returning from `Hardening` to sustained development.
-    pub fn review_hardening_phase(
-        &self,
-        state: &crate::auto_lifecycle::PersistedAutoState,
-        latest_narrative: &str,
-        cancellation: &agent::CancellationToken,
-    ) -> AuditAdvisorReviewOutcome {
-        let audit_id = state
-            .active_audit
-            .as_ref()
-            .map(|a| a.audit_id.clone())
-            .filter(|id| !id.is_empty())
-            .unwrap_or_else(|| {
-                format!("hardening-cycle-{}", state.hardening_cycles_in_task.max(1))
-            });
-        let resolved_lines: Vec<String> = state
-            .audit_findings
-            .iter()
-            .filter(|f| f.blocking)
-            .take(20)
-            .map(|f| {
-                format!(
-                    "- [{}] ({}, resolved={}) {}: {}",
-                    f.finding_id, f.severity, f.resolved, f.summary, f.evidence
-                )
-            })
-            .collect();
-        let resolved_non_blocking_lines: Vec<String> = state
-            .audit_findings
-            .iter()
-            .filter(|f| !f.blocking && f.resolved)
-            .take(10)
-            .map(|f| {
-                format!(
-                    "- [{}] ({}, non-blocking, resolved=true) {}: {}",
-                    f.finding_id, f.severity, f.summary, f.evidence
-                )
-            })
-            .collect();
-        let non_blocking_section = if resolved_non_blocking_lines.is_empty() {
-            String::new()
-        } else {
-            format!(
-                "\nAlso resolved non-blocking findings:\n{}",
-                resolved_non_blocking_lines.join("\n")
-            )
-        };
-        let excerpt: String = latest_narrative.trim().chars().take(4_000).collect();
-        let proposed = format!(
-            "Hardening resolution summary for audit `{audit_id}` (cycle #{}):\n\
-             Open blocking findings: {}\n\
-             Resolved blocking findings:\n{}{non_blocking_section}\n\n\
-             Latest executor summary:\n{excerpt}",
-            state.hardening_cycles_in_task.max(1),
-            state.open_blocking_findings_count(),
-            if resolved_lines.is_empty() {
-                "- (none)".to_owned()
-            } else {
-                resolved_lines.join("\n")
-            }
-        );
-        let request = Request {
-            category: Some(Category::FinalVerification),
-            reason: format!(
-                "Mandatory read-only Hardening completion review for audit `{audit_id}` (openBlockingFindings={}) before returning to sustained development.",
-                state.open_blocking_findings_count()
-            ),
-            objective: format!(
-                "Verify that all blocking audit findings for `{audit_id}` have been properly fixed with fresh passing verification evidence and no regressions so GoshCoder may safely return to sustained development."
-            ),
-            proposed_approach: proposed,
-            questions: vec![
-                "Do the fixes and verification evidence adequately resolve all blocking audit findings without regressions so GoshCoder can exit Hardening and resume sustained development?".to_owned(),
-            ],
-            ..Request::default()
-        };
-        let binding = AuditReviewBinding {
-            audit_id: Some(audit_id),
-            audit_stage: Some(2),
-            audit_revision: Some(state.hardening_cycles_in_task.max(1)),
-            audit_content_hash: state
-                .active_audit
-                .as_ref()
-                .map(|a| a.effective_content_hash()),
-            review_purpose: Some("hardening-review".to_owned()),
-            hardening_resolution_digest: Some(
-                crate::auto_lifecycle::compute_hardening_resolution_digest(state),
-            ),
-        };
-        match self.core.consult_with_binding(
-            request,
-            Origin::Primary,
-            cancellation,
-            &|_| {},
-            Some(binding),
-        ) {
-            Ok(consulted) => {
-                self.core.apply_prompt(false);
-                let budget = lock(&self.core.state).settings.max_response_tokens;
-                let advice = advisor::parse_advice(&consulted.record.advice);
-                let full_feedback = advice.for_primary(budget);
-                let compact_preview = advisor::clip_middle(&consulted.record.summary, 220);
-                self.core.notify(format!(
-                    "Hardening review #{} ({}) → {}: {} [full response: /advisor history {}]",
-                    consulted.record.id,
-                    consulted.record.target,
-                    consulted.record.status,
-                    compact_preview,
-                    consulted.record.id
-                ));
-                if let Some(arb) = consulted.arbitration {
-                    return match arb.effect {
-                        ArbitrationEffect::ResolvedProceed { summary, .. } => {
-                            AuditAdvisorReviewOutcome::Approved {
-                                consultation_id: consulted.record.id,
-                                arbitration_id: Some(arb.record.id),
-                                summary: format!(
-                                    "Hardening approved via independent arbitration #{} ({}): {summary}",
-                                    arb.record.id, arb.record.outcome
-                                ),
-                                advisor_identity: arb.record.target,
-                                timestamp_ms: arb.record.at,
-                                verdict: "arbitrated-proceed".to_owned(),
-                                review_purpose: "hardening-review".to_owned(),
-                                audit_id: consulted.record.audit_id.clone(),
-                                audit_stage: consulted.record.audit_stage,
-                                audit_revision: consulted.record.audit_revision,
-                                audit_content_hash: consulted.record.audit_content_hash.clone(),
-                                hardening_resolution_digest: consulted
-                                    .record
-                                    .hardening_resolution_digest
-                                    .clone(),
-                                implementation_digest: consulted
-                                    .record
-                                    .implementation_digest
-                                    .clone(),
-                                auto_task_id: consulted.record.auto_task_id,
-                                task: consulted.record.task,
-                            }
-                        }
-                        ArbitrationEffect::ContinueWork { summary, .. } => {
-                            AuditAdvisorReviewOutcome::Revise {
-                                consultation_id: consulted.record.id,
-                                prompt: format!(
-                                    "Advisor gate: Hardening review (#{}) arbitrated with required corrective work:\n{summary}\n\nComplete the required fixes/verification and submit updated resolution via `{}` (or a fenced `goshcoder-hardening-resolution-v1` JSON block if that tool is not exposed).",
-                                    consulted.record.id,
-                                    crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME
-                                ),
-                                summary,
-                                auto_task_id: consulted.record.auto_task_id,
-                            }
-                        }
-                        ArbitrationEffect::PauseForUser { reason } => {
-                            AuditAdvisorReviewOutcome::Paused { reason }
-                        }
-                    };
-                }
-                if let Some(arb_fail) = consulted.arbitration_failure {
-                    let (prov, mdl) = arb_fail
-                        .target
-                        .split_once('/')
-                        .map(|(p, m)| (p.to_owned(), m.to_owned()))
-                        .unwrap_or_else(|| {
-                            let s = lock(&self.core.state).settings.arbitrator.clone();
-                            (s.provider, s.model)
-                        });
-                    let http_status = match arb_fail.failure.as_str() {
-                        "rate-limited" => Some(429),
-                        "auth-expired" | "not-authenticated" => Some(401),
-                        _ => None,
-                    };
-                    return AuditAdvisorReviewOutcome::ArbitratorUnavailable {
-                        reason: format!(
-                            "Hardening arbitration failed ({}): {}",
-                            arb_fail.failure, arb_fail.message
-                        ),
-                        provider: prov,
-                        model: mdl,
-                        failure_kind: arb_fail.failure,
-                        http_status,
-                    };
-                }
-                if let Some(standoff) = consulted.standoff {
-                    return AuditAdvisorReviewOutcome::Paused {
-                        reason: format!(
-                            "Hardening advisor review (#{}) reached revision limit without resolution: {}",
-                            consulted.record.id,
-                            advisor::clip_middle(&standoff, 400)
-                        ),
-                    };
-                }
-                match consulted.record.status.trim().to_ascii_lowercase().as_str() {
-                    "proceed" => AuditAdvisorReviewOutcome::Approved {
-                        consultation_id: consulted.record.id,
-                        arbitration_id: None,
-                        summary: consulted.record.summary,
-                        advisor_identity: consulted.record.target,
-                        timestamp_ms: consulted.record.at,
-                        verdict: "proceed".to_owned(),
-                        review_purpose: "hardening-review".to_owned(),
-                        audit_id: consulted.record.audit_id,
-                        audit_stage: consulted.record.audit_stage,
-                        audit_revision: consulted.record.audit_revision,
-                        audit_content_hash: consulted.record.audit_content_hash,
-                        hardening_resolution_digest: consulted.record.hardening_resolution_digest,
-                        implementation_digest: consulted.record.implementation_digest,
-                        auto_task_id: consulted.record.auto_task_id,
-                        task: consulted.record.task,
-                    },
-                    "revise" => AuditAdvisorReviewOutcome::Revise {
-                        consultation_id: consulted.record.id,
-                        prompt: format!(
-                            "Advisor gate: Mandatory hardening completion review (#{}, advisor `{}`) returned `revise`.\n\n\
-                             === Complete Actionable Advisor Feedback (#{}) ===\n\
-                             {}\n\
-                             === End Advisor Feedback (#{}) ===\n\n\
-                             Address EVERY actionable item above, re-run verification checks, and record updated resolution via `{}` (or a fenced `goshcoder-hardening-resolution-v1` JSON block if that tool is not exposed).",
-                            consulted.record.id,
-                            consulted.record.target,
-                            consulted.record.id,
-                            full_feedback,
-                            consulted.record.id,
-                            crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME
-                        ),
-                        summary: consulted.record.summary,
-                        auto_task_id: consulted.record.auto_task_id,
-                    },
-                    "escalate" => AuditAdvisorReviewOutcome::Paused {
-                        reason: format!(
-                            "Hardening advisor review (#{}) escalated to user:\n{}",
-                            consulted.record.id, full_feedback
-                        ),
-                    },
-                    _ => AuditAdvisorReviewOutcome::Paused {
-                        reason: format!(
-                            "Hardening advisor review (#{}) returned unclear verdict ({:?}): {}",
-                            consulted.record.id, consulted.record.status, consulted.record.summary
-                        ),
-                    },
-                }
-            }
-            Err(refused) => {
-                let reason = format!(
-                    "Mandatory hardening advisor review failed ({}): {}",
-                    refused.failure.kind.as_str(),
-                    refused.failure.message
-                );
-                if matches!(
-                    refused.failure.kind,
-                    FailureKind::RateLimited
-                        | FailureKind::Provider
-                        | FailureKind::Network
-                        | FailureKind::Timeout
-                        | FailureKind::AuthExpired
-                        | FailureKind::NotAuthenticated
-                        | FailureKind::AuthMismatch
-                        | FailureKind::UnknownModel
-                        | FailureKind::Unsupported
-                ) {
-                    let s = lock(&self.core.state).settings.clone();
-                    let (eff_prov, eff_mod) = refused
-                        .target
-                        .as_deref()
-                        .and_then(|t| t.split_once('/'))
-                        .map(|(p, m)| (p.to_owned(), m.to_owned()))
-                        .unwrap_or((s.provider, s.model));
-                    let http_status = match refused.failure.kind {
-                        FailureKind::RateLimited => Some(429),
-                        FailureKind::AuthExpired | FailureKind::NotAuthenticated => Some(401),
-                        _ => None,
-                    };
-                    AuditAdvisorReviewOutcome::ProviderUnavailable {
-                        reason,
-                        provider: eff_prov,
-                        model: eff_mod,
-                        failure_kind: refused.failure.kind.as_str().to_owned(),
-                        http_status,
-                    }
-                } else {
-                    AuditAdvisorReviewOutcome::Paused { reason }
-                }
-            }
-        }
     }
 
     /// Whether at least one fresh, reliable, passing verifying check has been
@@ -4613,297 +2960,9 @@ impl AdvisorRuntime {
         }
     }
 
-    /// Captures machine-recorded advisor & arbitrator state for Auto Mode
-    /// structured handovers (never editable by the summarizer LLM).
-    pub fn authoritative_snapshot(&self) -> crate::summarizer::AuthoritativeAdvisor {
-        let state = lock(&self.core.state);
-        let snap = state.tracker.snapshot();
-        let mut unresolved_objections = Vec::new();
-        if let Some(obj) = snap.objection.as_ref() {
-            unresolved_objections.push(format!("[{}] {}", obj.status.as_str(), obj.summary.trim()));
-        }
-        let arbitration_decisions = state
-            .arbitrations
-            .iter()
-            .rev()
-            .take(5)
-            .map(|rec| format!("#{} ({}): {}", rec.id, rec.outcome, rec.summary))
-            .collect();
-        crate::summarizer::AuthoritativeAdvisor {
-            consultations_task: snap.task_requests,
-            consultations_session: snap.session_requests,
-            unresolved_objections,
-            standoff: snap.standoff,
-            arbitrations_task: snap.arbitrations_task,
-            arbitrations_session: snap.arbitrations_session,
-            arbitration_decisions,
-        }
-    }
-
-    /// R37-P0-05: Catalog-free hardening gate probe returning
-    /// `(has_failed_checks, background_pending, unresolved_objections_or_standoff, review_pending, paused)`
-    /// safe to call immediately prior to Stage 7 commit without triggering external callbacks.
-    pub fn hardening_gate_signals(&self) -> (bool, bool, bool, bool, bool) {
-        let state = lock(&self.core.state);
-        let snap = state.tracker.snapshot();
-        let has_failed = state.tracker.has_failed_checks();
-        let bg_pending = state.tracker.background_pending();
-        let unresolved = snap.objection.is_some() || snap.standoff || state.standoff.is_some();
-        let review_pending = snap.final_review_due;
-        let paused = snap.paused.is_some();
-        (has_failed, bg_pending, unresolved, review_pending, paused)
-    }
-
-    /// R38-P0-07 + R39-P0-12: Complete catalog-free hardening gate observation capturing positive
-    /// check freshness, staleness, failed checks, hardening-scoped background verification jobs
-    /// (bound to the current hardening phase, session(s), exit code 0, and timestamp floor),
-    /// unresolved objections/standoff, pending final review, and advisor pause state — shared
-    /// identically across initial acceptance, live Stage 7 revalidation, and crash recovery!
-    pub fn hardening_gate_observation_for_hardening(
-        &self,
-        bg_jobs: &[crate::background::BackgroundJobRecord],
-        is_crash_recovery: bool,
-        expected_session_ids: &[&str],
-        min_hardening_started_at_ms: i64,
-    ) -> crate::auto_lifecycle::LiveHardeningGateObservation {
-        let (
-            has_fresh_fg,
-            checks_stale,
-            has_failed,
-            bg_pending,
-            unresolved,
-            review_pending,
-            paused,
-        ) = {
-            let state = lock(&self.core.state);
-            let snap = state.tracker.snapshot();
-            let (confirmed, _) = state.tracker.check_split();
-            let has_failed = state.tracker.has_failed_checks();
-            let bg_pending = state.tracker.background_pending();
-            let has_fresh_fg =
-                !confirmed.is_empty() && !has_failed && !bg_pending && !snap.checks_stale;
-            let unresolved = snap.objection.is_some()
-                || snap.standoff
-                || state.standoff.is_some()
-                || state.corrupt_restored_entries;
-            let review_pending = snap.final_review_due;
-            let paused = snap.paused.is_some() || state.corrupt_restored_entries;
-            (
-                has_fresh_fg,
-                snap.checks_stale,
-                has_failed,
-                bg_pending,
-                unresolved,
-                review_pending,
-                paused,
-            )
-        };
-        let mut obs =
-            crate::auto_lifecycle::LiveHardeningGateObservation::from_persisted_background_jobs_for_hardening(
-                bg_jobs,
-                expected_session_ids,
-                min_hardening_started_at_ms,
-                has_fresh_fg,
-                is_crash_recovery,
-            );
-        if bg_pending {
-            obs.active_background_jobs = obs.active_background_jobs.max(1);
-        }
-        obs.checks_stale = checks_stale;
-        obs.has_failed_checks = has_failed;
-        if has_failed {
-            obs.has_failed_or_unconfirmed_verification_jobs = true;
-        }
-        obs.has_fresh_passing_checks = has_fresh_fg
-            || (obs.has_fresh_passing_checks
-                && !checks_stale
-                && !has_failed
-                && obs.active_background_jobs == 0
-                && !obs.has_failed_or_unconfirmed_verification_jobs);
-        obs.advisor_has_unresolved_objections = unresolved;
-        obs.advisor_review_pending = review_pending;
-        obs.advisor_paused = paused;
-        obs
-    }
-
-    /// Backwards-compatible helper delegating to [`Self::hardening_gate_observation_for_hardening`].
-    pub fn hardening_gate_observation_with_background(
-        &self,
-        bg_jobs: &[crate::background::BackgroundJobRecord],
-        is_crash_recovery: bool,
-    ) -> crate::auto_lifecycle::LiveHardeningGateObservation {
-        self.hardening_gate_observation_for_hardening(bg_jobs, is_crash_recovery, &[], 0)
-    }
-
-    /// R39-P0-11: Read-only inspection of persisted advisor custom entries in a destination
-    /// session JSONL file during crash recovery so an unattached or source-attached process
-    /// NEVER omits unresolved destination advisor objections, standoffs, or pauses!
-    /// Returns `Ok((has_unresolved_objection_or_standoff, advisor_paused))`, failing closed
-    /// on unreadable, missing, repaired, or line-skipped destination files.
-    pub fn inspect_session_file_advisor_gate_signals(
-        session_path: &Path,
-    ) -> Result<(bool, bool), String> {
-        let store_dir = session_path.parent().unwrap_or_else(|| Path::new("."));
-        let (writer, report) = crate::sessionlog::Store::new(store_dir)
-            .open(session_path)
-            .map_err(|e| {
-                format!(
-                    "failed opening destination session `{}` to inspect advisor state: {e}",
-                    session_path.display()
-                )
-            })?;
-        if report.repaired_tail
-            || report.unterminated_tail
-            || report.skipped_lines > 0
-            || report.reparented_entries > 0
-        {
-            return Err(format!(
-                "destination session `{}` required repair or skipped {} line(s); refusing to trust destination advisor state",
-                session_path.display(),
-                report.skipped_lines
-            ));
-        }
-        let tree = writer.tree();
-        let mut raw_custom_values: Vec<Value> = Vec::new();
-        for entry in tree.path(tree.leaf()) {
-            if entry.kind == crate::sessionlog::TYPE_CUSTOM
-                && entry.custom_type == advisor::CUSTOM_TYPE
-            {
-                let Some(data) = entry.data.clone() else {
-                    return Err(format!(
-                        "advisor custom entry `{}` in destination session `{}` has missing data payload; refusing to trust destination advisor state",
-                        entry.id,
-                        session_path.display()
-                    ));
-                };
-                raw_custom_values.push(data);
-            }
-        }
-        let mut open: Option<Objection> = None;
-        let mut current_task: Option<u64> = None;
-        let mut standoff = false;
-        let mut paused: Option<String> = None;
-        let switch_task = |task: u64,
-                           current_task: &mut Option<u64>,
-                           standoff: &mut bool,
-                           paused: &mut Option<String>| {
-            if *current_task != Some(task) {
-                *current_task = Some(task);
-                *standoff = false;
-                *paused = None;
-            }
-        };
-        for value in raw_custom_values {
-            let entry = serde_json::from_value::<Entry>(value).map_err(|e| {
-                format!(
-                    "corrupt advisor entry in destination session `{}` ({e}); refusing to trust destination advisor state",
-                    session_path.display()
-                )
-            })?;
-            match entry {
-                Entry::Consultation(record) => {
-                    switch_task(record.task, &mut current_task, &mut standoff, &mut paused);
-                    let escalated = open.as_ref().is_some_and(|o| o.status == Status::Escalate);
-                    if record.origin == Origin::Primary
-                        && !(escalated && record.status() != Status::Escalate)
-                    {
-                        match record.status() {
-                            status @ (Status::Revise | Status::Escalate) => {
-                                open = Some(Objection::new(
-                                    record.id,
-                                    status,
-                                    &record.summary,
-                                    status == Status::Revise
-                                        && record.category == Category::Planning.as_str(),
-                                ));
-                            }
-                            Status::Proceed => {
-                                open = None;
-                                standoff = false;
-                                paused = None;
-                            }
-                            Status::Unclear => {}
-                        }
-                    }
-                }
-                Entry::Override { .. } => {
-                    open = None;
-                    standoff = false;
-                    paused = None;
-                }
-                Entry::Standoff {
-                    task, rounds: r, ..
-                } => {
-                    switch_task(task, &mut current_task, &mut standoff, &mut paused);
-                    open = None;
-                    standoff = true;
-                    paused = Some(format!("Standoff after {r} rounds"));
-                }
-                Entry::Arbitration(arb) => {
-                    switch_task(arb.task, &mut current_task, &mut standoff, &mut paused);
-                    match arb.effect.as_str() {
-                        "resolved_proceed" | "continue_work" => {
-                            standoff = false;
-                            paused = None;
-                            open = None;
-                        }
-                        _ => {
-                            standoff = true;
-                            paused = Some(format!(
-                                "Arbitration #{} ({}) requires user decision",
-                                arb.id, arb.outcome
-                            ));
-                        }
-                    }
-                }
-                Entry::Response(response) => {
-                    if open
-                        .as_ref()
-                        .is_some_and(|o| o.consultation == response.consultation)
-                    {
-                        if response.settled {
-                            open = None;
-                        } else if let Some(o) = open.as_mut() {
-                            o.adopted = true;
-                        }
-                    }
-                }
-                Entry::ScopeEscalationCleared {
-                    consultation_id, ..
-                } => {
-                    if open.as_ref().is_some_and(|o| {
-                        o.consultation == consultation_id && o.status == Status::Escalate
-                    }) {
-                        open = None;
-                        paused = None;
-                    }
-                }
-                Entry::Reset { .. } => {
-                    open = None;
-                    current_task = None;
-                    standoff = false;
-                    paused = None;
-                }
-                Entry::Failure(_)
-                | Entry::Compaction { .. }
-                | Entry::FirstStep { .. }
-                | Entry::ArbitrationFirstStep { .. }
-                | Entry::ArbitrationFailure(_) => {}
-            }
-        }
-        Ok((open.is_some() || standoff, paused.is_some()))
-    }
-
     /// Captures deterministic check/background verification signals from the
     /// policy tracker for Auto Mode handovers and stall vs active-work checks.
-    pub fn verification_signals(
-        &self,
-    ) -> (
-        bool,
-        bool,
-        Vec<crate::summarizer::RecordedCheck>,
-        Vec<String>,
-    ) {
+    pub fn verification_signals(&self) -> (bool, bool, Vec<RecordedCheck>, Vec<String>) {
         let state = lock(&self.core.state);
         let snap = state.tracker.snapshot();
         let has_failed = state.tracker.has_failed_checks();
@@ -4912,25 +2971,25 @@ impl AdvisorRuntime {
 
         let mut recorded = Vec::new();
         for line in confirmed {
-            recorded.push(crate::summarizer::RecordedCheck {
+            recorded.push(RecordedCheck {
                 command: line.clone(),
-                outcome: crate::summarizer::CheckOutcome::Passed,
+                outcome: CheckOutcome::Passed,
                 fresh: true,
                 summary: line,
             });
         }
         for line in failed_or_pending {
             let outcome = if line.contains("still running") || line.contains("left running") {
-                crate::summarizer::CheckOutcome::Pending
+                CheckOutcome::Pending
             } else if line.contains("FAILED") {
-                crate::summarizer::CheckOutcome::Failed
+                CheckOutcome::Failed
             } else if line.contains("passed earlier") {
-                crate::summarizer::CheckOutcome::Passed
+                CheckOutcome::Passed
             } else {
-                crate::summarizer::CheckOutcome::Unconfirmed
+                CheckOutcome::Unconfirmed
             };
             let fresh = !line.contains("STALE");
-            recorded.push(crate::summarizer::RecordedCheck {
+            recorded.push(RecordedCheck {
                 command: line.clone(),
                 outcome,
                 fresh,
@@ -4956,9 +3015,7 @@ impl AdvisorRuntime {
     }
 
     pub fn overview(&self) -> Overview {
-        if !crate::auto_runtime::any_serialization_or_ranked_lock_active_on_current_thread()
-            && lock(&self.core.state).target_status_dirty
-        {
+        if !catalog_callbacks_unsafe_here() && lock(&self.core.state).target_status_dirty {
             self.core.refresh_target_statuses_unlocked();
         }
         let active = lock(&self.core.active).as_ref().map(|active| ActiveView {
@@ -5021,40 +3078,9 @@ impl AdvisorRuntime {
         }
     }
 
-    /// Attaches the workspace durable advisor accounting journal and aligns monotonic
-    /// event sequence numbers strictly above `min_hwm` and any existing on-disk entries (R10-04).
-    pub fn attach_accounting_journal(
-        &self,
-        agent_dir: PathBuf,
-        workspace_root: PathBuf,
-        min_hwm: u64,
-    ) {
-        let max_disk_seq =
-            crate::auto_lifecycle::load_advisor_events_journal_checked(&agent_dir, &workspace_root)
-                .map(|loaded| loaded.entries.iter().map(|e| e.seq).max().unwrap_or(0))
-                .unwrap_or(0);
-        *lock(&self.core.accounting_journal) = Some((agent_dir, workspace_root));
-        let mut ledger = lock(&self.core.accounting_events);
-        let floor = min_hwm
-            .max(max_disk_seq)
-            .max(ledger.next_seq.saturating_sub(1));
-        ledger.next_seq = floor.saturating_add(1).max(1);
-    }
-
-    /// Registers a hook invoked outside advisor locks whenever durable advisor accounting
-    /// journal append fails so the fallback event is persisted alongside the recovery blocker
-    /// (R11-02 Round 17).
-    pub fn set_accounting_journal_error_hook(&self, hook: Option<AdvisorJournalErrorHook>) {
-        let prev = std::mem::replace(&mut *lock(&self.core.accounting_journal_error_hook), hook);
-        drop(prev);
-    }
-
     /// Returns all pending in-memory journaled advisor/arbitrator accounting events with
     /// `seq > hwm` (surviving `advisor.reset()` and `session_changed()`; R10-04 A1/A2).
-    pub fn pending_accounting_events_after(
-        &self,
-        hwm: u64,
-    ) -> Vec<crate::auto_lifecycle::JournaledAdvisorEvent> {
+    pub fn pending_accounting_events_after(&self, hwm: u64) -> Vec<JournaledAdvisorEvent> {
         lock(&self.core.accounting_events)
             .pending
             .iter()
@@ -5075,9 +3101,6 @@ impl AdvisorRuntime {
         if self.core.active_rollback_snapshots.load(Ordering::Acquire) == 0 {
             Arc::make_mut(&mut ledger.assigned_journal_seqs).retain(|_, seq| *seq > hwm);
         }
-        if ledger.pending.is_empty() && ledger.unpersisted_pending.is_empty() {
-            ledger.journal_error = None;
-        }
     }
 
     /// Monotonically advances the advisor journal sequence allocator floor above `committed_hwm`
@@ -5087,65 +3110,11 @@ impl AdvisorRuntime {
         ledger.next_seq = ledger.next_seq.max(committed_hwm.saturating_add(1)).max(1);
     }
 
-    /// Returns any unpersisted fallback advisor accounting events whose journal append failed
-    /// or occurred without an attached journal (`seq == 0`; R10-04 Round 15).
-    pub fn pending_unpersisted_accounting_events(
-        &self,
-    ) -> Vec<crate::auto_lifecycle::JournaledAdvisorEvent> {
-        lock(&self.core.accounting_events)
-            .unpersisted_pending
-            .clone()
-    }
-
-    /// Prunes unpersisted fallback advisor events whose `accounting_id` was durably reconciled
-    /// and returns the remaining unpersisted fallback count atomically (R19-P1-01).
-    pub fn prune_unpersisted_accounting_events(&self, reconciled_ids: &BTreeSet<String>) -> usize {
-        let mut ledger = lock(&self.core.accounting_events);
-        ledger
-            .unpersisted_pending
-            .retain(|e| !reconciled_ids.contains(&e.accounting_id));
-        if ledger.pending.is_empty() && ledger.unpersisted_pending.is_empty() {
-            ledger.journal_error = None;
-        }
-        ledger.unpersisted_pending.len()
-    }
-
-    /// Returns the number of currently unpersisted fallback advisor accounting events.
-    pub fn unpersisted_accounting_event_count(&self) -> usize {
-        lock(&self.core.accounting_events).unpersisted_pending.len()
-    }
-
     #[cfg(test)]
     pub fn assigned_journal_seqs_len(&self) -> usize {
         lock(&self.core.accounting_events)
             .assigned_journal_seqs
             .len()
-    }
-
-    /// Clears a transient advisor accounting journal error once reconciliation confirms the
-    /// on-disk journal is clean and all pending events have been durably committed.
-    pub fn clear_accounting_journal_error(&self) {
-        let mut ledger = lock(&self.core.accounting_events);
-        if ledger.unpersisted_pending.is_empty() {
-            ledger.journal_error = None;
-        }
-    }
-
-    /// Returns any unresolved advisor accounting journal write error (R10-04 A1).
-    pub fn accounting_journal_error(&self) -> Option<String> {
-        lock(&self.core.accounting_events).journal_error.clone()
-    }
-
-    /// Test helper: injects a synthetic advisor consultation accounting event directly into
-    /// the monotonic durable accounting ledger without invoking a network provider (R10-04 A2).
-    #[cfg(test)]
-    pub(crate) fn record_synthetic_consultation_for_test(&self, record: Record) -> u64 {
-        self.core
-            .record_accounting_event(
-                record.accounting_id.clone(),
-                crate::auto_lifecycle::AdvisorAccountingPayload::Consultation(Box::new(record)),
-            )
-            .unwrap_or(0)
     }
 
     /// Captures cumulative advisor/arbitrator totals AND all unseen legacy (non-journaled)
@@ -5625,21 +3594,6 @@ fn layer(state: &State) -> String {
     if !instructions.is_empty() {
         parts.push(instructions);
     }
-    let primary_provider = state
-        .primary_model
-        .split_once('/')
-        .map_or(state.primary_model.as_str(), |(p, _)| p);
-    if state.lifecycle_phase == crate::auto_lifecycle::LifecyclePhase::Hardening
-        && crate::auto_runtime::provider_lacks_monitored_background(primary_provider)
-    {
-        parts.push(
-            "### Mandatory Verification Execution Discipline\n\
-             - Run mandatory verification commands in the **foreground** whenever feasible (avoid `run_in_background: true`) so GoshCoder directly observes real exit codes.\n\
-             - Do NOT mask verification exit codes through unguarded shell or PowerShell pipes (avoid `| tail`, `| grep`, `| tr`, `| Select-Object`) unless `set -o pipefail` is active at the start of the command.\n\
-             - Finish verification cleanly before calling `consult_advisor` or `resolve_audit_findings`."
-                .to_owned(),
-        );
-    }
     let carried = state
         .history
         .iter()
@@ -5780,10 +3734,6 @@ impl Core {
     /// Callers MUST invoke [`Self::refresh_target_statuses_unlocked`] after releasing locks.
     fn reconfigure_without_catalog(&self, state: &mut State) {
         state.unavailable_cooldowns.clear();
-        if let Some(profile) = state.active_profile_override.clone() {
-            let _ = apply_profile_override_to_state_without_catalog(state, &profile);
-            return;
-        }
         let settings = effective(&state.store, state.usage);
         state.tracker.configure(settings.rules(), limits(&settings));
         state
@@ -5817,7 +3767,7 @@ impl Core {
     fn refresh_target_statuses_unlocked(&self) {
         // R33-P0-02: Never invoke live Catalog callbacks while ANY ranked Auto/Advisor/ConfigTx
         // lock OR `PreparedSession.trust_op_lock` is held on the current thread!
-        if crate::auto_runtime::any_serialization_or_ranked_lock_active_on_current_thread() {
+        if catalog_callbacks_unsafe_here() {
             return;
         }
         thread_local! {
@@ -6723,15 +4673,17 @@ impl Core {
         if self.primary_is_driven_agent() && self.loop_is_active() {
             return;
         }
-        // Independent Audit and Hardening phases use their dedicated structured
-        // host-managed review pathways (`review_audit_phase`, `review_hardening_phase`);
-        // skipping generic turn-end `final_verification` prevents double consultations,
-        // back-to-back timeout loops, and stranded follow-ups.
-        let cur_phase = lock(&self.state).lifecycle_phase;
-        if cur_phase.is_audit() || cur_phase == crate::auto_lifecycle::LifecyclePhase::Hardening {
+        // A mission's Coder turn ends with the engine: the mission's Advisor
+        // reviews completed assignments, so nothing is asked here.
+        if self.mission_is_running() {
             return;
         }
         self.settle(assistant, &links);
+    }
+
+    fn mission_is_running(&self) -> bool {
+        let probe = lock(&self.mission_probe).clone();
+        probe.is_some_and(|probe| probe())
     }
 
     /// Whether a Ralph loop is active in this session.
@@ -6831,10 +4783,9 @@ impl Core {
         report: &str,
         links: &Links,
     ) -> Settled {
-        let (objective, phase) = {
+        let objective = {
             let st = lock(&self.state);
-            let req_obj = st
-                .digest
+            st.digest
                 .requests
                 .first()
                 .map(String::as_str)
@@ -6847,15 +4798,10 @@ impl Core {
                         .filter(|s| !s.is_empty())
                 })
                 .unwrap_or_default()
-                .to_owned();
-            (req_obj, st.lifecycle_phase)
+                .to_owned()
         };
         let review = category == "final_verification";
-        let hardening_note = if phase == crate::auto_lifecycle::LifecyclePhase::Hardening {
-            "\n\n[Phase context: Feature-Freeze Hardening. Hardening approval requires corrective fixes, fresh verification evidence, and blocking findings resolved via `resolve_audit_findings`. Note: a `proceed` verdict on the technical soundness of a code change does NOT imply that any still-running or not-yet-run integration tests have passed.]"
-        } else {
-            ""
-        };
+        let hardening_note = "";
         let arguments = BTreeMap::from([
             ("category".to_owned(), json!(category)),
             ("reason".to_owned(), json!(reason)),
@@ -7636,17 +5582,6 @@ impl Core {
         self.consult_inner(request, origin, cancellation, progress, false, None)
     }
 
-    fn consult_with_binding(
-        &self,
-        request: Request,
-        origin: Origin,
-        cancellation: &agent::CancellationToken,
-        progress: &dyn Fn(String),
-        binding: Option<AuditReviewBinding>,
-    ) -> Result<Consulted, Refused> {
-        self.consult_inner(request, origin, cancellation, progress, false, binding)
-    }
-
     fn consult_inner(
         &self,
         request: Request,
@@ -7719,10 +5654,7 @@ impl Core {
             }
             let mut settings = state.settings.clone();
             settings.primary_model_for_independence = state.primary_model.clone();
-            settings.allow_billing_change_on_substitute = state
-                .active_profile_override
-                .as_ref()
-                .map(|p| p.allow_billing_change_on_fallback);
+            settings.allow_billing_change_on_substitute = None;
             if !settings.enabled {
                 return Err(refuse(Failure::new(
                     FailureKind::NotConfigured,
@@ -7812,12 +5744,7 @@ impl Core {
             }
             state.tracker.set_planning(planner.planning);
             let mandatory = binding.is_some()
-                || (origin == Origin::Primary
-                    && (state.tracker.is_mandatory_for_category(category)
-                        || (category == Category::FinalVerification
-                            && (state.lifecycle_phase.is_audit()
-                                || state.lifecycle_phase
-                                    == crate::auto_lifecycle::LifecyclePhase::Hardening))));
+                || (origin == Origin::Primary && state.tracker.is_mandatory_for_category(category));
             let cooldown_key = format!(
                 "{}|{}|{}",
                 settings.target().reference().to_ascii_lowercase(),
@@ -8022,8 +5949,7 @@ impl Core {
             };
         let redactor = Redactor::for_catalog(&self.catalog, std::env::vars());
         let brief = advisor::build_brief(&request, &context, &settings, &redactor, two_step);
-        let advisor_owner = crate::auto_runtime::short_model_display(&settings.model);
-        let phase_now = lock(&self.state).lifecycle_phase;
+        let advisor_owner = crate::provider_usage::short_model_display(&settings.model);
         let is_revised = request.reason.contains("revised submission")
             || lock(&self.state).tracker.snapshot().objection.is_some();
         let initial_adv_state = if is_revised {
@@ -8031,18 +5957,7 @@ impl Core {
         } else {
             crate::activity::ActivityState::WaitingForAdvisor
         };
-        let initial_adv_detail = match phase_now {
-            crate::auto_lifecycle::LifecyclePhase::Hardening => "Reviewing hardening".to_owned(),
-            crate::auto_lifecycle::LifecyclePhase::IndependentAuditStage1
-            | crate::auto_lifecycle::LifecyclePhase::IndependentAuditStage2 => {
-                if is_revised {
-                    "Reviewing revised audit".to_owned()
-                } else {
-                    "Reviewing audit".to_owned()
-                }
-            }
-            _ => format!("Reviewing ({})", category.title().to_ascii_lowercase()),
-        };
+        let initial_adv_detail = format!("Reviewing ({})", category.title().to_ascii_lowercase());
         let activity_tracker = lock(&self.activity).clone();
         if let Some(tracker) = activity_tracker {
             tracker.set_role(
@@ -8100,7 +6015,7 @@ impl Core {
                     tracker.set_role(
                         crate::activity::RoleId::Advisor,
                         crate::activity::ActivityState::WaitingForAdvisor,
-                        crate::auto_runtime::short_model_display(&settings.arbitrator.model),
+                        crate::provider_usage::short_model_display(&settings.arbitrator.model),
                         "Substitute advisor reviewing".to_owned(),
                         Some(text.clone()),
                         Some(u64::from(settings.arbitrator.timeout_seconds)),
@@ -8109,7 +6024,7 @@ impl Core {
                     tracker.set_role(
                         crate::activity::RoleId::Arbitrator,
                         crate::activity::ActivityState::WaitingForArbitration,
-                        crate::auto_runtime::short_model_display(&settings.arbitrator.model),
+                        crate::provider_usage::short_model_display(&settings.arbitrator.model),
                         text.clone(),
                         Some(text.clone()),
                         Some(u64::from(settings.arbitrator.timeout_seconds)),
@@ -8317,7 +6232,7 @@ impl Core {
             if let Some(fail_rec) = discarded_failure_record {
                 let _ = self.record_accounting_event(
                     fail_rec.accounting_id.clone(),
-                    crate::auto_lifecycle::AdvisorAccountingPayload::Failure(fail_rec),
+                    AdvisorAccountingPayload::Failure(fail_rec),
                 );
             }
             return Err(refuse(Failure::new(
@@ -8368,18 +6283,6 @@ impl Core {
                         },
                         &actionable_fp,
                     );
-                    let is_valid_hardening_review = binding
-                        .as_ref()
-                        .and_then(|b| b.review_purpose.as_deref())
-                        .is_some_and(|p| p.trim().to_ascii_lowercase().starts_with("hardening-"))
-                        || (matches!(category, Category::FinalVerification | Category::CodeReview)
-                            && state.tracker.has_fresh_passing_check());
-                    if status == Status::Proceed
-                        && state.lifecycle_phase == crate::auto_lifecycle::LifecyclePhase::Hardening
-                        && is_valid_hardening_review
-                    {
-                        state.last_hardening_proceed_id = Some(id);
-                    }
                     state.unavailable_cooldowns.clear();
                     state.tracker.note_verdict_participant(
                         status,
@@ -8406,11 +6309,7 @@ impl Core {
                     } else {
                         None
                     };
-                    let is_hardening_tool_consult = binding.is_none()
-                        && state.lifecycle_phase
-                            == crate::auto_lifecycle::LifecyclePhase::Hardening
-                        && origin == Origin::Primary
-                        && is_valid_hardening_review;
+                    let is_hardening_tool_consult = false;
                     let rec_audit_id =
                         binding
                             .as_ref()
@@ -8660,7 +6559,7 @@ impl Core {
                     };
                     let _ = self.record_accounting_event(
                         fail_rec.accounting_id.clone(),
-                        crate::auto_lifecycle::AdvisorAccountingPayload::Failure(fail_rec),
+                        AdvisorAccountingPayload::Failure(fail_rec),
                     );
                     return Err(refuse(Failure::new(
                         FailureKind::Cancelled,
@@ -8669,9 +6568,7 @@ impl Core {
                 };
                 let persisted_seq = self.record_accounting_event(
                     record.accounting_id.clone(),
-                    crate::auto_lifecycle::AdvisorAccountingPayload::Consultation(Box::new(
-                        record.clone(),
-                    )),
+                    AdvisorAccountingPayload::Consultation(Box::new(record.clone())),
                 );
                 record.journal_seq = persisted_seq;
                 {
@@ -8754,7 +6651,6 @@ impl Core {
                             &session_id,
                             &session_id,
                             generation,
-                            ArbitrationDisputePrecondition::FreshStandoff,
                             &inner,
                             &note,
                         ) {
@@ -8915,70 +6811,30 @@ impl Core {
         }
     }
 
-    /// Durably appends and fsyncs one advisor/arbitrator accounting event under the
-    /// independent `accounting_events` ledger lock (`accounting_events -> journal_io_lock`,
-    /// never nested under `self.state`). Returns `Some(seq)` ONLY when disk persistence
-    /// succeeded; on append failure (or detached runtime without workspace journal), preserves
-    /// the event in `unpersisted_pending` without advancing `next_seq` and returns `None` so
-    /// session history retains `journal_seq: None` as a recoverable fallback (R10-04 Round 15).
+    /// Numbers an accounting event and keeps the latest few in memory. The
+    /// mission record is the durable ledger; this order is what consultation
+    /// records refer to as their `journal_seq`.
     fn record_accounting_event(
         &self,
         accounting_id: String,
-        payload: crate::auto_lifecycle::AdvisorAccountingPayload,
+        payload: AdvisorAccountingPayload,
     ) -> Option<u64> {
-        let journal_loc = lock(&self.accounting_journal).clone();
         let mut ledger = lock(&self.accounting_events);
-        if let Some((ref agent_dir, ref workspace_root)) = journal_loc {
-            let min_floor = ledger.next_seq.saturating_sub(1);
-            let payload_for_fallback = payload.clone();
-            let accounting_id_for_fallback = accounting_id.clone();
-            match crate::auto_lifecycle::append_advisor_event_journal_sequenced(
-                agent_dir,
-                workspace_root,
-                min_floor,
-                crate::auto_lifecycle::JournaledAdvisorEvent {
-                    seq: 0,
-                    accounting_id,
-                    payload,
-                },
-            ) {
-                Ok(event) => {
-                    let seq = event.seq;
-                    ledger.next_seq = seq.saturating_add(1).max(1);
-                    if !event.accounting_id.is_empty() {
-                        Arc::make_mut(&mut ledger.assigned_journal_seqs)
-                            .insert(event.accounting_id.clone(), seq);
-                    }
-                    ledger.pending.push(event);
-                    return Some(seq);
-                }
-                Err(err) => {
-                    let fallback_ev = crate::auto_lifecycle::JournaledAdvisorEvent {
-                        seq: 0,
-                        accounting_id: accounting_id_for_fallback,
-                        payload: payload_for_fallback,
-                    };
-                    ledger.journal_error = Some(err.clone());
-                    ledger.unpersisted_pending.push(fallback_ev.clone());
-                    // R11-02 (Round 17): Drop advisor ledger lock BEFORE invoking the
-                    // workspace fallback persistence hook (maintaining strict acyclic lock order!).
-                    drop(ledger);
-                    let err_hook = lock(&self.accounting_journal_error_hook).clone();
-                    if let Some(hook) = err_hook {
-                        hook(fallback_ev, err);
-                    }
-                    return None;
-                }
-            }
+        let seq = ledger.next_seq.max(1);
+        ledger.next_seq = seq.saturating_add(1);
+        if !accounting_id.is_empty() {
+            Arc::make_mut(&mut ledger.assigned_journal_seqs).insert(accounting_id.clone(), seq);
         }
-        ledger
-            .unpersisted_pending
-            .push(crate::auto_lifecycle::JournaledAdvisorEvent {
-                seq: 0,
-                accounting_id,
-                payload,
-            });
-        None
+        ledger.pending.push(JournaledAdvisorEvent {
+            seq,
+            accounting_id,
+            payload,
+        });
+        if ledger.pending.len() > MAX_PENDING_ACCOUNTING_EVENTS {
+            let excess = ledger.pending.len() - MAX_PENDING_ACCOUNTING_EVENTS;
+            ledger.pending.drain(..excess);
+        }
+        Some(seq)
     }
 
     /// Evaluates eligibility and executes independent arbitration when a
@@ -9000,7 +6856,6 @@ impl Core {
         session_id: &str,
         persist_session_id: &str,
         generation: u64,
-        dispute_precondition: ArbitrationDisputePrecondition<'_>,
         cancellation: &agent::CancellationToken,
         note: &dyn Fn(String),
     ) -> Result<(Option<String>, Option<ArbitrationDecision>), Failure> {
@@ -9187,7 +7042,7 @@ impl Core {
         let arb_brief =
             advisor::build_arbitration_brief(&arb_context, settings, redactor, two_step);
         let arb_target_ref = settings.arbitrator.target().reference();
-        let arb_owner = crate::auto_runtime::short_model_display(&settings.arbitrator.model);
+        let arb_owner = crate::provider_usage::short_model_display(&settings.arbitrator.model);
         if let Some(active) = lock(&self.active).as_mut() {
             active.kind = ActiveKind::Arbitration;
             active.target = arb_target_ref.clone();
@@ -9386,9 +7241,7 @@ impl Core {
                 };
                 let persisted_seq = self.record_accounting_event(
                     record.accounting_id.clone(),
-                    crate::auto_lifecycle::AdvisorAccountingPayload::ArbitrationFailure(
-                        record.clone(),
-                    ),
+                    AdvisorAccountingPayload::ArbitrationFailure(record.clone()),
                 );
                 record.journal_seq = persisted_seq;
                 if recorded_in_state {
@@ -9442,19 +7295,8 @@ impl Core {
                     if state.session_generation != generation {
                         (None, false)
                     } else {
-                        let precondition_ok = match dispute_precondition {
-                            ArbitrationDisputePrecondition::FreshStandoff => {
-                                state.pending_standoff_arbitration.is_none()
-                                    && state.standoff.as_deref() == Some(standoff_brief_text)
-                            }
-                            ArbitrationDisputePrecondition::ResumedDispute(expected_json) => state
-                                .pending_standoff_arbitration
-                                .as_ref()
-                                .and_then(|existing| serde_json::to_value(existing).ok())
-                                .is_some_and(|live_json| {
-                                    canonical_pending_standoff_eq(&live_json, expected_json)
-                                }),
-                        };
+                        let precondition_ok = state.pending_standoff_arbitration.is_none()
+                            && state.standoff.as_deref() == Some(standoff_brief_text);
                         if !precondition_ok {
                             (None, true)
                         } else {
@@ -9572,9 +7414,7 @@ impl Core {
                         };
                         let persisted_seq = self.record_accounting_event(
                             fail_rec.accounting_id.clone(),
-                            crate::auto_lifecycle::AdvisorAccountingPayload::ArbitrationFailure(
-                                fail_rec.clone(),
-                            ),
+                            AdvisorAccountingPayload::ArbitrationFailure(fail_rec.clone()),
                         );
                         fail_rec.journal_seq = persisted_seq;
                         if gen_ok {
@@ -9596,9 +7436,7 @@ impl Core {
                 };
                 let persisted_seq = self.record_accounting_event(
                     arb_record.accounting_id.clone(),
-                    crate::auto_lifecycle::AdvisorAccountingPayload::Arbitration(Box::new(
-                        arb_record.clone(),
-                    )),
+                    AdvisorAccountingPayload::Arbitration(Box::new(arb_record.clone())),
                 );
                 arb_record.journal_seq = persisted_seq;
                 {
@@ -9733,9 +7571,7 @@ impl Core {
                         let mut record = record;
                         let persisted_seq = self.record_accounting_event(
                             record.accounting_id.clone(),
-                            crate::auto_lifecycle::AdvisorAccountingPayload::ArbitrationFailure(
-                                record.clone(),
-                            ),
+                            AdvisorAccountingPayload::ArbitrationFailure(record.clone()),
                         );
                         record.journal_seq = persisted_seq;
                         if recorded_in_state {
@@ -9793,8 +7629,7 @@ impl Core {
                             .insert(record.accounting_id.clone());
                         state.arbitration_failures.push(record.clone());
                         state.last_arbitration_failure = Some(record.clone());
-                        let is_hardening = state.lifecycle_phase
-                            == crate::auto_lifecycle::LifecyclePhase::Hardening;
+                        let is_hardening = false;
                         let candidate_pending = PendingStandoffArbitration {
                             request: request.clone(),
                             last_record: last_record.clone(),
@@ -9826,35 +7661,16 @@ impl Core {
                             auto_task_id: last_record.auto_task_id,
                             extra_fields: BTreeMap::new(),
                         };
-                        let can_write_pending = match dispute_precondition {
-                            ArbitrationDisputePrecondition::FreshStandoff => {
-                                match state.pending_standoff_arbitration.as_ref() {
-                                    None => true,
-                                    Some(existing) => serde_json::to_value(existing)
-                                        .ok()
-                                        .zip(serde_json::to_value(&candidate_pending).ok())
-                                        .is_some_and(|(a, b)| {
-                                            canonical_pending_standoff_eq(&a, &b)
-                                        }),
-                                }
-                            }
-                            ArbitrationDisputePrecondition::ResumedDispute(expected_json) => state
-                                .pending_standoff_arbitration
-                                .as_ref()
-                                .and_then(|existing| serde_json::to_value(existing).ok())
-                                .is_some_and(|live_json| {
-                                    canonical_pending_standoff_eq(&live_json, expected_json)
-                                }),
+                        let can_write_pending = match state.pending_standoff_arbitration.as_ref() {
+                            None => true,
+                            Some(existing) => serde_json::to_value(existing)
+                                .ok()
+                                .zip(serde_json::to_value(&candidate_pending).ok())
+                                .is_some_and(|(a, b)| canonical_pending_standoff_eq(&a, &b)),
                         };
                         if can_write_pending {
-                            // R10-07 (Round 16): Only install a newly constructed candidate for a
-                            // fresh standoff; on resumed arbitration failure retain the existing
-                            // canonical `pending_standoff_arbitration` intact (with all extra_fields)!
-                            if matches!(
-                                dispute_precondition,
-                                ArbitrationDisputePrecondition::FreshStandoff
-                            ) && state.pending_standoff_arbitration.is_none()
-                            {
+                            // Only a fresh standoff installs a newly constructed candidate.
+                            if state.pending_standoff_arbitration.is_none() {
                                 state.pending_standoff_arbitration = Some(candidate_pending);
                             }
                             let pause_msg = match settings.arbitrator.on_unavailable {
@@ -9877,9 +7693,7 @@ impl Core {
                 let mut record = record;
                 let persisted_seq = self.record_accounting_event(
                     record.accounting_id.clone(),
-                    crate::auto_lifecycle::AdvisorAccountingPayload::ArbitrationFailure(
-                        record.clone(),
-                    ),
+                    AdvisorAccountingPayload::ArbitrationFailure(record.clone()),
                 );
                 record.journal_seq = persisted_seq;
                 if recorded_in_state {
@@ -9998,7 +7812,7 @@ impl Core {
         let mut record = record;
         let persisted_seq = self.record_accounting_event(
             record.accounting_id.clone(),
-            crate::auto_lifecycle::AdvisorAccountingPayload::Failure(record.clone()),
+            AdvisorAccountingPayload::Failure(record.clone()),
         );
         record.journal_seq = persisted_seq;
         if recorded_in_state {
@@ -11989,9 +9803,6 @@ mod tests {
         );
     }
 
-    /// The same holds for a model that calls the advisor itself: refused on
-    /// stale evidence, it is kept going while it brings the evidence up to
-    /// date, and not past the point where it stops trying.
     // Runs a real `sh`, like the shell tests in `tools.rs`.
     #[cfg(unix)]
     #[test]
@@ -16342,124 +14153,6 @@ mod tests {
     }
 
     #[test]
-    fn v236_per_profile_advisor_timeout_isolation_and_self_review_guard() {
-        let dir = temp_dir("v236-advisor-isolation");
-        let harness = arb_harness_in(dir.clone(), &[], |_| {});
-        let advisor_rt = &harness.prepared.advisor;
-
-        let sustained = crate::auto_config::EngineeringProfile {
-            name: "sustained".to_owned(),
-            role: crate::auto_config::ProfileRole::Sustained,
-            advisor_enabled: true,
-            advisor: Some(crate::auto_config::RoleTarget::new(
-                "openai", "gpt-4o", "high", None,
-            )),
-            advisor_policy: advisor::Policy::Strict,
-            advisor_timeout_seconds: Some(240),
-            advisor_retries: Some(2),
-            advisor_retry_on_timeout: true,
-            allow_arbitrator_as_substitute_advisor: true,
-            arbitrator: Some(crate::auto_config::RoleTarget::new(
-                "anthropic",
-                "claude-sonnet-4-5",
-                "high",
-                None,
-            )),
-            ..crate::auto_config::EngineeringProfile::default()
-        };
-        assert!(advisor_rt.apply_profile_override_for_transition(&sustained, true));
-        let ov1 = advisor_rt.overview();
-        assert_eq!(ov1.settings.timeout_seconds, 240);
-        assert_eq!(ov1.settings.retries, 2);
-        assert!(ov1.settings.retry_on_timeout);
-        assert!(ov1.settings.allow_arbitrator_as_substitute);
-
-        // Switching to `hardening` with default None timeout/retries MUST NOT retain
-        // `sustained`'s 240s / 2 retries / retry_on_timeout / substitute=true!
-        let hardening = crate::auto_config::EngineeringProfile {
-            name: "hardening".to_owned(),
-            role: crate::auto_config::ProfileRole::Hardening,
-            advisor_enabled: true,
-            advisor: Some(crate::auto_config::RoleTarget::new(
-                "openai", "gpt-4o", "high", None,
-            )),
-            advisor_policy: advisor::Policy::Strict,
-            advisor_timeout_seconds: None,
-            advisor_retries: None,
-            advisor_retry_on_timeout: false,
-            allow_arbitrator_as_substitute_advisor: false,
-            arbitrator: Some(crate::auto_config::RoleTarget::new(
-                "anthropic",
-                "claude-sonnet-4-5",
-                "high",
-                None,
-            )),
-            ..crate::auto_config::EngineeringProfile::default()
-        };
-        assert!(advisor_rt.apply_profile_override_for_transition(&hardening, true));
-        let ov2 = advisor_rt.overview();
-        assert_ne!(
-            ov2.settings.timeout_seconds, 240,
-            "timeout must reset to baseline instead of leaking from previous profile"
-        );
-        assert_eq!(ov2.settings.retries, 0);
-        assert!(!ov2.settings.retry_on_timeout);
-        assert!(!ov2.settings.allow_arbitrator_as_substitute);
-
-        // Reconfigure (e.g. advisor.json reload) must preserve active profile override cleanly.
-        {
-            let mut st = lock(&advisor_rt.core.state);
-            advisor_rt.core.reconfigure_without_catalog(&mut st);
-        }
-        advisor_rt.refresh_target_statuses_unlocked();
-        let ov3 = advisor_rt.overview();
-        assert!(!ov3.settings.allow_arbitrator_as_substitute);
-
-        // Verify self-review ban when substitute candidate matches primary executor.
-        let mut sub_settings = ov1.settings.clone();
-        sub_settings.retries = 0;
-        sub_settings.primary_model_for_independence = "anthropic/claude-sonnet-4-5".to_owned();
-        let svc = advisor::Service::new(
-            harness.prepared.catalog.clone(),
-            Arc::new(|model, _, _| Err(format!("timeout on {}", model.provider))),
-        )
-        .with_backoff(Duration::from_millis(1));
-        let req = advisor::Request {
-            category: Some(advisor::Category::FinalVerification),
-            reason: "Verify fix".to_owned(),
-            objective: "Verify fix".to_owned(),
-            proposed_approach: "Ship fix".to_owned(),
-            questions: vec!["Safe?".to_owned()],
-            ..advisor::Request::default()
-        };
-        let ctx = advisor::SessionContext {
-            primary_model: "anthropic/claude-sonnet-4-5".to_owned(),
-            ..advisor::SessionContext::default()
-        };
-        let brief = advisor::build_brief(
-            &req,
-            &ctx,
-            &sub_settings,
-            &advisor::Redactor::new(std::iter::empty::<String>()),
-            false,
-        );
-        let cancel = crate::agent::CancellationToken::default();
-        let err = svc
-            .consult(&sub_settings, &brief, "s-sub", &cancel, &|_| {}, &|_, _| {})
-            .expect_err("self-reviewing substitute must be rejected");
-        assert!(
-            err.message.to_ascii_lowercase().contains("same model")
-                || err.message.to_ascii_lowercase().contains("primary")
-                || err.message.to_ascii_lowercase().contains("self-review")
-                || err.message.to_ascii_lowercase().contains("timeout"),
-            "unexpected error: {}",
-            err.message
-        );
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn r25_p2_03_advisor_store_edit_scope_guard_is_not_send_and_not_sync() {
         trait NotSendFallback {
             const IS_SEND: bool = false;
@@ -16643,7 +14336,6 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let prep_run = Arc::clone(&prepared);
         let base_model_run = base_model.clone();
-        let prof_model_run = prof_model.clone();
         let calls_check = Arc::clone(&reentrant_calls);
         std::thread::spawn(move || {
             let before_reload = calls_check.load(Ordering::SeqCst);
@@ -16675,206 +14367,19 @@ mod tests {
                 .expect("R32-P2-02: advisor.set_enabled_in() must succeed cleanly");
             assert!(calls_check.load(Ordering::SeqCst) > before_enable);
 
-            let before_ov = calls_check.load(Ordering::SeqCst);
-            let prof = crate::auto_config::EngineeringProfile {
-                advisor_enabled: true,
-                advisor: Some(crate::auto_config::RoleTarget {
-                    provider: "openrouter".to_owned(),
-                    model: prof_model_run.clone(),
-                    thinking: "medium".to_owned(),
-                    auth: Some(crate::catalog::AuthMechanism::OauthLogin),
-                }),
-                ..Default::default()
-            };
-            // R33-P2-05: Explicitly assert `apply_profile_override()` returns `true` for a
-            // DISTINCT model, and assert BOTH `settings.model` AND resolved `target.reference`
-            // switch cleanly while reentrant `overview()` during the switch stayed coherent!
-            assert!(
-                prep_run.advisor.apply_profile_override(&prof),
-                "R33-P2-05: apply_profile_override must return true for valid distinct model"
-            );
-            let ov_prof = prep_run.advisor.overview();
-            assert_eq!(ov_prof.settings.model, prof_model_run);
-            assert_eq!(
-                ov_prof.target.as_ref().map(|t| t.reference.as_str()),
-                Some(format!("openrouter/{prof_model_run}").as_str())
-            );
-            assert!(calls_check.load(Ordering::SeqCst) > before_ov);
-
-            let before_clear = calls_check.load(Ordering::SeqCst);
-            prep_run.advisor.clear_profile_override();
-            let ov_cleared = prep_run.advisor.overview();
-            assert_eq!(ov_cleared.settings.model, base_model_run);
-            assert_eq!(
-                ov_cleared.target.as_ref().map(|t| t.reference.as_str()),
-                Some(format!("openrouter/{base_model_run}").as_str())
-            );
-            assert!(calls_check.load(Ordering::SeqCst) > before_clear);
             let _ = tx.send(());
         });
         rx.recv_timeout(Duration::from_secs(5)).expect(
             "R31-P0-02B + R32-P0-03: reentrant Catalog EnvironmentLookup calling overview() MUST NOT deadlock or stack overflow!",
         );
         assert!(
-            overview_calls.load(Ordering::SeqCst) >= 5
-                && coherence_checks.load(Ordering::SeqCst) >= 5,
-            "R32-P0-03 + R33-P2-01 + R33-P2-05: reentrant overview() coherence checks must have fired across all distinct model transitions! ov={} coh={}",
+            overview_calls.load(Ordering::SeqCst) >= 3
+                && coherence_checks.load(Ordering::SeqCst) >= 3,
+            "reentrant overview() coherence checks must have fired across the reload, edit and enable transitions! ov={} coh={}",
             overview_calls.load(Ordering::SeqCst),
             coherence_checks.load(Ordering::SeqCst)
         );
         *lock(&prepared_slot) = None;
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn r32_p1_02_advisor_rollback_invalidates_stale_target_refresh_and_preserves_exact_cooldown_ts()
-    {
-        use std::sync::atomic::AtomicBool;
-        // R32-P1-02: Rolling back via `restore_full_override_state_without_prompt` MUST:
-        // 1. Preserve EXACT cooldown expiration `Instant` equality (not merely cooldown keys).
-        // 2. Advance `config_generation` so any in-flight target status computation captured
-        //    before rollback CANNOT overwrite the restored target status!
-        let dir =
-            std::env::temp_dir().join(format!("goshcoder-r32-p1-02-{}", uuid::Uuid::now_v7()));
-        fs::create_dir_all(&dir).unwrap();
-        let refresh_entered = Arc::new(std::sync::Barrier::new(2));
-        let release_refresh = Arc::new(std::sync::Barrier::new(2));
-        let block_next_lookup = Arc::new(AtomicBool::new(false));
-        let entered_cb = Arc::clone(&refresh_entered);
-        let release_cb = Arc::clone(&release_refresh);
-        let block_cb = Arc::clone(&block_next_lookup);
-        let catalog = crate::catalog::Catalog::with_environment(
-            Some(test_support::store_with_login("openrouter")),
-            Arc::new(move |key: &str| {
-                if block_cb.swap(false, Ordering::SeqCst) {
-                    entered_cb.wait();
-                    release_cb.wait();
-                }
-                match key {
-                    "OPENAI_API_KEY" => Some(PRIMARY_KEY.to_owned()),
-                    "ANTHROPIC_API_KEY" => Some("sk-ant-r32-p1-02-key".to_owned()),
-                    _ => None,
-                }
-            }),
-        )
-        .expect("catalog");
-        let or_model = test_support::first_model(&catalog, "openrouter");
-        let anth_model = test_support::first_model(&catalog, "anthropic");
-        let mut store = Store::in_memory();
-        for (k, v) in [
-            ("enabled", json!(true)),
-            ("provider", json!("openrouter")),
-            ("model", json!(or_model)),
-            ("auth", json!("oauth-login")),
-            ("retries", json!(0)),
-        ] {
-            store.set(Scope::Global, k, v).expect("seed store");
-        }
-        let cfg = SessionConfig {
-            model_ref: format!("openai/{}", test_support::first_model(&catalog, "openai")),
-            workdir: dir.clone(),
-            agent_dir: Some(dir.join("agent")),
-            enable_tools: true,
-            no_session: true,
-            quiet: true,
-            advisor: AdvisorUse::Settings,
-            ..SessionConfig::default()
-        };
-        let script = Arc::new(Script::default());
-        let prepared = Arc::new(
-            runtime::prepare_session_with_advisor(
-                &catalog,
-                cfg,
-                Some(responder(Arc::clone(&script))),
-                Vec::new(),
-                Some(store),
-            )
-            .expect("prepare session"),
-        );
-        // Install an active cooldown with an exact timestamp (`failed_at_ms`) and verify exact
-        // equality across snapshot + candidate override + rollback!
-        let exact_cooldown_at_ms: i64 = 1_800_000_123_456;
-        let exact_cooldown_reason = "r32-exact-cooldown-reason".to_owned();
-        {
-            let mut st = lock(&prepared.advisor.core.state);
-            st.unavailable_cooldowns.insert(
-                "openrouter/test-cd".to_owned(),
-                (exact_cooldown_at_ms, exact_cooldown_reason.clone()),
-            );
-        }
-        let baseline_ov = prepared.advisor.overview();
-        let snap = prepared.advisor.snapshot_full_override_state();
-
-        // Apply a candidate profile override targeting a DIFFERENT provider (`anthropic`) WITHOUT
-        // running prompt/refresh yet (`target_status_dirty == true`, `config_generation` bumped!).
-        let candidate_prof = crate::auto_config::EngineeringProfile {
-            advisor_enabled: true,
-            advisor: Some(crate::auto_config::RoleTarget {
-                provider: "anthropic".to_owned(),
-                model: anth_model.clone(),
-                thinking: "high".to_owned(),
-                auth: Some(crate::catalog::AuthMechanism::Environment),
-            }),
-            ..Default::default()
-        };
-        assert!(
-            prepared
-                .advisor
-                .apply_profile_override_for_transition_without_prompt(&candidate_prof, true)
-        );
-        // Mutate cooldowns under candidate state to prove rollback restores exact timestamp!
-        {
-            let mut st = lock(&prepared.advisor.core.state);
-            st.unavailable_cooldowns.insert(
-                "openrouter/test-cd".to_owned(),
-                (exact_cooldown_at_ms + 999_000, "mutated".to_owned()),
-            );
-            st.unavailable_cooldowns.insert(
-                "anthropic/candidate-cd".to_owned(),
-                (exact_cooldown_at_ms + 50_000, "candidate".to_owned()),
-            );
-        }
-
-        // Launch a concurrent `overview()` that snapshots candidate's `config_generation` and
-        // stalls inside Catalog lookup while computing `anthropic` target status!
-        block_next_lookup.store(true, Ordering::SeqCst);
-        let prep_bg = Arc::clone(&prepared);
-        let bg_handle = std::thread::spawn(move || prep_bg.advisor.overview());
-        refresh_entered.wait();
-
-        // NOW roll back to `snap` while the stale candidate refresh is mid-flight!
-        prepared
-            .advisor
-            .restore_full_override_state_without_prompt(snap);
-
-        // Release the stale candidate refresh and let it try to commit its `anthropic` TargetStatus!
-        release_refresh.wait();
-        let _bg_ov = bg_handle.join().expect("bg overview thread");
-
-        // Verify exact cooldown timestamp restoration AND that restored target status was NEVER
-        // overwritten by the delayed candidate (`anthropic`) refresh!
-        {
-            let st = lock(&prepared.advisor.core.state);
-            assert_eq!(
-                st.unavailable_cooldowns.get("openrouter/test-cd"),
-                Some(&(exact_cooldown_at_ms, exact_cooldown_reason)),
-                "R32-P1-02: exact cooldown timestamp and reason MUST be restored verbatim!"
-            );
-            assert!(
-                !st.unavailable_cooldowns
-                    .contains_key("anthropic/candidate-cd"),
-                "R32-P1-02: candidate cooldown MUST be removed on rollback!"
-            );
-        }
-        let after_ov = prepared.advisor.overview();
-        assert_eq!(
-            after_ov.settings.provider, baseline_ov.settings.provider,
-            "R32-P1-02: restored settings provider must match baseline"
-        );
-        assert_eq!(
-            after_ov.target, baseline_ov.target,
-            "R32-P1-02: delayed candidate refresh MUST NEVER overwrite rolled-back target status!"
-        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

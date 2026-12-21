@@ -220,18 +220,6 @@ pub fn compact_with_precomputed_summary_reserved(
         .map(|(outcome, _, _)| outcome)
 }
 
-/// R29-P1-04: Same as [`compact_with_precomputed_summary_reserved`], also returning the exact
-/// committed [`agent::CompactionInfo`] and retained messages so Auto Mode Stage 7 can record
-/// the compaction durably to the originating session while `_lifecycle_guard` is still held.
-pub(crate) fn compact_with_precomputed_summary_reserved_with_record(
-    agent: &agent::Agent,
-    guard: &agent::LifecycleTransitionGuard,
-    summary: String,
-    summaries: &[agent::CompactionInfo],
-) -> Result<(Outcome, agent::CompactionInfo, Vec<llm::Message>)> {
-    compact_with_precomputed_summary_inner(agent, Some(guard), summary, summaries)
-}
-
 fn compact_with_precomputed_summary_inner(
     agent: &agent::Agent,
     guard: Option<&agent::LifecycleTransitionGuard>,

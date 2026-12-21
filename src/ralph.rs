@@ -1213,7 +1213,7 @@ impl Store {
                         })
                     {
                         return Err(RalphError::InvalidState(format!(
-                            "Ralph loop `{name}` still has a matching partial-creation manifest for tx `{exp_tx}`; run `/auto resume` so automatic recovery cleans up the partial creation"
+                            "Ralph loop `{name}` still has a matching partial-creation manifest for tx `{exp_tx}`; run `/ralph status` and delete or resume the loop deliberately"
                         )));
                     }
                 }
@@ -1292,7 +1292,7 @@ impl Store {
             ));
         }
         Err(RalphError::InvalidState(format!(
-            "Ralph loop `{}` still matches the expected uncompensated state (owner `{}`, status `{:?}`, iteration {}); run `/auto resume` to reconcile it automatically instead of accepting supersession",
+            "Ralph loop `{}` still matches the expected uncompensated state (owner `{}`, status `{:?}`, iteration {}); resume or delete the loop with /ralph instead of accepting supersession",
             state.name, state.owner_session_id, state.status, state.iteration
         )))
     }
