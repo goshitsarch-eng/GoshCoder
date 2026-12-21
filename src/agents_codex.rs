@@ -1718,10 +1718,7 @@ fn thread_servers(servers: &[agents::McpServer]) -> (Map<String, Value>, Vec<Str
                 let tool_name = raw_tool.trim();
                 if matches!(
                     tool_name,
-                    crate::agents_relay::ADVISOR_TOOL
-                        | crate::agents_relay::AUDIT_RESULT_TOOL
-                        | crate::agents_relay::HARDENING_RESOLUTION_TOOL
-                        | crate::agents_relay::TOOL
+                    crate::agents_relay::ADVISOR_TOOL | crate::agents_relay::TOOL
                 ) {
                     tool_approvals
                         .insert(tool_name.to_owned(), json!({"approval_mode": "approve"}));

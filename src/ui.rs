@@ -190,13 +190,10 @@ pub fn sidebar_width(total: u16) -> u16 {
 }
 
 fn render_main(frame: &mut Frame, area: Rect, app: &App, compact: bool) {
-    let active_panel = if let Some(panel) = app.auto_panel.as_ref() {
-        Some((panel.view(), &panel.first_visible))
-    } else {
-        app.advisor_panel
-            .as_ref()
-            .map(|panel| (panel.view(), &panel.first_visible))
-    };
+    let active_panel = app
+        .advisor_panel
+        .as_ref()
+        .map(|panel| (panel.view(), &panel.first_visible));
     if let Some((view, first_visible)) = active_panel {
         // The settings take the place of the transcript and the composer;
         // the header and one status row stay, so a response still running
@@ -1864,7 +1861,6 @@ fn pinned_roster_strip(team: &TeamSidebarView, width: usize) -> Vec<Line<'static
             crate::activity::RoleId::Executor => "EXEC",
             crate::activity::RoleId::Advisor => "ADV ",
             crate::activity::RoleId::Arbitrator => "ARB ",
-            crate::activity::RoleId::DecisionEngine => "JEV ",
             crate::activity::RoleId::Summarizer => "SUM ",
             crate::activity::RoleId::MissionManager => "RLPH",
             crate::activity::RoleId::Lifecycle => "LIFE",
@@ -4533,7 +4529,7 @@ mod tests {
                     ],
                 },
                 TeamRoleCard {
-                    role: RoleId::DecisionEngine,
+                    role: RoleId::Lifecycle,
                     role_label: "Decision engine".to_owned(),
                     reasoning_badge: String::new(),
                     model_short: "Jev 1.14".to_owned(),
@@ -4728,11 +4724,11 @@ mod tests {
         use crate::agents::{
             AllowanceKind, AllowanceSnapshot, AllowanceWindow, DEFAULT_ALLOWANCE_STALE_MS,
         };
+        use crate::provider_usage::BudgetSnapshot;
         use crate::provider_usage::{
             ConfiguredProviderTarget, MeteredModelDelta, ProviderUsageInput, build_provider_usage,
         };
         use crate::providers::OpenRouterKeyBalance;
-        use crate::summarizer::BudgetSnapshot;
 
         let muse_snap = AllowanceSnapshot {
             provider: "muse-code".to_owned(),
@@ -5361,7 +5357,7 @@ mod tests {
                     ],
                 },
                 TeamRoleCard {
-                    role: RoleId::DecisionEngine,
+                    role: RoleId::Lifecycle,
                     role_label: "Decision engine".to_owned(),
                     reasoning_badge: String::new(),
                     model_short: "Jev 1.14".to_owned(),

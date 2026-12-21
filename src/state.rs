@@ -97,7 +97,6 @@ pub enum Action {
     /// What the advisor settings panel asked for.
     Advisor(crate::advisor_ui::Command),
     /// What the Auto Mode configuration panel asked for.
-    Auto(crate::auto_ui::Command),
     /// What the interactive configuration wizard asked for.
     Wizard(crate::setup_wizard::WizardAction),
 }
@@ -167,7 +166,6 @@ pub struct App {
     /// The advisor settings panel, which takes the keyboard while open.
     pub advisor_panel: Option<crate::advisor_ui::Panel>,
     /// The Auto Mode configuration/profiles/rubric/history panel.
-    pub auto_panel: Option<crate::auto_ui::Panel>,
     /// The 10-stage interactive configuration wizard (`/setup` / `/settings`).
     pub setup_wizard: Option<crate::setup_wizard::SetupWizard>,
     /// Context use for the status line when the sidebar is hidden.
@@ -412,7 +410,6 @@ impl App {
             queued: Vec::new(),
             prompt: None,
             advisor_panel: None,
-            auto_panel: None,
             setup_wizard: None,
             context_hint: String::new(),
             pasted_blocks: Vec::new(),
@@ -766,10 +763,6 @@ impl App {
             return Action::Wizard(wizard.handle_key(key));
         }
 
-        if let Some(panel) = self.auto_panel.as_mut() {
-            return panel.handle_key(key).map_or(Action::None, Action::Auto);
-        }
-
         if let Some(panel) = self.advisor_panel.as_mut() {
             return panel.handle_key(key).map_or(Action::None, Action::Advisor);
         }
@@ -1058,10 +1051,6 @@ impl App {
         // pasted paths or model search queries never leak into the hidden composer.
         if let Some(wizard) = self.setup_wizard.as_mut() {
             wizard.handle_paste(&crate::markdown::sanitize_terminal_text(text));
-            return;
-        }
-        if let Some(panel) = self.auto_panel.as_mut() {
-            panel.paste(&crate::markdown::sanitize_terminal_text(text));
             return;
         }
         if let Some(panel) = self.advisor_panel.as_mut() {
@@ -1551,39 +1540,15 @@ pub(crate) const PALETTE_COMMANDS: &[(&str, &str, bool)] = &[
         "Start, inspect and operate the engineering mission",
         true,
     ),
-    (
-        "/auto",
-        "Configure or inspect Intelligent Auto Mode (Jev)",
-        true,
-    ),
-    (
-        "/setup",
-        "Open the interactive 10-stage configuration wizard",
-        true,
-    ),
+    ("/setup", "Open the nine-step team setup wizard", true),
     (
         "/settings",
-        "Edit GoshCoder team, Git, and failover settings in the wizard",
+        "Edit the team, authorization, budgets and Git settings in the wizard",
         true,
-    ),
-    (
-        "/config",
-        "Validate, export, import, or roll back configurations",
-        false,
     ),
     (
         "/git",
         "Inspect Git automation, create a checkpoint, or publish verified work",
-        false,
-    ),
-    (
-        "/failover",
-        "Inspect provider failover status, test, approve, or restore original team",
-        false,
-    ),
-    (
-        "/scope",
-        "Inspect or authorize mission scope & roadmap progression",
         false,
     ),
     ("/system", "Show or replace system prompt", false),
@@ -1834,24 +1799,6 @@ fn subcommand_suggestions(input: &str) -> Option<Vec<Suggestion>> {
         ),
     ];
     let lowered = input.to_lowercase();
-    if let Some(rest) = lowered.strip_prefix("/auto ") {
-        let typed = rest.trim_start();
-        if typed.contains(char::is_whitespace) {
-            return Some(Vec::new());
-        }
-        return Some(
-            crate::auto_ui::subcommand_suggestions()
-                .into_iter()
-                .filter_map(|mut s| {
-                    let word = s.label.strip_prefix("/auto ")?.to_owned();
-                    word.starts_with(typed).then(|| {
-                        s.label = word;
-                        s
-                    })
-                })
-                .collect(),
-        );
-    }
     let (prefix, words) = GATEWAYS
         .iter()
         .find(|(prefix, _)| lowered.starts_with(prefix))?;

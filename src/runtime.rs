@@ -97,19 +97,11 @@ pub struct SessionConfig {
     /// for this session, it stands; unsaid, what the user saved in the
     /// interface (`/permissions … always`) applies.
     pub permissions_from_flag: bool,
-    /// Optional session override for Auto Mode (`-auto`, `-auto=assisted`, `-auto=full`, `-auto=manual`).
-    /// Default `None` respects saved configuration (which defaults to `Manual`).
-    pub auto_mode: Option<crate::auto_config::OperatingMode>,
     /// Optional isolated agent configuration directory override (used by tests to
     /// guarantee hermeticity without reading or writing `~/.goshcoder/agent`).
     pub agent_dir: Option<PathBuf>,
-    /// True when invoked from a `goshcoder auto <subcommand>` management CLI
-    /// command so `prepare_session` remains free of startup Auto Mode mutations
-    /// (such as auto-pausing or silently applying profiles before dispatch).
-    pub auto_cli_management: bool,
-    /// True for strictly read-only CLI inspection commands (`auto status`, `git status`,
-    /// `failover status`, `scope status`) so startup NEVER mutates workspace state, bumps
-    /// `state_revision`, restores config files, or prunes journals of a concurrently active session.
+    /// True for read-only CLI inspection commands (`mission status`, `git status`)
+    /// so startup never writes workspace or mission state.
     pub auto_read_only: bool,
 }
 
@@ -142,9 +134,7 @@ impl Default for SessionConfig {
             agent_permissions: crate::agents::Permissions::Ask,
             tools_from_flag: false,
             permissions_from_flag: false,
-            auto_mode: None,
             agent_dir: None,
-            auto_cli_management: false,
             auto_read_only: false,
         }
     }
@@ -200,13 +190,10 @@ impl Drop for TrustOpLockGuard<'_> {
 
 /// An initialized session plus the objects whose lifetime must outlast tools.
 pub struct PreparedSession {
-    /// Unified live activity tracker shared across Executor, Advisor, Arbitrator,
-    /// Jev, Summarizer, Ralph, Lifecycle, and Background Jobs.
+    /// Live activity of every role, for the status line and the sidebar.
     pub activity: crate::activity::ActivityTracker,
     /// Authoritative background job registry and long-running test monitor.
     pub background: crate::background::BackgroundJobManager,
-    /// Optional Auto Mode intelligent orchestration runtime (Manual / off by default).
-    pub auto: crate::auto_runtime::AutoRuntime,
     /// The 3.0 three-model engine for this workspace.
     pub mission: crate::mission_runtime::MissionRuntime,
     /// The model advisor: gates, the `consult_advisor` tool and the
@@ -236,6 +223,8 @@ pub struct PreparedSession {
     trust_generation: std::sync::atomic::AtomicU64,
     explicit_system_prompt: Mutex<String>,
     pub config: SessionConfig,
+    /// The agent configuration directory (`~/.goshcoder/agent` unless overridden).
+    agent_dir: PathBuf,
     /// The catalog this session resolves models through; background work
     /// (the Aperture refresh) reads the same gateway state the picker shows.
     pub catalog: Catalog,
@@ -256,6 +245,11 @@ impl PreparedSession {
         &self.cwd
     }
 
+    /// The agent configuration directory this session reads and writes.
+    pub fn agent_dir(&self) -> &Path {
+        &self.agent_dir
+    }
+
     /// Runs `change`, which opens another session or branch (`/resume`,
     /// `/fork`, `/import`, `/clone`), with the side threads detached, then
     /// gives them the threads that session saved. pi-btw ties side threads to
@@ -273,20 +267,6 @@ impl PreparedSession {
                 .replace_threads(restored_btw_threads(&self.runtime));
             // Advisory history belongs to the session it was given in.
             self.advisor.session_changed();
-            // R32-P0-06: Serialize saved-mode restoration with `trust_op_lock` and atomic
-            // trust-checked AutoRuntime state validation so concurrent `set_project_trust(false)`
-            // can NEVER be overwritten by a stale pre-revocation mode snapshot!
-            {
-                let _trust_guard = TrustOpLockGuard::lock(&self.trust_op_lock);
-                self.auto
-                    .restore_saved_mode_for_session_change_atomic(self.config.auto_mode.is_none());
-            }
-            if self.auto.is_active() {
-                self.auto.sync_session_label(&self.runtime);
-                self.sync_auto_runtime();
-                self.auto
-                    .sync_live_snapshot(&self.runtime, &self.advisor, self.ralph.as_ref());
-            }
         }
         result
     }
@@ -303,10 +283,6 @@ impl PreparedSession {
         if result.is_ok() {
             self.btw.discard_threads();
             self.advisor.session_changed();
-            if self.auto.is_active() {
-                self.auto
-                    .sync_live_snapshot(&self.runtime, &self.advisor, self.ralph.as_ref());
-            }
         }
         result
     }
@@ -360,64 +336,6 @@ impl PreparedSession {
         }
         self.advisor.apply_prompt();
         wanted
-    }
-
-    /// Synchronizes Auto Mode's structured audit/hardening tools (`submit_audit_result`,
-    /// `resolve_audit_findings`) with both the native agent tool set and the MCP relay
-    /// for driven coding agents.
-    pub fn sync_auto_tools(&self) {
-        let wanted = self.auto.wants_auto_tools();
-        let st = self.auto.state_snapshot();
-        // Keep read-only audit protection active even if paused mid-audit so
-        // pausing can never silently unlock write permissions for an audit turn.
-        let in_audit = self.auto.is_active()
-            && (st.phase.is_audit()
-                || (matches!(
-                    st.phase,
-                    crate::auto_lifecycle::LifecyclePhase::Paused
-                        | crate::auto_lifecycle::LifecyclePhase::Blocked
-                ) && st
-                    .pre_pause_phase
-                    .is_some_and(crate::auto_lifecycle::LifecyclePhase::is_audit)));
-        crate::agents_relay::set_auto_tool(wanted.then(|| self.auto.agent_auto_tool()));
-        if let Some(bridge) = crate::agents::bridge() {
-            bridge.set_auto_tools(wanted);
-            bridge.set_audit_read_only(in_audit);
-        }
-        const AUTO_TOOL_NAMES: [&str; 2] = [
-            crate::auto_lifecycle::AUDIT_RESULT_TOOL_NAME,
-            crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME,
-        ];
-        // Remove stale Auto Mode tools first so phase changes (Audit <-> Hardening <-> Implementation)
-        // always expose the exact set required for the current lifecycle phase.
-        match self.planner.as_ref() {
-            Some(planner) => planner.remove_normal_tools(&AUTO_TOOL_NAMES),
-            None => {
-                // R24-P1-08: Use atomic `update_tools` so concurrent MCP tool removals cannot be
-                // resurrected by a stale snapshot!
-                self.runtime.agent().update_tools(|tools| {
-                    tools.retain(|tool| !AUTO_TOOL_NAMES.contains(&tool.name.as_str()));
-                });
-            }
-        }
-        if wanted {
-            let tools = self.auto.tools();
-            if !tools.is_empty() {
-                self.register_tools(tools);
-            }
-        }
-    }
-
-    /// Synchronizes advisor settings/tools, Auto Mode audit/hardening tools, and
-    /// extensions after any Auto Mode profile or lifecycle phase transition.
-    pub fn sync_auto_runtime(&self) {
-        self.auto.sync_advisor_review_evidence(&self.advisor);
-        self.auto.sync_advisor_mission_scope(&self.advisor);
-        self.advisor
-            .set_phase_context(self.auto.state_snapshot().phase);
-        self.sync_advisor();
-        self.sync_auto_tools();
-        let _ = self.sync_extensions();
     }
 
     /// The session id this session's provider requests carry. It follows
@@ -600,11 +518,8 @@ impl PreparedSession {
                 )));
             }
         }
-        // R33-P0-02: Snapshot catalog environment/file lookups AND pre-expand MCP config env
-        // lookups STRICTLY BEFORE acquiring `trust_op_lock` so a Catalog callback invoking
-        // `PreparedSession::reload_templates()`, `reload_resources()`, or `mcp_reconnect()` can
-        // NEVER self-deadlock on nonrecursive `trust_op_lock`!
-        let snap_catalog = self.catalog.snapshot_env_unlocked();
+        // Pre-expand MCP config env lookups before acquiring `trust_op_lock` so a
+        // callback that reloads resources can never self-deadlock on it.
         let preloaded_mcp = self
             .mcp
             .as_ref()
@@ -642,7 +557,7 @@ impl PreparedSession {
         let (bound_root, bound_canonical, bound_trust_key, live_root, ws_path, prev_trusted) = {
             let paths = lock_value(&self.resource_paths);
             (
-                self.auto.workspace_root().to_path_buf(),
+                paths.project_root(),
                 paths.bound_project_root_canonical(),
                 paths.bound_trust_key(),
                 paths.discover_live_project_root(),
@@ -666,7 +581,7 @@ impl PreparedSession {
         // immutable startup-frozen `bound_trust_key` so neither retargeting a startup alias NOR
         // replacing the canonical directory itself can misdirect `/trust off` onto another key!
         let root = bound_root;
-        let agent_dir = self.auto.agent_dir().to_path_buf();
+        let agent_dir = self.agent_dir.clone();
         // R30-P1-01 + R31-P1-01: Snapshot ACTUAL live in-memory Advisor store, full override state
         // (including `unavailable_cooldowns`!), ResourceSet, and executor bindings BEFORE any write.
         let prev_advisor_store = self.advisor.snapshot_store();
@@ -680,7 +595,6 @@ impl PreparedSession {
         let rollback_all =
             |mut msg: String,
              published_trust: Option<config::TrustPublishReport>,
-             auto_rb: Option<crate::auto_runtime::AutoTrustRollbackSnapshot>,
              restore_exec: bool,
              trust_guard: TrustOpLockGuard<'_>,
              mut deferred_events: agent::AgentEventDeferGuard,
@@ -734,6 +648,7 @@ impl PreparedSession {
                 }
                 if disk_trusted_now != prev_trusted {
                     allow_restore_live_prev = false;
+                    self.mission.set_project_trusted(disk_trusted_now);
                     let synced_paths = self.resource_paths();
                     let synced_resources = resources::discover(&synced_paths)
                         .unwrap_or_else(|_| resources::ResourceSet::default());
@@ -772,13 +687,6 @@ impl PreparedSession {
                                 "; WARNING: untrusted advisor reload failed ({adv_err}); enforced untrusted in-memory advisor store"
                             ));
                         }
-                        if let Err(auto_err) = self.auto.reload_trust_with_rollback_snapshot(false)
-                        {
-                            msg.push_str(&format!(
-                                "; WARNING: untrusted auto reload failed ({auto_err}); enforced untrusted in-memory safe mode"
-                            ));
-                            self.auto.force_untrusted_in_memory_safe_mode(&msg);
-                        }
                         self.advisor.clear_profile_override_without_prompt();
                         self.sync_advisor_without_catalog_refresh();
                         self.runtime
@@ -816,18 +724,6 @@ impl PreparedSession {
                             "; WARNING: advisor trust rollback ALSO failed ({rb_err})"
                         ));
                     }
-                    if let Some(snap) = auto_rb
-                        && let Err(rb_err) = self.auto.restore_trust_rollback_snapshot(snap)
-                    {
-                        if !prev_trusted {
-                            self.auto.force_untrusted_in_memory_safe_mode(&format!(
-                                "auto trust rollback failed ({rb_err})"
-                            ));
-                        }
-                        msg.push_str(&format!(
-                            "; WARNING: auto trust rollback ALSO failed ({rb_err})"
-                        ));
-                    }
                     *lock_resources(&self.resources) = prev_resources.clone();
                     if restore_exec {
                         self.runtime
@@ -849,7 +745,7 @@ impl PreparedSession {
                 self.advisor.refresh_target_statuses_unlocked();
                 self.advisor.publish_composed_prompt();
                 if let Some(pause_reason) = post_drop_recovery_pause {
-                    self.auto.install_transition_recovery_pause(pause_reason);
+                    self.runtime.notice_sender().push("Trust", pause_reason);
                 }
                 RuntimeError::Resource(msg)
             };
@@ -862,7 +758,6 @@ impl PreparedSession {
             return Err(rollback_all(
                 format!("reload advisor trust: {error}"),
                 None,
-                None,
                 false,
                 trust_op_guard,
                 deferred_agent_events,
@@ -872,24 +767,6 @@ impl PreparedSession {
         // 2. Reload Auto runtime (Rank 1 -> Rank 3) — defer revocation `state.json` persistence
         //    until Step 4 (after `trusted-projects.json` publishes in Step 3) so a Step-3
         //    pre-publish failure NEVER leaves a mutated `state.json` on disk!
-        let auto_rollback = match self
-            .auto
-            .reload_trust_with_rollback_snapshot_deferred_persist(trusted)
-        {
-            Ok(snap) => snap,
-            Err(error) => {
-                drop(trust_lifecycle_guard);
-                return Err(rollback_all(
-                    format!("reload auto trust: {error}"),
-                    None,
-                    None,
-                    false,
-                    trust_op_guard,
-                    deferred_agent_events,
-                    deferred_advisor_prompt,
-                ));
-            }
-        };
         // 3. Persist trust boundary — R38-P0-09: distinguish pre-publish failures (disk unchanged;
         //    rollback safe) from post-rename Unix parent-directory sync failures (rename ALREADY
         //    visibly published the trust decision on disk!).
@@ -931,7 +808,6 @@ impl PreparedSession {
                 return Err(rollback_all(
                     err_msg,
                     None,
-                    Some(auto_rollback),
                     false,
                     trust_op_guard,
                     deferred_agent_events,
@@ -939,7 +815,6 @@ impl PreparedSession {
                 ));
             }
         };
-        self.auto.mark_trust_file_authoritative();
         {
             let mut paths = lock_value(&self.resource_paths);
             paths.trust_project = trusted;
@@ -954,7 +829,6 @@ impl PreparedSession {
                 return Err(rollback_all(
                     format!("reload resources after trust change: {error}"),
                     Some(trust_publish_report),
-                    Some(auto_rollback),
                     false,
                     trust_op_guard,
                     deferred_agent_events,
@@ -967,31 +841,8 @@ impl PreparedSession {
         // pre-lock `snap_catalog` and ALREADY-HELD `trust_lifecycle_guard` (zero live Catalog
         // callbacks while `trust_op_lock` is held!). On error, atomically restore every exact
         // in-memory snapshot!
-        if !trusted {
-            let persist_pending_revocation_state = auto_rollback.deferred_revocation_state_persist;
-            if let Err(error) = self
-                .auto
-                .reconcile_live_bindings_after_trust_revocation_with_guard_and_catalog(
-                    &snap_catalog,
-                    &self.runtime,
-                    &self.advisor,
-                    trust_lifecycle_guard,
-                    persist_pending_revocation_state,
-                )
-            {
-                return Err(rollback_all(
-                    format!("reconcile live bindings after trust revocation: {error}"),
-                    Some(trust_publish_report),
-                    Some(auto_rollback),
-                    true,
-                    trust_op_guard,
-                    deferred_agent_events,
-                    deferred_advisor_prompt,
-                ));
-            }
-        } else {
-            drop(trust_lifecycle_guard);
-        }
+        drop(trust_lifecycle_guard);
+        self.mission.set_project_trusted(trusted);
         let my_trust_gen = self
             .trust_generation
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
@@ -1039,7 +890,7 @@ impl PreparedSession {
         deferred_advisor_prompt.flush();
         self.advisor.refresh_target();
         if let Some(reason) = grant_published_revert_failed_reason {
-            self.auto.install_transition_recovery_pause(reason);
+            self.runtime.notice_sender().push("Trust", reason);
         }
         if let Some(warn) = trust_dir_sync_warning {
             self.runtime.notice_sender().push("Trust", warn);
@@ -1980,49 +1831,6 @@ pub fn prepare_session_with_advisor(
     runtime.agent().set_activity_tracker(activity.clone());
     advisor.set_activity_tracker(activity.clone());
     let background = crate::background::BackgroundJobManager::new();
-    let project_root = resource_paths.project_root().to_path_buf();
-    let startup_seq_replies = runtime.agent().sequenced_executor_replies_snapshot();
-    let attached_session_id = runtime.id();
-    let attached_session_path = runtime.handle().map(|h| h.path);
-    let attached_session_repaired_or_skipped = runtime.startup_repaired_or_skipped();
-    // R37-P0-01 + R39-P0-01: Allocate ONE unique runtime transition-owner token, acquire the
-    // continuous cross-process owner lock under THAT token BEFORE constructing `AutoRuntime`, and
-    // pass the exact token into `AutoRuntime` so nested startup/recovery/state saves share the
-    // exact runtime owner capability while strictly blocking concurrent peer processes/runtimes!
-    let startup_owner_token = crate::auto_lifecycle::allocate_transition_owner_token();
-    let (_startup_tx_owner_lock, startup_owner_state) = if config.auto_read_only {
-        (
-            None,
-            crate::auto_runtime::StartupOwnerGuardState::AcquireHere,
-        )
-    } else {
-        match crate::auto_lifecycle::try_lock_transition_owner_for(
-            &agent_dir,
-            &project_root,
-            startup_owner_token,
-        ) {
-            Ok(Some(guard)) => (
-                Some(guard),
-                crate::auto_runtime::StartupOwnerGuardState::HeldByCaller(startup_owner_token),
-            ),
-            Ok(None) => (
-                None,
-                crate::auto_runtime::StartupOwnerGuardState::ContendedByPeer,
-            ),
-            Err(err) => (
-                None,
-                crate::auto_runtime::StartupOwnerGuardState::LockCheckFailed(err),
-            ),
-        }
-    };
-    let attached_sids: Vec<&str> = attached_session_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .into_iter()
-        .collect();
-    let startup_advisor_gates =
-        advisor.hardening_gate_observation_for_hardening(&[], true, &attached_sids, 0);
     let mission = crate::mission_runtime::MissionRuntime::open(
         &agent_dir,
         &cwd,
@@ -2034,285 +1842,38 @@ pub fn prepare_session_with_advisor(
         runtime.notice_sender(),
         config.auto_read_only,
     );
-    let auto = crate::auto_runtime::AutoRuntime::new_with_startup_owner_guard(
-        agent_dir,
-        project_root,
-        cwd.clone(),
-        resource_paths.trust_project,
-        catalog.clone(),
-        runtime.agent().responder(),
-        runtime.notice_sender(),
-        runtime.custom_recorder(),
-        config.auto_mode,
-        activity.clone(),
-        background.clone(),
-        config.auto_read_only,
-        Some(startup_seq_replies),
-        attached_session_id.as_deref(),
-        attached_session_path.as_deref(),
-        attached_session_repaired_or_skipped,
-        !config.no_session,
-        startup_owner_state,
-        Some(&startup_advisor_gates),
-    );
-    auto.set_startup_model_from_flag(config.model_from_flag);
-    auto.set_advisor_evidence_sync(advisor.evidence_sync_handle());
-    if !config.auto_read_only && !auto.startup_writes_deferred() {
-        auto.reconcile_pending_compaction_recording_with_owner(&runtime, true);
-        auto.reconcile_quarantined_external_sessions_with_owner(true);
-        auto.reconcile_ralph_ownership_after_recovery_with_owner(ralph.as_ref(), true);
-    }
-    auto.sync_advisor_review_evidence(&advisor);
-    auto.set_advisor_mission_scope_sync(advisor.mission_scope_sync_handle());
-    auto.set_advisor_objective_sync(advisor.authoritative_objective_sync_handle());
-    auto.sync_advisor_mission_scope(&advisor);
-    // R23-P2-01: Strict read-only status sessions MUST NOT create journal directories or lock files!
-    if !config.auto_read_only {
-        advisor.attach_accounting_journal(
-            auto.agent_dir().to_path_buf(),
-            auto.workspace_root().to_path_buf(),
-            auto.advisor_accounting_hwm(),
-        );
-    }
     {
-        // R11-02 (Round 17): Immediately persist failed advisor accounting journal fallback
-        // events alongside `accounting_recovery_blocker` in workspace state so a crash before
-        // sync or journal repair NEVER loses advisor/arbitrator expenditure!
-        let auto_adv_err = auto.clone();
-        advisor.set_accounting_journal_error_hook(Some(Arc::new(move |ev, err| {
-            auto_adv_err.record_advisor_journal_fallback(ev, err);
-        })));
-    }
-    {
-        let auto_bound = auto.clone();
-        advisor.set_mission_boundary_guard(Some(Arc::new(move |path| {
-            auto_bound.check_mission_workspace_boundary(path)
-        })));
-    }
-    {
-        // R7-12 + R10-04: Gate every advisor AND arbitrator attempt against their distinct
-        // live Auto Mode budgets with atomic in-flight reservation!
-        let auto_budget = auto.clone();
-        advisor.set_attempt_budget_gate(Some(Arc::new(
-            move |target, prior_calls, usage, billing_kind, reserve| {
-                auto_budget.check_advisor_attempt_budget(
-                    target,
-                    prior_calls,
-                    usage,
-                    billing_kind,
-                    reserve,
-                )
-            },
-        )));
-        let auto_arb_budget = auto.clone();
-        advisor.set_arbitrator_attempt_budget_gate(Some(Arc::new(
-            move |target, prior_calls, usage, billing_kind, reserve| {
-                auto_arb_budget.check_arbitrator_attempt_budget(
-                    target,
-                    prior_calls,
-                    usage,
-                    billing_kind,
-                    reserve,
-                )
-            },
-        )));
-    }
-    if let Some(ref ralph_rt) = ralph {
-        // R7-01 + R10-01: Enforce mission-scope authorization on exact immutable queued Ralph
-        // iteration payloads BEFORE `next_iteration` advances or queues follow-ups!
-        let auto_dispatch = auto.clone();
-        ralph_rt.set_dispatch_guard(Some(Arc::new(move |payload, auto_owned| {
-            let cancel = crate::agent::CancellationToken::default();
-            auto_dispatch
-                .authorize_final_ralph_dispatch_with_provenance(payload, auto_owned, &cancel)
-        })));
-        // 2.4.3: Append authoritative parent-mission, lifecycle restoration, delegated
-        // engineering authority, and Git policy context after every Ralph iteration footer.
-        let auto_ctx = auto.clone();
-        ralph_rt.set_prompt_context_provider(Some(Arc::new(move || {
-            auto_ctx.format_authoritative_mission_context_block()
-        })));
-        // 2.4.3: Intelligently triage `<promise>BLOCKED</promise>` before Full Auto suspends
-        // an active Ralph loop, distinguishing routine/authorized decisions from genuine
-        // human authorization boundaries.
-        let auto_blk = auto.clone();
-        let adv_weak = advisor.weak_handle();
-        ralph_rt.set_blocked_handler(Some(Arc::new(move |loop_state, assistant| {
-            let adv_view = adv_weak.upgrade();
-            auto_blk.handle_executor_ralph_blocked(loop_state, assistant, adv_view.as_ref())
-        })));
-    }
-    if let Some(ref dispute) = auto.state_snapshot().pending_arbitration_dispute {
-        advisor.restore_pending_standoff_arbitration(dispute);
+        let probe = mission.clone();
+        advisor.set_mission_probe(Arc::new(move || probe.is_running()));
     }
     if let Some(bridge) = crate::agents::bridge() {
         bridge.set_background_wait(std::time::Duration::from_secs(
-            auto.settings().background_max_wait_seconds,
+            mission.team().verification.timeout_seconds.max(60),
         ));
     }
     let _runtime_sub = {
-        fn extract_git_edit_paths(
-            tool_name: &str,
-            arguments: &std::collections::BTreeMap<String, serde_json::Value>,
-        ) -> Vec<String> {
-            let tool_lower = tool_name.to_ascii_lowercase();
-            let is_edit_tool = matches!(
-                tool_lower.as_str(),
-                "write"
-                    | "edit"
-                    | "multiedit"
-                    | "notebookedit"
-                    | "patch"
-                    | "apply_patch"
-                    | "create_file"
-                    | "write_file"
-                    | "edit_file"
-                    | "replace_file_content"
-                    | "multi_replace_file_content"
-            ) || tool_lower.ends_with("_write")
-                || tool_lower.ends_with("_edit")
-                || tool_lower.ends_with("_multiedit")
-                || tool_lower.contains("file_change")
-                || tool_lower.contains("filechange");
-            if !is_edit_tool {
-                return Vec::new();
-            }
-            let mut out = Vec::new();
-            for key in [
-                "path",
-                "file_path",
-                "filePath",
-                "target_file",
-                "TargetFile",
-                "filename",
-                "notebook_path",
-            ] {
-                if let Some(p) = arguments.get(key).and_then(serde_json::Value::as_str)
-                    && !p.trim().is_empty()
-                {
-                    out.push(p.trim().to_owned());
-                }
-            }
-            if let Some(files) = arguments.get("files").and_then(serde_json::Value::as_array) {
-                for item in files {
-                    if let Some(p) = item.as_str().or_else(|| {
-                        item.get("path")
-                            .or_else(|| item.get("file_path"))
-                            .and_then(serde_json::Value::as_str)
-                    }) && !p.trim().is_empty()
-                    {
-                        out.push(p.trim().to_owned());
-                    }
-                }
-            }
-            out
-        }
         let act = activity.clone();
         let bg = background.clone();
-        let auto_ref = auto.clone();
+        let mission_ref = mission.clone();
         let adv_bg_reconcile = advisor.background_reconciler();
         let agent_ref = runtime.agent().clone();
-        let git_turn_before: std::sync::Arc<
-            std::sync::Mutex<std::collections::BTreeMap<String, String>>,
-        > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new()));
         runtime.agent().subscribe(move |event| {
             use crate::activity::{ActivityState, RoleId};
             match event.kind {
-                agent::EventKind::AgentStart => {
-                    if auto_ref.settings().git.mode != crate::git_auto::GitAutomationMode::Manual {
-                        let snap = auto_ref.capture_git_turn_baseline();
-                        if let Ok(mut guard) = git_turn_before.lock() {
-                            *guard = snap;
-                        }
-                    }
-                }
-                agent::EventKind::AgentEnd => {
-                    if auto_ref.settings().git.mode != crate::git_auto::GitAutomationMode::Manual {
-                        let before = git_turn_before
-                            .lock()
-                            .map(|g| g.clone())
-                            .unwrap_or_default();
-                        auto_ref.attribute_git_turn_changes(&before);
-                    }
-                }
                 agent::EventKind::ToolExecutionStart => {
                     if event.tool_name != advisor::TOOL_NAME {
                         let (model, _, _, _) = agent_ref.model_and_streaming_meta();
                         act.set_role(
                             RoleId::Executor,
                             ActivityState::ExecutingTool,
-                            crate::auto_runtime::short_model_display(&model.id),
+                            crate::provider_usage::short_model_display(&model.id),
                             format!("Running {}", event.tool_name),
                             Some(format!("Executing tool `{}`", event.tool_name)),
                             None,
                         );
                     }
-                    // B01 + 2.4.3: Validate previously agent-owned paths BEFORE a subsequent
-                    // editing tool executes so intervening human edits are permanently
-                    // detected and marked ambiguous. For external coding agents (muse-code,
-                    // claude-code, codex-cli) whose `ToolExecutionStart` JSON events arrive
-                    // asynchronously concurrently with or after the external agent writes to
-                    // disk, validate against the synchronous `AgentStart` pre-turn snapshot
-                    // instead of hashing the mid-write disk file against HEAD.
-                    if auto_ref.settings().git.mode != crate::git_auto::GitAutomationMode::Manual {
-                        let (model, _, _, _) = agent_ref.model_and_streaming_meta();
-                        let is_external_agent = crate::agents::is_agent_provider(&model.provider);
-                        if is_external_agent {
-                            let before = git_turn_before
-                                .lock()
-                                .map(|g| g.clone())
-                                .unwrap_or_default();
-                            for p in extract_git_edit_paths(&event.tool_name, &event.arguments) {
-                                auto_ref.validate_git_pre_edit_external_turn(Path::new(&p), &before);
-                            }
-                        } else {
-                            let cancel = agent_ref.run_cancellation();
-                            for p in extract_git_edit_paths(&event.tool_name, &event.arguments) {
-                                auto_ref.validate_git_pre_edit_cancellable(Path::new(&p), Some(&cancel));
-                            }
-                        }
-                    }
                 }
                 agent::EventKind::ToolExecutionEnd => {
-                    // Record agent-owned modified paths for deterministic Git provenance.
-                    // R6-10: Prefer exact preimage/postimage fingerprints captured inside
-                    // `FILE_MUTATIONS` lock by `tools.rs` so intervening pre-read and
-                    // post-write external modifications are NEVER absorbed as agent-owned!
-                    if !event.is_error
-                        && auto_ref.settings().git.mode
-                            != crate::git_auto::GitAutomationMode::Manual
-                    {
-                        let exact_prov = event
-                            .result
-                            .as_ref()
-                            .and_then(|r| r.details.as_ref())
-                            .and_then(|d| d.get("gitProvenance"))
-                            .and_then(|gp| {
-                                let p = gp.get("path")?.as_str()?;
-                                let pre = gp.get("preFingerprint")?.as_str()?;
-                                let pre_existed =
-                                    gp.get("preExisted").and_then(serde_json::Value::as_bool).unwrap_or(true);
-                                let post = gp.get("postFingerprint")?.as_str()?;
-                                Some((p.to_owned(), pre.to_owned(), pre_existed, post.to_owned()))
-                            });
-                        let cancel = agent_ref.run_cancellation();
-                        if let Some((path_s, pre_fp, pre_existed, post_fp)) = exact_prov {
-                            auto_ref.record_git_exact_agent_edit_cancellable(
-                                Path::new(&path_s),
-                                &pre_fp,
-                                pre_existed,
-                                &post_fp,
-                                Some(&cancel),
-                            );
-                        } else {
-                            for p in extract_git_edit_paths(&event.tool_name, &event.arguments) {
-                                auto_ref.record_git_agent_edit_cancellable(
-                                    Path::new(&p),
-                                    Some(&cancel),
-                                );
-                            }
-                        }
-                    }
                     let tool_result_text = event
                         .result
                         .as_ref()
@@ -2353,7 +1914,6 @@ pub fn prepare_session_with_advisor(
                                 "No active background jobs",
                             );
                         }
-                        auto_ref.persist_background_jobs();
                     }
                     match crate::agents::background_of(&event.arguments, event.result.as_ref()) {
                         crate::agents::Background::Started if !event.is_error => {
@@ -2383,8 +1943,8 @@ pub fn prepare_session_with_advisor(
                                 );
                             let (model, _, _, _) = agent_ref.model_and_streaming_meta();
                             let sid = agent_ref.session_id();
-                            let phase = auto_ref.state_snapshot().phase.as_str().to_owned();
-                            let timeout = auto_ref.settings().background_max_wait_seconds;
+                            let phase = mission_ref.phase_label();
+                            let timeout = mission_ref.team().verification.timeout_seconds.max(60);
                             let owned = pid.is_some() || pgid.is_some();
                             let limitation = if owned || model.provider == "muse-code" {
                                 None
@@ -2432,7 +1992,6 @@ pub fn prepare_session_with_advisor(
                                 Some(format!("Background job `{}` running", rec.display_label())),
                                 Some(rec.timeout_seconds),
                             );
-                            auto_ref.persist_background_jobs();
                         }
                         crate::agents::Background::Ended { call, confirmed } => {
                             let command = event
@@ -2463,7 +2022,6 @@ pub fn prepare_session_with_advisor(
                                     "No active background jobs",
                                 );
                             }
-                            auto_ref.persist_background_jobs();
                         }
                         _ => {
                             if event.tool_name != advisor::TOOL_NAME {
@@ -2490,55 +2048,9 @@ pub fn prepare_session_with_advisor(
             }
         })
     };
-    // R9-01: Install engine-level final executor authorization boundary on `runtime.agent()`
-    // so EVERY executor send (prompts, streaming steering, `/steer`, `/followup`, queued
-    // follow-ups, interactive workers, and merged dispatches) passes scope & block checks!
-    {
-        let auto_send_guard = auto.clone();
-        let mission_send_guard = mission.clone();
-        runtime
-            .agent()
-            .set_before_executor_send(Some(Arc::new(move |pending, cancel| {
-                // A 3.0 mission owns its own dispatches; the 2.x gate has
-                // nothing to say about them.
-                if mission_send_guard.is_active() {
-                    let mut logical: Vec<(usize, llm::Message)> =
-                        pending.originating_turn_users.clone();
-                    logical.extend(pending.existing_trailing_users.iter().cloned());
-                    return Ok(crate::agent::ValidatedSendBinding {
-                        auth_fingerprint: String::new(),
-                        trailing_users_digest: crate::agent::trailing_users_digest(
-                            &pending.session_id,
-                            &logical,
-                        ),
-                        validated_user_entries: Vec::new(),
-                    });
-                }
-                auto_send_guard.authorize_pending_executor_messages(pending, cancel)
-            })));
-        // R10-01 + R11-02: Install per-provider-request admission & executor/audit/specialist
-        // budget gate so mission scope/policy changes AND post-tool continuations inside a
-        // single turn are atomically enforced immediately before `responder(...)`!
-        let auto_req_budget = auto.clone();
-        let mission_req_guard = mission.clone();
-        runtime.agent().set_before_provider_request(Some(Arc::new(
-            move |model, auth, expected_binding, session_id, _cancel| {
-                if mission_req_guard.is_active() {
-                    return Ok(crate::agent::ExecutorRequestLease::noop());
-                }
-                auto_req_budget.check_and_reserve_executor_request_with_binding(
-                    model,
-                    auth,
-                    expected_binding,
-                    Some(session_id),
-                )
-            },
-        )));
-    }
     let prepared = PreparedSession {
         activity,
         background,
-        auto,
         mission,
         advisor,
         btw,
@@ -2553,6 +2065,7 @@ pub fn prepare_session_with_advisor(
         trust_generation: std::sync::atomic::AtomicU64::new(0),
         explicit_system_prompt: Mutex::new(config.system_prompt.clone()),
         config,
+        agent_dir,
         catalog: catalog.clone(),
         desktop,
         mcp,
@@ -2561,132 +2074,10 @@ pub fn prepare_session_with_advisor(
     prepared.aperture_session_start();
     prepared.omni_session_start();
     prepared.mcp_session_start();
-    // When resuming an existing session (`-continue` / `-resume`) without an
-    // explicit `-auto=...` override, restore the workspace's active Auto Mode
-    // mission so interrupted audits/hardening do not silently drop into Manual
-    // mode with `submit_audit_result` disabled.
-    let st_initial = prepared.auto.state_snapshot();
-    let has_active_mission = !matches!(
-        st_initial.phase,
-        crate::auto_lifecycle::LifecyclePhase::Idle
-            | crate::auto_lifecycle::LifecyclePhase::Completed
-            | crate::auto_lifecycle::LifecyclePhase::Cancelled
-    ) && (st_initial.task_id > 0
-        || !st_initial.active_profile.is_empty()
-        || st_initial.active_audit.is_some());
-    // R36-P0-01 + R36-P1-09: Carry BOTH startup transition-owner fencing (`startup_writes_deferred`)
-    // AND mixed-config safe-mode enforcement (`startup_safe_mode_forced`) through complete session
-    // preparation so resumed-session startup can NEVER write through a live transition owner OR
-    // silently reactivate `Full` mode while conflicting configuration markers remain unresolved!
-    if (prepared.config.continue_session || prepared.config.session_ref.is_some())
-        && prepared.config.auto_mode.is_none()
-        && has_active_mission
-        && !prepared.auto.startup_writes_deferred()
-        && !prepared.auto.startup_safe_mode_forced()
-    {
-        // Restore the previously authorized mission mode when resuming that
-        // mission — even if the global default differs (e.g. Assisted default
-        // when the resumed mission was authorized in Full Auto, or deliberate
-        // Manual/Assisted choice when global is Full Auto). Never silently
-        // elevate autonomy when no prior authorized mode was persisted unless
-        // recovering a legacy pre-2.3.4 active mission opened under Manual.
-        // R30-P0-04 + R31-P0-04A: Use the single centralized resumed-mode trust predicate shared
-        // with `PreparedSession::change_session_with_btw()` so untrusted project modes are NEVER
-        // restored on startup OR interactive session switch!
-        let trust_allows_resumed_mode = prepared
-            .auto
-            .is_saved_mode_authorized_for_resume(&st_initial);
-        let restore_target = if !trust_allows_resumed_mode {
-            None
-        } else {
-            match st_initial.last_effective_mode {
-                Some(saved_mode) if saved_mode != prepared.auto.mode() => Some(saved_mode),
-                None if !prepared.auto.is_active() => Some(crate::auto_config::OperatingMode::Full),
-                _ => None,
-            }
-        };
-        if let Some(restored) = restore_target {
-            prepared
-                .auto
-                .set_session_mode_with_source(restored, "resumed-mission");
-            prepared.runtime.notice_sender().push(
-                crate::auto_runtime::NOTICE_KIND,
-                format!(
-                    "Restored {} for resumed active mission (phase: {}, profile: {}). Pass `-auto=manual` to open in Manual mode.",
-                    restored.title(),
-                    st_initial.phase.title(),
-                    if st_initial.active_profile.is_empty() {
-                        "none"
-                    } else {
-                        &st_initial.active_profile
-                    }
-                ),
-            );
-        }
-    } else if !prepared.auto.is_active()
-        && (st_initial.phase.is_audit()
-            || st_initial
-                .pre_pause_phase
-                .is_some_and(crate::auto_lifecycle::LifecyclePhase::is_audit))
-    {
-        prepared.runtime.notice_sender().push(
-            crate::auto_runtime::NOTICE_KIND,
-            "Active independent audit is persisted for this workspace, but Auto Mode is Manual: structured audit registration (`submit_audit_result`) and lifecycle progression are inactive until you run `/auto full` or `/auto resume`.".to_owned(),
-        );
-    }
-
-    if prepared.auto.is_active() && !prepared.config.auto_cli_management {
-        let st = prepared.auto.state_snapshot();
-        if !st.active_profile.is_empty() && !prepared.auto.startup_writes_deferred() {
-            prepared
-                .auto
-                .enforce_startup_profile_and_audit_independence(
-                    &prepared.runtime,
-                    &prepared.advisor,
-                    &|| prepared.sync_auto_runtime(),
-                    prepared.config.model_from_flag,
-                );
-        }
-        if let Some(notice) = st.inconsistent_audit_notice {
-            prepared
-                .runtime
-                .notice_sender()
-                .push(crate::auto_runtime::NOTICE_KIND, notice);
-        }
-        if let Some(notice) = prepared.auto.paused_verified_hardening_recovery_notice() {
-            prepared
-                .runtime
-                .notice_sender()
-                .push(crate::auto_runtime::NOTICE_KIND, notice);
-        }
-        if let Some(notice) = prepared.auto.completed_stage1_recovery_notice() {
-            prepared
-                .runtime
-                .notice_sender()
-                .push(crate::auto_runtime::NOTICE_KIND, notice);
-        }
-        if let Some(notice) = prepared.auto.completed_stage2_recovery_notice() {
-            prepared
-                .runtime
-                .notice_sender()
-                .push(crate::auto_runtime::NOTICE_KIND, notice);
-        }
-        if let Some(notice) = prepared.auto.mismatched_profile_phase_recovery_notice() {
-            prepared
-                .runtime
-                .notice_sender()
-                .push(crate::auto_runtime::NOTICE_KIND, notice);
-        }
-    }
-    prepared.sync_auto_runtime();
-    if !prepared.config.no_session && !prepared.auto.startup_writes_deferred() {
-        prepared.auto.sync_live_snapshot(
-            &prepared.runtime,
-            &prepared.advisor,
-            prepared.ralph.as_ref(),
-        );
-    }
-    drop(_startup_tx_owner_lock);
+    // The advisor's tool and the extensions' tools join the session now that
+    // every runtime piece exists.
+    prepared.sync_advisor();
+    let _ = prepared.sync_extensions();
     Ok(prepared)
 }
 
@@ -2776,7 +2167,6 @@ impl Drop for PreparedSession {
             ralph_rt.set_blocked_handler(None);
         }
         self.mission.cancel_inflight_work();
-        self.auto.clear_live_snapshot();
         if let Some(desktop) = self.desktop.take() {
             desktop.close();
         }
@@ -3480,23 +2870,6 @@ fn parse_session_flags(arguments: &[String], config: &mut SessionConfig) -> Resu
                 } else {
                     AdvisorUse::Off
                 };
-            }
-            "auto" => {
-                config.auto_mode = Some(match inline_value {
-                    None => crate::auto_config::OperatingMode::Assisted,
-                    Some("false" | "0" | "off" | "manual") => {
-                        crate::auto_config::OperatingMode::Manual
-                    }
-                    Some("true" | "1" | "on" | "assisted") => {
-                        crate::auto_config::OperatingMode::Assisted
-                    }
-                    Some("full") => crate::auto_config::OperatingMode::Full,
-                    Some(other) => {
-                        return Err(RuntimeError::Usage(format!(
-                            "-auto takes manual, assisted, or full (got {other:?})"
-                        )));
-                    }
-                });
             }
             "agent-permissions" => {
                 let value = next_value()?;

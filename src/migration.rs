@@ -374,7 +374,7 @@ pub fn preview(
     if team.verification.commands.is_empty() {
         notes.push("No managed verification command is configured; the Coder's own foreground runs are the evidence until you set `verification.commands` in team.json.".to_owned());
     }
-    team.archived_legacy = (!legacy_config.is_empty()).then(|| Value::Object(legacy_config));
+    team.archived_legacy = (!legacy_config.is_empty()).then_some(Value::Object(legacy_config));
     let team = team.sanitized();
     let team_issues = team::validate(&team, None);
 
@@ -557,24 +557,23 @@ fn build_mission(
             // Phases were never pinned; read them from the documents.
             for doc in &roadmap.documents {
                 if let Ok(content) = fs::read_to_string(workspace.join(&doc.path)) {
-                    let parsed =
-                        crate::mission_scope::parse_roadmap_markdown(&content, Some(&doc.path));
+                    let parsed = crate::roadmap::parse_roadmap_markdown(&content, Some(&doc.path));
                     for phase in parsed.phases {
                         roadmap.phases.push(RoadmapPhase {
                             id: phase.phase_id,
                             title: phase.title,
                             objectives: phase.objectives,
                             status: match phase.status {
-                                crate::mission_scope::RoadmapPhaseStatus::Completed => {
+                                crate::roadmap::RoadmapPhaseStatus::Completed => {
                                     RoadmapPhaseStatus::Completed
                                 }
-                                crate::mission_scope::RoadmapPhaseStatus::InProgress => {
+                                crate::roadmap::RoadmapPhaseStatus::InProgress => {
                                     RoadmapPhaseStatus::InProgress
                                 }
-                                crate::mission_scope::RoadmapPhaseStatus::Deferred => {
+                                crate::roadmap::RoadmapPhaseStatus::Deferred => {
                                     RoadmapPhaseStatus::Deferred
                                 }
-                                crate::mission_scope::RoadmapPhaseStatus::AuthorizedPending => {
+                                crate::roadmap::RoadmapPhaseStatus::AuthorizedPending => {
                                     RoadmapPhaseStatus::Pending
                                 }
                             },
@@ -792,15 +791,17 @@ fn build_mission(
     {
         mission.git = git_state;
     }
-    let mut metrics = Metrics::default();
-    metrics.audits = state
-        .get("auditsInTask")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    metrics.session_rotations = state
-        .get("rotationsInTask")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    let metrics = Metrics {
+        audits: state
+            .get("auditsInTask")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        session_rotations: state
+            .get("rotationsInTask")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        ..Metrics::default()
+    };
     mission.metrics = metrics;
 
     // The old pause was technical; the new engine proceeds and records why

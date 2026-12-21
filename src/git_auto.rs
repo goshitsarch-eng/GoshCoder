@@ -47,42 +47,6 @@ impl Drop for GitReaderGuard {
     }
 }
 
-/// Returns the number of currently active Git subprocess stdout/stderr reader threads (R6-19).
-#[cfg(test)]
-pub(crate) fn active_git_reader_threads() -> usize {
-    ACTIVE_GIT_READERS.load(Ordering::Acquire)
-}
-
-#[cfg(test)]
-pub(crate) fn run_git_with_env_cancellable_for_test(
-    workdir: &Path,
-    args: &[&str],
-    extra_env: &[(&str, &str)],
-    timeout: Duration,
-    cancel: Option<&CancellationToken>,
-) -> (Result<String, String>, bool) {
-    let (res, joined) =
-        run_git_with_env_cancellable_inner(workdir, args, extra_env, timeout, cancel);
-    (res.map(|o| o.stdout), joined)
-}
-
-/// Executes a bounded, cancellable Git command and returns stdout on success (R11-04).
-pub(crate) fn run_git_stdout_bounded_cancellable(
-    workdir: &Path,
-    args: &[&str],
-    timeout_secs: u64,
-    cancel: Option<&CancellationToken>,
-) -> Result<String, String> {
-    let (res, _) = run_git_with_env_cancellable_inner(
-        workdir,
-        args,
-        &[],
-        Duration::from_secs(timeout_secs.clamp(1, MAX_GIT_TIMEOUT_SECS)),
-        cancel,
-    );
-    res.map(|o| o.stdout)
-}
-
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -4087,11 +4051,6 @@ fn confirm_unborn_head_via_git(
     }
 }
 
-#[cfg(test)]
-pub(crate) fn confirm_unborn_head_via_git_for_test(repo_root: &Path) -> bool {
-    confirm_unborn_head_via_git(repo_root, Duration::from_secs(15), None)
-}
-
 impl GitOutput {
     fn combined_error(&self) -> String {
         let s = self.stderr.trim();
@@ -4164,13 +4123,6 @@ fn run_git_with_env_cancellable_inner(
 #[cfg(test)]
 thread_local! {
     static TEST_GIT_BINARY: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(test)]
-pub(crate) fn set_test_git_binary(path: Option<PathBuf>) {
-    TEST_GIT_BINARY.with(|slot| {
-        *slot.borrow_mut() = path;
-    });
 }
 
 fn run_git_with_env_and_stdin_cancellable_inner(
@@ -6069,14 +6021,6 @@ static PRE_INDEX_SYNC_TEST_HOOK: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 #[cfg(test)]
-pub(crate) fn set_pre_index_sync_test_hook(repo_root: PathBuf, hook: PreIndexSyncHook) {
-    let slot = PRE_INDEX_SYNC_TEST_HOOK.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-    slot.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(canonical_hook_key(&repo_root), hook);
-}
-
-#[cfg(test)]
 fn invoke_pre_index_sync_test_hook(repo_root: &Path) {
     let Some(slot) = PRE_INDEX_SYNC_TEST_HOOK.get() else {
         return;
@@ -6096,15 +6040,6 @@ static UNDER_LOCK_INDEX_SYNC_TEST_HOOK: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 #[cfg(test)]
-pub(crate) fn set_under_lock_index_sync_test_hook(repo_root: PathBuf, hook: PreIndexSyncHook) {
-    let slot =
-        UNDER_LOCK_INDEX_SYNC_TEST_HOOK.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-    slot.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(canonical_hook_key(&repo_root), hook);
-}
-
-#[cfg(test)]
 fn invoke_under_lock_index_sync_test_hook(repo_root: &Path) {
     let Some(slot) = UNDER_LOCK_INDEX_SYNC_TEST_HOOK.get() else {
         return;
@@ -6122,14 +6057,6 @@ fn invoke_under_lock_index_sync_test_hook(repo_root: &Path) {
 static INJECT_INDEX_REPLACE_FAILURE: std::sync::OnceLock<
     std::sync::Mutex<BTreeMap<PathBuf, String>>,
 > = std::sync::OnceLock::new();
-
-#[cfg(test)]
-pub(crate) fn set_inject_index_replace_failure_for_test(repo_root: PathBuf, reason: String) {
-    let slot = INJECT_INDEX_REPLACE_FAILURE.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
-    slot.lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(canonical_hook_key(&repo_root), reason);
-}
 
 #[cfg(test)]
 fn take_injected_index_replace_failure(repo_root: &Path) -> Option<String> {

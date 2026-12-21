@@ -156,35 +156,11 @@ pub(crate) fn is_trust_key_trusted_in(list: &Path, key: &str) -> bool {
     read_trusted_projects(list).iter().any(|k| k == key)
 }
 
-/// R42A-2-06: Authoritative disk-trust probe that distinguishes an actual absent/revoked entry
-/// (`Ok(false)`) from an unreadable/corrupt trust store (`Err(...)`) so pre-publication I/O
-/// failures do not falsely masquerade as a peer revocation during rollback.
-pub(crate) fn read_project_trust_checked(list: &Path, project_root: &Path) -> io::Result<bool> {
-    let key = trust_key(project_root);
-    read_trust_key_checked(list, &key)
-}
-
 /// R49A2-F12: Checked on-disk trust read keyed by an immutable startup-frozen trust key.
 pub(crate) fn read_trust_key_checked(list: &Path, key: &str) -> io::Result<bool> {
     Ok(read_trusted_projects_checked(list)?
         .iter()
         .any(|k| k == key))
-}
-
-/// R49A1-F02: Returns true when `key` was explicitly revoked (via standalone `goshcoder trust off`
-/// or interactive `/trust off`) and has not been re-granted since, OR when trust metadata cannot
-/// be read cleanly (fail closed for legacy unprovenanced mode fallback!).
-pub(crate) fn was_trust_key_revoked_in(list: &Path, key: &str) -> bool {
-    match read_trust_publication_meta_checked(list) {
-        Ok(Some(meta)) => meta.revoked_keys.contains(key),
-        Ok(None) => false,
-        Err(_) => true,
-    }
-}
-
-pub(crate) fn was_project_trust_revoked_in(list: &Path, project_root: &Path) -> bool {
-    let key = trust_key(project_root);
-    was_trust_key_revoked_in(list, &key)
 }
 
 pub fn set_project_trusted_in(list: &Path, project_root: &Path, trusted: bool) -> io::Result<()> {
@@ -390,15 +366,6 @@ type TrustReadHook = Box<dyn FnOnce() + Send>;
 #[cfg(test)]
 static AFTER_TRUST_READ_HOOK: OnceLock<Mutex<Option<TrustReadHook>>> = OnceLock::new();
 
-#[cfg(test)]
-pub(crate) fn arm_after_trust_read_hook_for_test(hook: Option<TrustReadHook>) {
-    let mut slot = AFTER_TRUST_READ_HOOK
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *slot = hook;
-}
-
 pub(crate) fn apply_project_trust_in_checked(
     list: &Path,
     project_root: &Path,
@@ -488,35 +455,6 @@ pub(crate) fn apply_trust_key_in_checked(
             }
         }
     }
-}
-
-/// R41A-P0-09 + R42A-2-02 + R43A-2-01 + R43A-2-07: Atomic compare-and-swap trust compensation under
-/// `lock_trusted_projects_io`. Reverts `project_root` back to `restore_to` ONLY when:
-/// 1. Authoritative checked read of `trusted-projects.json` succeeds AND equals `expected_written`,
-/// 2. `expected_write_id` is explicitly known (`Some(exp_wid)` — uncertain identity refuses
-///    compensation!), AND
-/// 3. Authoritative checked read of `trusted-projects.meta.json` matches `exp_wid` exactly
-///    (guaranteed impossible after any peer mutation because every publisher advances metadata
-///    BEFORE replacing `trusted-projects.json`!).
-///
-/// If another process independently modified or revoked trust in the meantime, preserves that
-/// authoritative on-disk state untouched and returns it.
-#[cfg(test)]
-pub(crate) fn compensate_project_trust_in_if_unchanged(
-    list: &Path,
-    project_root: &Path,
-    expected_written: bool,
-    restore_to: bool,
-    expected_write_id: Option<&str>,
-) -> io::Result<bool> {
-    let key = trust_key(project_root);
-    compensate_trust_key_in_if_unchanged(
-        list,
-        &key,
-        expected_written,
-        restore_to,
-        expected_write_id,
-    )
 }
 
 /// R49A2-F12: Atomic compare-and-swap trust compensation keyed by an immutable startup-frozen key.

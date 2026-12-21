@@ -47,12 +47,6 @@ pub fn active_discovery_workers() -> usize {
     ACTIVE_DISCOVERY_WORKERS.load(Ordering::Acquire)
 }
 
-/// Returns the number of live version-probe pipe-reader threads (R6-19).
-#[cfg(test)]
-pub(crate) fn active_discovery_reader_threads() -> usize {
-    ACTIVE_DISCOVERY_READERS.load(Ordering::Acquire)
-}
-
 use reqwest::{
     blocking::Client,
     header::{AUTHORIZATION, HeaderMap, HeaderValue},
@@ -64,12 +58,7 @@ use crate::{
     advisor::{self, BillingKind},
     agent::CancellationToken,
     agents::{self, AllowanceKind, AuditReadOnlyEnforcement, ModelIdentitySource},
-    auto_config::RoleTarget,
     catalog::{AuthKind, AuthMechanism, Catalog, CatalogError, Provider},
-    decision::{
-        DecisionProvider, OPENROUTER_DEFAULT_MODEL, TYPESAFE_DEFAULT_ENDPOINT,
-        TYPESAFE_DEFAULT_MODEL, TYPESAFE_DEFAULT_MODELS_URL, is_jev_router_model,
-    },
     llm, providers, stream,
 };
 
@@ -418,22 +407,14 @@ pub enum ModelSearchRole {
     Executor,
     Advisor,
     Arbitrator,
-    AuditExecutor,
-    HardeningExecutor,
-    Summarizer,
-    DecisionEngine,
 }
 
 impl ModelSearchRole {
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Executor => "Executor",
+            Self::Executor => "Coder",
             Self::Advisor => "Advisor",
-            Self::Arbitrator => "Arbitrator",
-            Self::AuditExecutor => "Independent Audit Executor",
-            Self::HardeningExecutor => "Hardening Executor",
-            Self::Summarizer => "Context Summarizer",
-            Self::DecisionEngine => "Decision Engine (Jev)",
+            Self::Arbitrator => "Engineering Lead",
         }
     }
 }
@@ -475,7 +456,6 @@ pub struct ModelSearchQuery {
     pub billing_filter: BillingFilter,
     pub role: Option<ModelSearchRole>,
     pub ready_only: bool,
-    pub allow_agent_summarizer: bool,
     /// Optional peer model (e.g. executor when choosing an advisor) to flag self-review.
     pub exclude_same_as: Option<String>,
 }
@@ -780,26 +760,6 @@ fn discover_one_provider(
         }
     }
 
-    // Include TypeSafe Jev models cleanly so Jev discovery is transparent.
-    if provider.id == "typesafe" && available_models.is_empty() {
-        available_models.push(DiscoveredModel {
-            provider: "typesafe".to_owned(),
-            id: TYPESAFE_DEFAULT_MODEL.to_owned(),
-            display_name: "TypeSafe Jev (latest)".to_owned(),
-            effective_resolved_model: None,
-            effective_source: CapabilitySource::Inferred,
-            is_rolling_alias: true,
-            supported_thinking: vec!["off".to_owned()],
-            effective_thinking: None,
-            context_window: 128_000,
-            max_tokens: 0,
-            cost_summary: "$0.042/1M input (structured decisions)".to_owned(),
-            supports_read_only_audit: false,
-            is_agent_bridge: false,
-            capability_source: CapabilitySource::Inferred,
-        });
-    }
-
     let subscription_availability = inspect_subscription_availability(&provider.id, is_agent);
     let known_limitations = collect_provider_limitations(provider, &overview, is_agent);
     let setup_hint = provider_setup_hint_text(provider);
@@ -868,7 +828,6 @@ fn build_discovered_model(
         agents::audit_read_only_enforcement(&model.provider).uses_read_only_permission()
     } else {
         advisor::arbitrator_read_only_limitation(&model.provider).is_none()
-            && !is_jev_model(&model.provider, &model.id)
     };
 
     let capability_source = if effective_source == CapabilitySource::Verified {
@@ -1279,14 +1238,6 @@ pub fn test_provider_connection_sync(
             },
         };
     }
-    if provider_id == "typesafe" {
-        return match auth.api_key() {
-            Some(key) => probe_typesafe_models(key, started, cancel),
-            None => ConnectionTestStatus::Failed {
-                detail: "TypeSafe auth resolved without API key".to_owned(),
-            },
-        };
-    }
 
     ConnectionTestStatus::Ok {
         latency_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
@@ -1317,20 +1268,6 @@ fn probe_openrouter_key(
         }
         "OpenRouter key verified".to_owned()
     })
-}
-
-fn probe_typesafe_models(
-    api_key: &str,
-    started: Instant,
-    cancel: &CancellationToken,
-) -> ConnectionTestStatus {
-    probe_bearer_get(
-        TYPESAFE_DEFAULT_MODELS_URL,
-        api_key,
-        started,
-        cancel,
-        |_| format!("TypeSafe API reachable ({TYPESAFE_DEFAULT_ENDPOINT})"),
-    )
 }
 
 fn probe_bearer_get(
@@ -1424,48 +1361,14 @@ fn probe_bearer_get(
     }
 }
 
-/// Returns true if `(provider, model_id)` refers to a structured Jev decision model.
-pub fn is_jev_model(provider: &str, model_id: &str) -> bool {
-    let prov = provider.trim().to_ascii_lowercase();
-    let model = model_id.trim().to_ascii_lowercase();
-    prov == "typesafe"
-        || model.contains("typesafe/jev")
-        || model.starts_with("jev-")
-        || is_jev_router_model(&model)
-}
-
 /// Validates whether a model is eligible for a specific engineering role.
 pub fn check_model_role_eligibility(
     catalog: &Catalog,
     provider_id: &str,
     model_id: &str,
     role: ModelSearchRole,
-    allow_agent_summarizer: bool,
     exclude_same_as: Option<&str>,
 ) -> Result<(), String> {
-    if role == ModelSearchRole::DecisionEngine {
-        if is_jev_router_model(model_id) {
-            return Err("jev-router is not allowed as structured decision engine".to_owned());
-        }
-        if provider_id == "typesafe"
-            || (provider_id == "openrouter"
-                && model_id.to_ascii_lowercase().contains("typesafe/jev"))
-        {
-            return Ok(());
-        }
-        return Err(
-            "decision engine requires TypeSafe Jev or OpenRouter Decisions (~typesafe/jev-latest)"
-                .to_owned(),
-        );
-    }
-
-    if is_jev_model(provider_id, model_id) {
-        return Err(format!(
-            "Jev is a structured decision engine and cannot serve as {}",
-            role.label()
-        ));
-    }
-
     let Some(model) = catalog.model(provider_id, model_id) else {
         return Err(format!(
             "{provider_id}/{model_id} is not in the model catalog"
@@ -1476,28 +1379,10 @@ pub fn check_model_role_eligibility(
         return Err(format!("unsupported protocol {:?}", model.api));
     }
 
-    let is_agent = agents::is_agent_provider(provider_id);
-    if role == ModelSearchRole::Summarizer && is_agent && !allow_agent_summarizer {
-        return Err(
-            "external coding-agent bridges are disabled for summarization by default".to_owned(),
-        );
-    }
-
-    if matches!(
-        role,
-        ModelSearchRole::Arbitrator | ModelSearchRole::Summarizer
-    ) && let Some(limitation) = advisor::arbitrator_read_only_limitation(provider_id)
+    if role == ModelSearchRole::Arbitrator
+        && let Some(limitation) = advisor::arbitrator_read_only_limitation(provider_id)
     {
         return Err(limitation.to_owned());
-    }
-
-    if role == ModelSearchRole::AuditExecutor
-        && is_agent
-        && !agents::audit_read_only_enforcement(provider_id).uses_read_only_permission()
-    {
-        return Err(format!(
-            "{provider_id} does not support enforced or requested read-only audit mode"
-        ));
     }
 
     if let Some(peer) = exclude_same_as {
@@ -1505,57 +1390,6 @@ pub fn check_model_role_eligibility(
         if candidate_ref.eq_ignore_ascii_case(peer.trim()) {
             return Err("cannot assign the same model to review its own work".to_owned());
         }
-    }
-
-    Ok(())
-}
-
-/// Validates a complete [`RoleTarget`] (model, role compatibility, reasoning level, auth pin).
-pub fn validate_target_for_role(
-    catalog: &Catalog,
-    target: &RoleTarget,
-    role: ModelSearchRole,
-    allow_agent_summarizer: bool,
-    exclude_same_as: Option<&str>,
-) -> Result<(), String> {
-    if !target.is_configured() {
-        return Err("provider and model are required".to_owned());
-    }
-    check_model_role_eligibility(
-        catalog,
-        &target.provider,
-        &target.model,
-        role,
-        allow_agent_summarizer,
-        exclude_same_as,
-    )?;
-
-    if role != ModelSearchRole::DecisionEngine
-        && !target.thinking.trim().is_empty()
-        && let Some(model) = catalog.model(&target.provider, &target.model)
-    {
-        let supported = stream::supported_thinking_levels(&model);
-        if !supported.iter().any(|s| s == target.thinking.trim()) {
-            return Err(format!(
-                "reasoning level {:?} is not supported by {}/{} (supported: {})",
-                target.thinking,
-                target.provider,
-                target.model,
-                supported.join(", ")
-            ));
-        }
-    }
-
-    if let Some(pinned) = target.auth
-        && catalog
-            .resolve_auth_requiring(&target.provider, pinned)
-            .is_err()
-    {
-        return Err(format!(
-            "pinned auth {:?} is not available for {}",
-            pinned.as_str(),
-            target.provider
-        ));
     }
 
     Ok(())
@@ -1654,60 +1488,6 @@ pub fn search_models(
         .collect();
 
     let mut results = Vec::new();
-
-    // Special case: DecisionEngine returns the official Jev targets cleanly.
-    if query.role == Some(ModelSearchRole::DecisionEngine) {
-        let jev_candidates = [
-            (
-                DecisionProvider::TypeSafe.catalog_provider_id(),
-                "TypeSafe",
-                TYPESAFE_DEFAULT_MODEL,
-                "Jev Latest (TypeSafe Direct)",
-            ),
-            (
-                DecisionProvider::OpenRouter.catalog_provider_id(),
-                "OpenRouter",
-                OPENROUTER_DEFAULT_MODEL,
-                "Jev Latest (OpenRouter Decisions)",
-            ),
-        ];
-        for (prov, pname, mid, label) in jev_candidates {
-            if let Some(pf) = query.provider_filter.as_deref()
-                && !pf.eq_ignore_ascii_case(prov)
-            {
-                continue;
-            }
-            // W02: Never run synchronous `catalog.auth_overview` probes on the UI thread
-            // when async discovery has not reported yet; read strictly from `discovery`!
-            let auth_ready = discovery
-                .and_then(|d| d.provider(prov))
-                .is_some_and(DiscoveredProvider::is_selectable);
-            if query.ready_only && !auth_ready {
-                continue;
-            }
-            let hay = format!("{prov} {pname} {mid} {label}").to_ascii_lowercase();
-            if !terms.iter().all(|t| hay.contains(t)) {
-                continue;
-            }
-            results.push(SelectableModel {
-                provider: prov.to_owned(),
-                provider_name: pname.to_owned(),
-                model_id: mid.to_owned(),
-                display_name: label.to_owned(),
-                effective_resolved_model: None,
-                effective_source: CapabilitySource::Inferred,
-                is_rolling_alias: true,
-                supported_thinking: vec!["off".to_owned()],
-                billing_kind: Some(BillingKind::ApiUsage),
-                billing_label: "Metered API".to_owned(),
-                auth_ready,
-                cost_summary: "$0.042/1M input".to_owned(),
-                eligible: true,
-                ineligibility_reason: None,
-            });
-        }
-        return results;
-    }
 
     // Wizard #2: NEVER run synchronous filesystem/PATH or auth probes inside
     // `search_models` when the async discovery report has not arrived yet — use
@@ -1826,7 +1606,6 @@ pub fn search_models(
                     &model.provider,
                     &model.id,
                     role,
-                    query.allow_agent_summarizer,
                     query.exclude_same_as.as_deref(),
                 ) {
                     Ok(()) => (true, None),
@@ -1926,61 +1705,29 @@ mod tests {
     }
 
     #[test]
-    fn role_eligibility_blocks_jev_executor_self_review_and_unsupported_reasoning() {
+    fn role_eligibility_blocks_self_review() {
         let catalog = test_catalog();
-        // Jev cannot be executor or summarizer
-        assert!(
-            check_model_role_eligibility(
-                &catalog,
-                "openrouter",
-                "typesafe/jev-router",
-                ModelSearchRole::Executor,
-                false,
-                None
-            )
-            .is_err()
-        );
-        assert!(
-            check_model_role_eligibility(
-                &catalog,
-                "openrouter",
-                "typesafe/jev-router",
-                ModelSearchRole::DecisionEngine,
-                false,
-                None
-            )
-            .is_err()
-        );
-        // Self-review blocked
         assert!(
             check_model_role_eligibility(
                 &catalog,
                 "openrouter",
                 "anthropic/claude-opus-5.5",
                 ModelSearchRole::Advisor,
-                false,
                 Some("openrouter/anthropic/claude-opus-5.5")
             )
             .is_err()
         );
-        // Unsupported reasoning blocked
-        let bad_target = RoleTarget::new("openrouter", "google/gemini-4-neon", "max", None);
-        let err = validate_target_for_role(
-            &catalog,
-            &bad_target,
-            ModelSearchRole::Executor,
-            false,
-            None,
-        )
-        .expect_err("gemini-4-neon does not support max");
-        assert!(err.contains("not supported"), "{err}");
-
-        // Valid reasoning passes
-        let ok_target = RoleTarget::new("openrouter", "google/gemini-4-neon", "xhigh", None);
-        validate_target_for_role(&catalog, &ok_target, ModelSearchRole::Executor, false, None)
-            .expect("xhigh is supported");
+        assert!(
+            check_model_role_eligibility(
+                &catalog,
+                "openrouter",
+                "anthropic/claude-opus-5.5",
+                ModelSearchRole::Advisor,
+                Some("openrouter/google/gemini-4-neon")
+            )
+            .is_ok()
+        );
     }
-
     #[test]
     fn search_models_filters_by_text_provider_and_role() {
         let catalog = test_catalog();
@@ -2000,7 +1747,6 @@ mod tests {
                 billing_filter: BillingFilter::MeteredOnly,
                 role: Some(ModelSearchRole::Executor),
                 ready_only: true,
-                allow_agent_summarizer: false,
                 exclude_same_as: None,
             },
         );

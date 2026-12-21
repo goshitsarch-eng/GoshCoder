@@ -2,17 +2,17 @@
 
 ## Introduction
 
-GoshCoder is a terminal coding agent that can use model provider application programming interfaces (APIs) directly or drive coding agents that are already installed and signed in. It can also coordinate review and automated development work around those models: an Advisor reviews plans and changes, an Independent Arbitrator handles genuine deadlocks, Ralph repeats bounded implementation iterations, and Auto Mode manages multi-stage engineering workflows.
+GoshCoder is a terminal coding agent that can use model provider application programming interfaces (APIs) directly or drive coding agents that are already installed and signed in. It can also run unattended engineering missions with a three-model team: a Coder does the work, an Advisor reviews it, and an Engineering Lead settles disputes and directs recovery, all scheduled by a deterministic Rust engine.
 
-This guide is for people installing and operating GoshCoder. It explains first-run configuration, everyday tasks, and recovery. The [reference](reference.md) is the authoritative source for command flags, configuration fields, lifecycle rules, and security boundaries. The [Auto Mode guide](auto-mode-guide.md) provides a deeper operational procedure for unattended work.
+This guide is for people installing and operating GoshCoder. It explains first-run configuration, everyday tasks, and recovery. The [reference](reference.md) is the authoritative source for command flags, configuration fields, lifecycle rules, and security boundaries. The [mission guide](mission-guide.md) provides the operational procedure for unattended work.
 
 Three ideas explain most of the interface:
 
-- The executor performs the work. It can be a direct API model or an external coding agent.
-- Review roles are separate. The Advisor reviews at policy checkpoints, while the Arbitrator stays dormant unless a technical disagreement exhausts the configured revision rounds.
-- Deterministic policy governs automation. TypeSafe Jev recommends discretionary decisions in Auto Mode, but Rust code validates lifecycle transitions, permissions, billing pins, budgets, and audit gates.
+- The Coder performs the work. It can be a direct API model or an external coding agent; in an ordinary session it is simply the model you talk to.
+- Review roles are separate models. The Advisor reviews completed work and audits the workspace; the Engineering Lead stays dormant until a disagreement, a bound, or a failure needs a senior decision.
+- Deterministic Rust code governs every lifecycle step. Models give structured recommendations; the engine decides what happens next, enforces budgets and authorization, and asks you only for genuine authorization decisions.
 
-Manual mode is the default. No Auto Mode decision calls or automatic lifecycle transitions occur until you select Assisted or Full Auto.
+Nothing runs unattended by default. A mission starts only when you run `goshcoder mission start` in a workspace whose team is configured.
 
 ## Installation
 
@@ -60,7 +60,7 @@ Some agents also support an API key through their own environment. GoshCoder war
 
 ### Run the setup wizard
 
-The 10-stage wizard is the safest way to configure an engineering team:
+The wizard configures the team that runs missions. It is not needed for ordinary interactive use.
 
 ```sh
 goshcoder setup
@@ -69,24 +69,21 @@ goshcoder setup --project
 goshcoder setup --edit
 ```
 
-Basic mode shows the decisions needed for ordinary use. Advanced mode exposes Auto Mode, audit, Git, failover, scope, and budget settings. `--project` edits `.goshcoder/auto.json` inside a trusted repository. `--edit` goes directly to the engineering team stages. `/setup` and `/settings` open the same wizard from an interactive session.
+Basic mode shows the decisions every team needs. Advanced mode adds the per-role limits and the bounds on autonomous behavior that rarely change. `--project` edits `.goshcoder/team.json` inside a trusted repository, which may set roles and preferences but never widens budgets, Git permissions, or billing authorization. `--edit` opens on the review step of an existing configuration. `/setup` and `/settings` open the same wizard from an interactive session.
 
-The stages are:
+The nine steps are:
 
-1. Welcome and preset: choose Basic or Advanced, global or project scope, and a preset such as Single-agent development, Economical engineering, Tiered AI Engineering, Balanced engineering, Maximum assurance, or Custom.
-2. Providers and authentication: discover installed agents and configured credentials, optionally with cancellable live connection tests.
-3. Engineering team: configure executor, Advisor, and optional Arbitrator for the `simple`, `architecture`, `sustained`, `specialist`, `audit`, and `hardening` profiles. The searchable picker only offers supported reasoning levels for the selected model.
-4. Auto Mode and mission scope: choose Manual, Assisted, or Full Auto, configure the decision engine, and set roadmap authorization defaults.
-5. Context and audits: configure the tool-less summarizer, context rotation thresholds, and two-stage audit cadence.
-6. Git automation: choose manual, local checkpoints, or verified publication and set checkpoint triggers.
-7. Provider failover: configure failure handling, billing isolation, approved replacements, and rate-limit recovery.
-8. Budgets and limits: set metered spend, call, and token limits. Subscription sessions are not assigned invented dollar costs.
-9. Validation and review: inspect diagnostics and configuration diffs, export or import a portable bundle, or roll back a backup.
-10. Save and activate: write atomically with a recoverable backup. During active work, activation is deferred to a safe checkpoint instead of resetting mission state.
+1. Coder: the model that does the engineering work.
+2. Advisor: the independent reviewer; it must differ from the Coder.
+3. Engineering Lead: the dispute-resolution and recovery authority; it must differ from the Coder.
+4. Mission authorization: scope policy, roadmap files, exclusions, and workspace boundaries applied when a mission starts.
+5. Budgets: the metered spending limit and per-role call limits. Subscription and coding-agent sessions are never charged invented dollar amounts.
+6. Git permissions: manual, local checkpoints, or verified publication, and the repositories authorized for publication.
+7. Review and audits: whether every completed assignment is reviewed, revision rounds before a dispute, audit cadence, and the managed verification commands.
+8. Fallbacks: authorized replacements for a role whose model becomes unavailable.
+9. Review and save: validation issues, the sections that changed, and the atomic save with a timestamped backup.
 
-Use arrow keys or `j`/`k` to move, `Enter` or `Space` to edit, `[` and `]` to change stages, `a` to switch Basic and Advanced, `?` for help, and `Esc` to leave with unsaved-change protection.
-
-![Configuration wizard welcome and engineering presets](screenshots/wizard-stage1-welcome.png)
+Use arrow keys or `j`/`k` to move, `Enter` or `Space` to edit, `Tab` and `[` to change steps, `a` to switch Basic and Advanced, `r` to rescan installed agents, `?` for help, and `Esc` to leave with unsaved-change protection. The model picker searches installed coding agents and configured providers and offers only the reasoning levels a model supports.
 
 ### Understand configuration locations and trust
 
@@ -97,11 +94,11 @@ The main files are:
 | File | Purpose |
 | --- | --- |
 | `auth.json` | Stored API credentials and the OpenRouter login, in pi-compatible format |
-| `auto.json` | Auto Mode, engineering profiles, audits, budgets, Git automation, failover, and mission scope |
-| `advisor.json` | Advisor and Arbitrator settings |
-| `auto/state-*.json` | Per-workspace Auto Mode lifecycle and mission state |
+| `team.json` | The Coder, Advisor and Engineering Lead, mission authorization defaults, budgets, Git permissions, review and verification settings |
+| `advisor.json` | The interactive session advisor and its arbitrator |
+| `missions/<workspace key>/` | The workspace's mission record (`mission.json`), its append-only journal (`events.jsonl`), and archived missions |
 | `sessions/` | Saved session transcripts |
-| `backups/` | Atomic configuration backups |
+| `*.json.bak-<timestamp>` | The previous version of a configuration file, kept whenever one is rewritten |
 
 Set `GOSHCODER_AGENT_DIR` to use a different global directory, for example for an isolated test environment. GoshCoder otherwise requires `HOME` on Unix or `USERPROFILE` on Windows so the location cannot silently fall back to a relative directory.
 
@@ -129,7 +126,7 @@ Built-in file, shell, and web tools are enabled in chat by default. Fullscreen m
 goshcoder run -tools "run the test suite and summarize failures"
 ```
 
-It records a session only with `-continue`, `-session`, or `-name`. Use `-no-session` when you explicitly do not want a recording. For unattended Auto Mode in a one-shot run, set `nonInteractive` deliberately and use a configuration with bounded permissions and budgets.
+It records a session only with `-continue`, `-session`, or `-name`. Use `-no-session` when you explicitly do not want a recording. For unattended work use a mission (`goshcoder mission run`) rather than `run`; a mission carries its own authorization, budgets, verification, and recovery.
 
 ### Use an external coding agent
 
@@ -158,7 +155,9 @@ Other integration points:
 
 ### Configure Advisor review and arbitration
 
-The Advisor can review plans, risky operations, repeated failures, and completed work. The Arbitrator is a separate read-only role for unresolved technical disagreements. It does not run merely because work is slow or tests fail.
+The session advisor can review plans, risky operations, repeated failures, and completed work in your own interactive sessions. Its arbitrator is a separate read-only role for unresolved technical disagreements. It does not run merely because work is slow or tests fail.
+
+This advisor belongs to interactive sessions. A mission's Advisor and Engineering Lead are configured in `team.json` and run through the mission engine; the session advisor leaves mission turns alone.
 
 ```text
 /advisor
@@ -185,34 +184,32 @@ Ralph repeats an objective with bounded iterations and reflection checkpoints:
 /ralph complete
 ```
 
-The same functionality is available through `goshcoder ralph <subcommand>`. State is stored in the workspace `.ralph/` directory and can be resumed with `goshcoder -continue`. Ralph does not make an unsafe action safe by itself; combine it with suitable permissions, Advisor review, and budgets.
+The same functionality is available through `goshcoder ralph <subcommand>`. State is stored in the workspace `.ralph/` directory and can be resumed with `goshcoder -continue`. Ralph does not make an unsafe action safe by itself; combine it with suitable permissions, advisor review, and budgets.
 
-### Evaluate and use Auto Mode
+A mission uses the same durable loop mechanics for each of its assignments and keeps the Coder's notebook in `.ralph/mission-<id>.md`; you do not start Ralph yourself for a mission.
 
-Auto Mode has three operating modes:
+### Run a mission
 
-| Mode | Behavior |
-| --- | --- |
-| Manual | No Jev calls or automatic orchestration; this is the default |
-| Assisted | Jev evaluates work and GoshCoder stages consequential transitions for approval |
-| Full Auto | Permitted transitions run automatically within configured profiles, rubric, permissions, billing pins, and budgets |
-
-Before enabling Full Auto, configure a decision provider and a separate tool-less summarizer, create profiles, and validate connectivity:
+A mission is one authorized objective that the team runs unattended. Configure the team with the wizard, then start the mission from the workspace root:
 
 ```sh
-goshcoder auth set typesafe
-goshcoder auto test
-goshcoder auto test "Refactor the storage recovery path"
-goshcoder auto shadow 10
+goshcoder mission start --objective "Implement the parser phase of ROADMAP.md" --roadmap ROADMAP.md --policy approved-roadmap-progression --git local-checkpoints --budget 25
+goshcoder
 ```
 
-`auto test` without a prompt checks decision and summarizer connectivity. With a prompt it performs a dry-run classification without editing files or changing lifecycle state. `auto shadow` evaluates recent prompts without applying transitions. Review the classifications and then start with `/auto assisted`. Move to `/auto full` only after the proposed transitions match your intent.
+Opening GoshCoder in that workspace runs the mission in the fullscreen session, with the sidebar showing the three roles, the phase, the current assignment, verification jobs, checkpoints, and provider usage. `goshcoder mission run --max-turns 200` drives the same mission without a terminal and exits when it completes, fails, pauses, needs you, or reaches the limit.
 
-The lifecycle can include Planning, Implementation, Verification, independent Audit Stage 1, Audit Stage 2, Hardening, and return to sustained development. A validated blocking audit result enters Hardening deterministically. Hardening requires resolved findings and fresh passing verification before returning to normal development. The Advisor's approval is bound to the exact audit ID, stage, revision, content hash, and reviewer identity, so an approval cannot be reused for different content.
+The engine breaks the objective into assignments, runs the Coder, verifies every completion claim with the configured commands, has the Advisor review the verified result, settles disputes through the Engineering Lead, checkpoints verified work when Git permits, rotates sessions as contexts fill, and recovers from provider failures. It asks you only for scope expansion, spending beyond the budget, external or destructive actions, credentials, infrastructure, and failures it cannot recover from:
 
-Auto Mode supports eight budget ledgers: executor, advisor, arbitrator, decision engine, summarizer, specialist, audits, and total task. Zero means zero. Subscription sessions track calls and tokens but do not invent dollar spend.
+```text
+/mission status
+/mission pause
+/mission resume
+/mission decide <request-id> approve --note "go ahead"
+/mission abandon
+```
 
-The [Auto Mode guide](auto-mode-guide.md) covers configuration, lifecycle behavior, recovery, and historical migration notes.
+While a mission runs it owns the Coder's session; typing a prompt is refused with a notice until you pause. The [mission guide](mission-guide.md) explains the roles, the lifecycle, disputes, verification, budgets, recovery, and the migration from 2.x.
 
 ### Automate Git checkpoints and publication
 
@@ -234,38 +231,11 @@ goshcoder git publish --dry-run
 goshcoder git publish
 ```
 
-GoshCoder records agent-owned file content fingerprints and Git blob hashes. Pre-existing dirty human files are left alone, and ambiguous concurrent ownership pauses the operation. Publication requires the configured verification and Advisor gates, no unresolved blocking findings, clean secret scanning, and a safe fast-forward relationship. It never force-pushes or rewrites published history. Remote divergence pauses with local commits preserved.
+GoshCoder records which files the team changed and leaves pre-existing dirty human files alone; ambiguous ownership pauses the checkpoint and the mission asks the Coder to remediate it. Publication requires verified work, clean secret scanning, an explicit authorization, and a safe fast-forward relationship. It never force-pushes or rewrites published history. Remote divergence pauses with local commits preserved.
 
-### Configure provider failover
+### Configure fallbacks
 
-Failover distinguishes confirmed subscription exhaustion, temporary HTTP 429 rate limits, outages, expired authentication, unsupported models, provider limits, network errors, budget exhaustion, and unknown failures. Temporary rate limits use bounded backoff and `Retry-After` handling instead of immediately replacing the team.
-
-```sh
-goshcoder failover status
-goshcoder failover test executor exhaustion
-goshcoder failover approve
-goshcoder failover restore
-```
-
-A replacement team can cover the executor, advisor, arbitrator, summarizer, and decision engine without editing the permanent profile. The default billing policy is `subscription-only`; metered fallback requires explicit authorization. Self-review, provider-family diversity, minimum audit capability, and budget constraints are checked before a switch. An unavailable Advisor does not trigger arbitration, because an outage is not a technical disagreement.
-
-### Authorize a multi-phase roadmap
-
-Mission Scope separates approved roadmap progression from new scope:
-
-```sh
-# On Windows PowerShell, enter the next command on one line without backslashes.
-goshcoder scope authorize --roadmap ROADMAP.md \
-  --policy approved-roadmap-progression \
-  --exclude "Do not add external network services"
-goshcoder scope status
-goshcoder scope policy approved-roadmap-with-bounded-improvements
-goshcoder scope decide reject --request-id <id> --note "Outside the approved roadmap"
-```
-
-Authorization pins document SHA-256 digests and structural phase fingerprints. Routine progress checkoffs do not change the authorized scope. Adding phases or objectives creates roadmap drift and requires review. Persisted decisions are bound to a request ID and fingerprint.
-
-The four policies are `strict-task-scope`, `approved-roadmap-progression`, `approved-roadmap-with-bounded-improvements`, and `ask-before-material-expansion`.
+Each role may list authorized fallback models in `team.json` (wizard step 8). Provider failures are classified deterministically: temporary rate limits are waited out with bounded backoff and `Retry-After` handling, and only a confirmed exhaustion, expired authentication, or unsupported model moves the role to its next fallback. A fallback replaces a role; it never adds one, and the Advisor and Lead must still differ from the Coder. A role never incurs metered charges unless its `meteredAllowed` is true, so nothing selects an expensive provider on its own.
 
 ### Read usage and allowance information
 
@@ -275,88 +245,49 @@ Metered API spend, task budget, session spend, unpriced usage, and an optional p
 
 ![Provider usage and engineering team sidebar](screenshots/tui-240-sidebar.png)
 
-This screenshot was captured for 2.4.0 and has not been recaptured for 2.4.1.
+This screenshot was captured for 2.4.0 and has not been recaptured for 3.0.
 
 ## Settings reference
 
-The setup wizard is preferred for routine changes. For automation and review, `auto.json` uses schema version 2 and camelCase fields. A minimal example is:
+The setup wizard is preferred for routine changes. For automation and review, `team.json` uses schema version 3 and camelCase fields. A minimal example is:
 
 ```json
 {
-  "version": 2,
-  "mode": "assisted",
-  "defaultProfile": "sustained",
-  "decision": {
-    "provider": "typesafe",
-    "model": "jev-latest",
-    "confidenceThreshold": 0.65,
-    "highImpactConfidenceThreshold": 0.80
+  "schemaVersion": 3,
+  "coder": { "provider": "muse-code", "model": "muse-ember-1.1", "reasoning": "high" },
+  "advisor": { "provider": "claude-code", "model": "opus" },
+  "lead": {
+    "provider": "codex-cli",
+    "model": "default",
+    "fallbacks": [{ "provider": "openrouter", "model": "google/gemini-4-neon", "meteredAllowed": true }]
   },
-  "summarizer": {
-    "enabled": true,
-    "provider": "openai",
-    "model": "gpt-4.1-mini",
-    "auth": "environment",
-    "onFailure": "authoritative-state-only"
+  "authorization": {
+    "scopePolicy": "approved-roadmap-progression",
+    "roadmapPaths": ["ROADMAP.md"],
+    "exclusions": ["Do not push to remote branches"]
   },
-  "audit": {
-    "enabled": false
-  },
-  "profiles": {
-    "sustained": {
-      "name": "sustained",
-      "role": "sustained",
-      "executor": {
-        "provider": "claude-code",
-        "model": "default",
-        "auth": "agent-login"
-      },
-      "advisorEnabled": true,
-      "advisor": {
-        "provider": "codex-cli",
-        "model": "default",
-        "auth": "agent-login"
-      },
-      "advisorPolicy": "strict",
-      "ralphEnabled": true,
-      "ralphMaxIterations": 50,
-      "contextPolicy": "compact",
-      "verificationRequired": true
-    }
-  }
+  "budget": { "maxSpendUsd": 25.0 },
+  "git": { "mode": "local-checkpoints", "secretScanning": true },
+  "review": { "reviewEachAssignment": true, "maxRevisionRounds": 2, "auditEveryAssignments": 8 },
+  "verification": { "commands": ["cargo test"], "required": true, "timeoutSeconds": 14400 }
 }
 ```
 
-This example is illustrative, not a recommended vendor combination. It defines only the `sustained` profile and disables independent audits so it is self-contained. Before enabling audits, define compatible `audit` and `hardening` profiles. GoshCoder validates the configured models against your catalog and connected providers. Missing fields receive defaults, and unknown forward-compatible fields are preserved. A configuration with an unsupported future schema version is not loaded; GoshCoder falls back to safe Manual defaults and reports the problem.
+This example is illustrative, not a recommended vendor combination. The Advisor and the Lead must be different models from the Coder. Missing fields receive defaults, unknown fields are rejected by validation, and a file with an unsupported future schema version is not loaded. `goshcoder mission team` prints the effective team and any validation issues.
 
-The [reference](reference.md#intelligent-auto-mode-typesafe-jev) documents the full schema, including rotation, audit, escalation, rate-limit recovery, Git, failover, and mission scope settings.
+The [reference](reference.md#missions) documents every field, the defaults, the bounds on autonomous behavior, and the mission record.
 
 ## Backup and recovery
 
-Back up `~/.goshcoder/agent/` before a major upgrade or migration. Include project `.goshcoder/` directories if they contain trusted project settings. Keep `.ralph/` and the workspace state files when preserving an active mission.
+Back up `~/.goshcoder/agent/` before a major upgrade or migration. Include project `.goshcoder/` directories if they contain trusted project settings, and keep the workspace `.ralph/` directory when preserving an active mission's notebook.
 
-Configuration writes create timestamped backups. Inspect and restore them with:
+Every rewrite of `team.json` or `advisor.json` keeps the previous version beside it as `<name>.json.bak-<timestamp>`; restore one by copying it back. The mission record is written atomically with a previous-version fallback (`mission.json.prev`), and its journal is append-only with a checksum per line. A torn journal line is quarantined on load rather than losing the record.
 
-```sh
-goshcoder config backups
-goshcoder config validate
-goshcoder config rollback <backup-path>
-goshcoder config rollback <backup-path> --yes
-```
-
-The first rollback command previews the restore. Add `--yes` to apply it. A rollback also validates the resulting configuration. Exported configuration bundles deliberately exclude credentials, so importing one does not restore API keys or agent sign-ins.
-
-To recover an interrupted Auto Mode transition, restart with `goshcoder -continue` and inspect `goshcoder auto status`. The write-ahead transaction journal either rolls back the uncommitted transition or completes adoption of an archived session. Do not delete state files while the runtime is active. The [Auto Mode recovery section](auto-mode-guide.md#recovery-and-troubleshooting) gives symptom-specific steps.
+To recover an interrupted mission, start GoshCoder again in the workspace or run `goshcoder mission run`. The engine re-dispatches the work that was in flight, reruns verification that was running, and never counts transcript messages twice. Inspect `goshcoder mission status` and `goshcoder mission log` before deleting anything by hand, and do not delete mission files while the runtime is active.
 
 ## Import and export
 
-```sh
-goshcoder config export --scope global team.json
-goshcoder config import team.json --dry-run
-goshcoder config import team.json --yes
-```
-
-Exports use a versioned JSON bundle and strip credentials, tokens, and session secrets. Import validates the bundle and previews a diff. It never silently authorizes new metered billing providers, Git publication destinations, project trust, or mission scope boundaries. Review the diff and grant those permissions separately.
+`team.json` contains no credentials, so it can be copied between machines as it is. API keys and agent sign-ins are never part of it; configure them on each machine with `goshcoder auth set` or the vendor's own CLI.
 
 Sessions can also be exported as JSONL, Markdown, or self-contained HTML:
 
@@ -386,28 +317,28 @@ Run `goshcoder providers`. For an API provider, use `goshcoder auth set <provide
 
 ### The wizard reports an invalid model or reasoning level
 
-Open the model picker again and choose a model offered for the configured provider. GoshCoder prevents unsupported reasoning levels and invalid authentication combinations. If you edited `auto.json` directly, run `goshcoder config validate --json` and correct the indicated field. Avoid copying model names from another account or gateway without checking `goshcoder models`.
+Open the model picker again and choose a model offered for the configured provider. GoshCoder prevents unsupported reasoning levels and invalid authentication combinations. If you edited `team.json` directly, run `goshcoder mission team`, which reports validation issues, and correct the indicated field. Avoid copying model names from another account or gateway without checking `goshcoder models`.
 
-### Auto Mode does not start
+### A mission does not start
 
-Check `goshcoder auto status` and `goshcoder auto test`. Common causes are missing decision credentials, an unavailable summarizer, no eligible profile, an unsupported future `auto.json` schema, or an untrusted project configuration. Manual mode remains usable while Auto Mode is unavailable. A Jev failure applies the configured `decision.onFailure` policy; deterministic Hardening completion can still proceed when its requirements are already satisfied.
+Run `goshcoder mission team`. Common causes are an incomplete team (all three roles must be configured and the Advisor and Lead must differ from the Coder), a model that is not available to your account, an invalid `team.json`, or a mission that already exists in the workspace (archive or abandon it first). Interactive use remains available while a mission cannot start.
 
 ### A turn, review, or retry appears stuck
 
-Press `Esc` to cancel the active operation. Network requests, provider discovery, Advisor reviews, and summarization run off the UI thread, so the interface should remain responsive. If a provider returns HTTP 429, GoshCoder applies bounded backoff and honors `Retry-After` rather than immediately changing providers. Use `/auto pause` when you want automation to stop after the current safe boundary.
+Press `Esc` to cancel the active operation. Network requests, provider discovery, Advisor reviews, and summarization run off the UI thread, so the interface should remain responsive. If a provider returns HTTP 429, GoshCoder applies bounded backoff and honors `Retry-After` rather than immediately changing providers. Use `/mission pause` when you want the team to stop after the current turn.
 
 ### Git automation pauses
 
 Run `goshcoder git status`. Ambiguous file ownership means a human and an agent may both have changed the same file; commit or stash the human work separately. Remote divergence requires manual reconciliation and a non-destructive push. Secret scanning blocks the operation until the reported content is removed from the agent-owned changes. Publication never force-pushes.
 
-### Failover does not use a metered API
+### A fallback model is not used
 
-This is intentional. The default billing policy is `subscription-only`. Authorize a different billing policy and budget explicitly if you want metered fallback. An unavailable Advisor also does not trigger arbitration.
+This is usually intentional. A temporary rate limit or outage is retried with backoff rather than treated as exhaustion, and a fallback whose `meteredAllowed` is false is never charged. Check `goshcoder mission log` for the classified failure and the recovery attempts.
 
 ### A resumed session looks inconsistent
 
-Inspect `goshcoder auto status`, `goshcoder auto history`, and the latest session with `goshcoder sessions show <id>`. Restarting with `goshcoder -continue` runs the reconciliation path for incomplete transitions. Do not delete `auto/state-*.json`, `.ralph/`, or session archives while diagnosing a problem. If a configuration save is pending, use `/config abort` or the configuration recovery commands rather than editing state by hand.
+Inspect `goshcoder mission status`, `goshcoder mission log`, and the latest session with `goshcoder sessions show <id>`. Restarting GoshCoder in the workspace re-dispatches interrupted work from the record. Do not delete `missions/`, `.ralph/`, or session files while diagnosing a problem.
 
 ### Collect diagnostic information
 
-Include the output of `goshcoder version`, `goshcoder config validate --json`, `goshcoder providers`, and, for Auto Mode, `goshcoder auto status`. Remove API keys, tokens, personal paths, and proprietary source before sharing. The [known limitations](limitations/index.md) and [evidence index](evidence/index.md) explain which environments and behaviors have recorded verification.
+Include the output of `goshcoder version`, `goshcoder providers`, `goshcoder mission team`, and, for a mission, `goshcoder mission status` and `goshcoder mission log`. Remove API keys, tokens, personal paths, and proprietary source before sharing. The [known limitations](limitations/index.md) and [evidence index](evidence/index.md) explain which environments and behaviors have recorded verification.

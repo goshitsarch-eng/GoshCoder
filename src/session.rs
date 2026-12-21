@@ -593,152 +593,6 @@ impl SessionRuntime {
         self.startup_repaired_or_skipped
     }
 
-    /// R29-P1-04: Durably records a local compaction into `expected_session_id`'s open session
-    /// log while the caller still holds `LifecycleTransitionGuard` (preventing concurrent session
-    /// switches from writing session A's compaction into session B!). Idempotent against crash
-    /// recovery replays via exact `(timestamp, summary)` detection on the active branch.
-    #[cfg(test)]
-    pub(crate) fn record_compaction_for_session(
-        &self,
-        expected_session_id: &str,
-        summary: CompactionSummary,
-        retained: &[llm::Message],
-    ) -> Result<bool> {
-        self.recorder
-            .append_compaction_for_session(expected_session_id, summary, retained)
-    }
-
-    /// R32-P1-03: Predecessor-checked direct compaction recording used by Stage 7 post-commit so
-    /// even the immediate recording path enforces exact leaf/tail consistency!
-    pub(crate) fn record_compaction_for_session_checked(
-        &self,
-        expected_session_id: &str,
-        expected_leaf_id: Option<&str>,
-        summary: CompactionSummary,
-        retained: &[llm::Message],
-    ) -> Result<bool> {
-        self.recorder.append_compaction_for_session_checked(
-            expected_session_id,
-            expected_leaf_id,
-            summary,
-            retained,
-        )
-    }
-
-    /// R31-P1-03: Returns the current active session log leaf entry ID, if recording.
-    pub(crate) fn current_leaf_id(&self) -> Option<String> {
-        self.recorder
-            .snapshot()
-            .and_then(|tree| tree.leaf().map(str::to_owned))
-    }
-
-    /// R29-P1-04 + R31-P1-03: Crash-recovery replay for a committed Auto Mode local compaction
-    /// whose durable `TYPE_COMPACTION` session-log write was interrupted before clearing
-    /// `pending_compaction_recordings`. Enforces predecessor leaf / tail consistency so replaying
-    /// a stale compaction AFTER newer messages `M` were appended NEVER duplicates `retained` or
-    /// hides `M`!
-    pub(crate) fn replay_pending_compaction_to_session(
-        &self,
-        expected_session_id: &str,
-        session_path: Option<&Path>,
-        expected_leaf_id: Option<&str>,
-        summary: CompactionSummary,
-        retained: &[llm::Message],
-    ) -> Result<bool> {
-        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        // R36-P1-11 + R37-P1-02: Establish ONE unambiguous canonical target path BEFORE touching
-        // any file. When `session_path` is specified, NEVER fall back to ID-based `store.resolve`
-        // if that exact file is missing (preventing D's compaction from landing on same-ID
-        // duplicate E!). For legacy pathless entries, reject ambiguous multi-file same-ID sets!
-        let resolved_target_path: PathBuf = if let Some(explicit_path) = session_path {
-            if !explicit_path.is_file() {
-                return Err(SessionError::NotFound(format!(
-                    "pending compaction target session file {} is unavailable",
-                    explicit_path.display()
-                ))
-                .into());
-            }
-            canon(explicit_path)
-        } else {
-            let mut matching_paths = std::collections::BTreeSet::new();
-            if let Some(handle) = self.recorder.handle()
-                && handle.id == expected_session_id
-                && handle.path.is_file()
-            {
-                matching_paths.insert(canon(&handle.path));
-            }
-            // R38-P1-05: Use strict, fallible cross-shard enumeration so unreadable shard
-            // directories or session files fail closed instead of falsely proving uniqueness!
-            for candidate_path in self
-                .store
-                .find_all_paths_by_session_id_strict(expected_session_id)?
-            {
-                if candidate_path.is_file() {
-                    matching_paths.insert(canon(&candidate_path));
-                }
-            }
-            if matching_paths.len() > 1 {
-                return Err(SessionError::Ambiguous(format!(
-                    "legacy pathless compaction for session `{expected_session_id}` matches {} distinct session files",
-                    matching_paths.len()
-                ))
-                .into());
-            }
-            match matching_paths.into_iter().next() {
-                Some(only_path) => only_path,
-                None => {
-                    return Err(SessionError::NotFound(expected_session_id.to_owned()).into());
-                }
-            }
-        };
-
-        let active_matches_target = self.recorder.session_id().as_deref()
-            == Some(expected_session_id)
-            && self
-                .recorder
-                .handle()
-                .is_some_and(|handle| canon(&handle.path) == resolved_target_path);
-        if active_matches_target {
-            // R30-P1-03 + R36-P1-11 + R37-P1-02: When replaying into the currently attached live
-            // session, hold exclusive lifecycle ownership, revalidate canonical path under writer
-            // lock, AND reload the live Agent transcript + compaction list from the updated tree!
-            let _lifecycle_guard = self.reserve_lifecycle_transition(
-                "replay interrupted local compaction into active session",
-            )?;
-            let recorded = self.recorder.append_compaction_for_session_path_checked(
-                expected_session_id,
-                Some(&resolved_target_path),
-                expected_leaf_id,
-                summary,
-                retained,
-            )?;
-            if recorded && let Some(tree) = self.recorder.snapshot() {
-                let restored = restore_from_tree(&tree, tree.leaf());
-                let compactions = restored.compactions.iter().map(compaction_info).collect();
-                self.agent.set_context(restored.messages, compactions);
-            }
-            return Ok(recorded);
-        }
-        let (mut writer, _) = self.store.attach(&resolved_target_path)?;
-        if writer.id() != expected_session_id || canon(writer.path()) != resolved_target_path {
-            let _ = writer.close();
-            return Ok(false);
-        }
-        if writer.read_only() {
-            let _ = writer.close();
-            return Err(SessionError::ReadOnly.into());
-        }
-        append_compaction_idempotent_checked(
-            &mut writer,
-            expected_leaf_id,
-            true,
-            summary,
-            retained,
-        )?;
-        writer.close()?;
-        Ok(true)
-    }
-
     /// Returns a callback-safe writer for integration-owned custom state.
     pub fn custom_recorder(&self) -> SessionCustomRecorder {
         SessionCustomRecorder {
@@ -1068,17 +922,6 @@ impl SessionRuntime {
         self.rotate_to_fresh_session_with_auth(handover_message, target_model, None, name)
     }
 
-    #[cfg(test)]
-    pub(crate) fn inject_next_rotation_finalize_failure(&self) {
-        self.fail_next_rotation_finalize
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_before_rotation_finalize_hook(&self, hook: Option<Box<dyn FnOnce() + Send>>) {
-        *lock(&self.before_rotation_finalize_hook) = hook;
-    }
-
     /// R26-P1-04: Public/crate entry allowing outer Auto transitions to hold the
     /// `LifecycleTransitionGuard` continuously across rotation, destination persistence, and rollback!
     pub(crate) fn reserve_lifecycle_transition(
@@ -1086,56 +929,6 @@ impl SessionRuntime {
         message: &str,
     ) -> Result<agent::LifecycleTransitionGuard> {
         self.reserve_idle_transition(message)
-    }
-
-    /// R26-P1-04: Switches sessions while the caller already holds `LifecycleTransitionGuard`.
-    pub(crate) fn switch_to_with_guard(
-        &self,
-        reference: &str,
-        _guard: &agent::LifecycleTransitionGuard,
-    ) -> Result<SessionHandle> {
-        self.switch_to_reserved(reference)
-    }
-
-    /// R37-P0-11: Reattaches DIRECTLY to an exact captured canonical session file path while the
-    /// caller holds `LifecycleTransitionGuard`, verifying BOTH `session_id` AND canonical path
-    /// equality (never resolving via ID where a same-ID canonical sibling D could shadow E!).
-    pub(crate) fn switch_to_exact_path_with_guard(
-        &self,
-        target_path: &Path,
-        expected_session_id: &str,
-        _guard: &agent::LifecycleTransitionGuard,
-    ) -> Result<SessionHandle> {
-        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-        let expected_canon = canon(target_path);
-        if let Some(current) = self.handle()
-            && canon(&current.path) == expected_canon
-            && current.id == expected_session_id
-        {
-            return Ok(current);
-        }
-        if !target_path.is_file() {
-            return Err(SessionError::NotFound(format!(
-                "source session file {} is no longer available",
-                target_path.display()
-            ))
-            .into());
-        }
-        let (mut writer, report) = self.store.attach(&expected_canon)?;
-        if writer.id() != expected_session_id || canon(writer.path()) != expected_canon {
-            let found_id = writer.id().to_owned();
-            let _ = writer.close();
-            return Err(SessionError::NotFound(format!(
-                "source session file {} identity mismatch (expected `{expected_session_id}`, found `{found_id}`)",
-                target_path.display()
-            ))
-            .into());
-        }
-        let handle = self.adopt_writer(writer, "switched to", None)?;
-        for notice in report_notices(&report) {
-            self.notices.push("Session", notice);
-        }
-        Ok(handle)
     }
 
     /// B07: Atomic fresh-session rotation applying BOTH destination model AND pinned
@@ -2352,43 +2145,6 @@ impl Recorder {
             None,
             None,
             false,
-            summary,
-            retained,
-        )
-    }
-
-    /// R31-P1-03 + R32-P1-03: Predecessor-checked compaction recording for Stage 7 direct writes
-    /// and crash-recovery outbox replay.
-    fn append_compaction_for_session_checked(
-        &self,
-        expected_session_id: &str,
-        expected_leaf_id: Option<&str>,
-        summary: CompactionSummary,
-        retained: &[llm::Message],
-    ) -> Result<bool> {
-        self.append_compaction_for_session_inner(
-            expected_session_id,
-            None,
-            expected_leaf_id,
-            true,
-            summary,
-            retained,
-        )
-    }
-
-    fn append_compaction_for_session_path_checked(
-        &self,
-        expected_session_id: &str,
-        expected_session_path: Option<&Path>,
-        expected_leaf_id: Option<&str>,
-        summary: CompactionSummary,
-        retained: &[llm::Message],
-    ) -> Result<bool> {
-        self.append_compaction_for_session_inner(
-            expected_session_id,
-            expected_session_path,
-            expected_leaf_id,
-            true,
             summary,
             retained,
         )

@@ -61,7 +61,6 @@ pub fn command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         no_session: true,
         enable_tools: false,
         quiet: true,
-        auto_cli_management: true,
         auto_read_only: read_only,
         ..runtime::SessionConfig::default()
     };
@@ -396,7 +395,6 @@ fn run_command(arguments: &[String]) -> Result<(), Box<dyn Error>> {
         permissions_from_flag: true,
         tools_from_flag: true,
         advisor: crate::advisor_runtime::AdvisorUse::Settings,
-        auto_cli_management: true,
         ..runtime::SessionConfig::default()
     };
     let prepared = runtime::prepare_session(catalog.as_ref(), config, Some(responder), Vec::new())?;

@@ -1,0 +1,248 @@
+# GoshCoder mission guide
+
+This guide explains how GoshCoder 3.0 runs unattended engineering work with
+three AI roles and a deterministic Rust engine. It covers the team, the
+mission lifecycle, configuration, operation, recovery, and the migration from
+GoshCoder 2.3.x and 2.4.x. For installation and everyday interactive use, read
+the [user guide](guide.md) first. The [reference](reference.md) has the exact
+configuration schema and command surface.
+
+## What a mission is
+
+A mission is one engineering objective the project owner authorizes, kept in a
+durable record with a permanent identity that never depends on any provider
+session. GoshCoder breaks the objective into assignments, dispatches them to
+the Coder, has the Advisor review completed work, settles disputes through the
+Engineering Lead, verifies claims itself, checkpoints verified work in Git when
+allowed, rotates provider sessions as contexts fill, recovers from provider
+failures, and asks the human only for decisions that genuinely need a human.
+
+Every scheduling and lifecycle decision is made by Rust code from the recorded
+facts. Models give structured recommendations; they never run the lifecycle.
+
+## The three roles
+
+| Role | Does | Must |
+| --- | --- | --- |
+| Coder | Implements, tests, documents, fixes, and reports completion or blockage | Follow the brief and report honestly with the markers described below |
+| Advisor | Reviews completed assignments and audits the workspace independently | Be a different model from the Coder |
+| Engineering Lead | Settles disputes, directs recovery, decides when the engine is stuck | Be a different model from the Coder |
+
+There is no fourth AI role. The Lead is the dispute-resolution authority as
+well as the senior technical decision maker. Audits, specialist work, and
+hardening are ordinary assignments given to the Coder and reviewed by the
+Advisor.
+
+The Advisor answers with one of: proceed, revise, escalate, authorization
+concern, or unavailable, plus findings with a severity and whether each one
+blocks. The Lead answers with one of: continue the current approach, adopt an
+alternative, perform corrective work, gather additional evidence, repeat
+verification, resolve the dispute, recover from an operational failure,
+request human authorization, or stop. The engine turns each answer into
+deterministic actions.
+
+### Coder markers
+
+The Coder reports with plain markers in its final message:
+
+| Marker | Meaning |
+| --- | --- |
+| `<promise>COMPLETE</promise>` | The assignment is complete and ready for verification and review |
+| `<promise>BLOCKED</promise>` | The Coder cannot proceed and says why |
+| `<disagree>…</disagree>` | The Coder disagrees with a review finding and states its position, which opens a dispute for the Lead |
+| `<phase-complete>id</phase-complete>` | A roadmap phase is complete |
+
+A completion claim is never trusted on its own. Verification runs first; the
+Advisor reviews the verified result afterwards.
+
+## Lifecycle
+
+A mission is in exactly one phase:
+
+| Phase | Meaning |
+| --- | --- |
+| Working | The Coder has an assignment |
+| Verifying | GoshCoder runs the configured verification commands under its own monitoring |
+| Reviewing | The Advisor reviews a verified completion claim or performs an audit |
+| Resolving dispute | The Lead settles a disagreement between the Coder and the Advisor |
+| Recovering | A provider or process failure is being recovered from |
+| Awaiting human | A genuine authorization decision is outstanding |
+| Completed, Failed, Abandoned | Terminal phases |
+
+Transitions are deterministic. Verification precedes review. A review that
+returns revise sends the Coder back with the blocking findings. The same
+blocking finding repeated, exhausted revision rounds, an Advisor escalation, or
+a Coder disagreement opens a dispute, and the Lead settles it. The Lead's
+decision is carried out as corrective work and then verified and reviewed
+again when the settings say so.
+
+### Temporary assignments
+
+Audits, Lead-directed corrective work, and checkpoint remediation are
+temporary assignments. When one finishes, the mission returns to the parent
+assignment it interrupted. A temporary assignment never replaces the parent
+mission, which was one of the production failures 3.0 was built to remove.
+
+### The work loop and roadmaps
+
+Each assignment is a bounded work loop: Coder turns run until the Coder claims
+completion or blockage, or until a bound is reached, at which point the Lead
+is asked rather than the loop spinning. When the mission has an authorized
+roadmap, finishing one phase moves to the next pending phase without asking
+anyone, within the scope policy.
+
+### Verification
+
+Set `verification.commands` to the commands GoshCoder should run itself (for
+example `cargo test`). They run as monitored background jobs with honest
+statuses: running, completed, failed, cancelled, timed out, or unverifiable.
+A job that was running when the process stopped is rerun under fresh
+monitoring; nothing is assumed to have passed. Without configured commands,
+the Coder's own foreground runs are the evidence, and `verification.required`
+still demands that evidence before an assignment completes.
+
+### Git
+
+Git mode is `manual` (the team never runs Git), `local-checkpoints` (verified
+work is committed locally after each assignment), or `verified-publish`
+(verified work is also published to an explicitly authorized remote and
+branch). Checkpoints only include paths the team changed, scan diffs for
+secrets, and never force-push. Publication requires an authorization recorded
+with `goshcoder git authorize`.
+
+### Budgets and limits
+
+The mission's budget is the one the human set: an optional total metered spend
+and optional per-role call and spend limits. Subscription and coding-agent
+logins are never metered, and a role may not incur metered charges unless its
+`meteredAllowed` is true. The Lead cannot raise budgets. Reaching a budget
+pauses the mission safely and reports it.
+
+Bounds on autonomous behavior (Coder turns per assignment, idle turns,
+verification failures, identical recovery attempts, dispatch retries) are
+settings, not budgets. Reaching one asks the Lead.
+
+### Human escalation
+
+The human is asked only for scope expansion beyond the authorization, spending
+beyond the budget, external or destructive actions, credentials, infrastructure
+the team cannot touch, and failures the engine cannot recover from. Each
+request says what the team already tried. Answer with `/mission decide`.
+Ordinary engineering decisions never reach the human.
+
+## Configure the team
+
+Run the wizard:
+
+```sh
+goshcoder setup
+```
+
+Its nine steps are the Coder, the Advisor, the Engineering Lead, mission
+authorization, budgets, Git permissions, review and audits, fallbacks, and
+review and save. Press `a` for the advanced bounds. The wizard writes
+`~/.goshcoder/agent/team.json`; a trusted project may add
+`.goshcoder/team.json` with its own roles and preferences, but a project never
+widens budgets, Git permissions, or billing authorization. Inside a session,
+`/setup` opens the same wizard.
+
+Pick the Coder from an installed coding agent (Claude Code, Codex, Muse Code,
+and the others `goshcoder providers` lists) or any configured API provider.
+The Advisor and the Lead must be different models from the Coder; the wizard
+refuses to save otherwise.
+
+### Fallbacks
+
+Each role may list authorized fallback models. A fallback replaces a role
+whose model is confirmed unavailable or exhausted; it never adds a role, and
+the independence rule still applies. Temporary rate limits are waited out with
+bounded backoff before any fallback is used. Nothing selects an expensive
+provider or a new billing method on its own.
+
+## Run a mission
+
+Start one from the workspace root:
+
+```sh
+goshcoder mission start --objective "Implement the parser phase of ROADMAP.md" \
+  --roadmap ROADMAP.md --policy approved-roadmap-progression \
+  --git local-checkpoints --budget 25
+```
+
+On Windows PowerShell enter the command on one line. Then open GoshCoder in
+the same workspace and the mission runs in the fullscreen session, with the
+sidebar showing the three roles, the phase, the current assignment,
+verification jobs, checkpoints, and provider usage. To run without a terminal:
+
+```sh
+goshcoder mission run --max-turns 200
+```
+
+The headless run ends when the mission completes, fails, is paused, needs the
+human, or hits the turn or minute limit you gave it. Restart it at any time
+with the same command; the mission is where the record says it is.
+
+### Operate
+
+| Command | Effect |
+| --- | --- |
+| `goshcoder mission status` or `/mission status` | Team, phase, assignment, progress, findings, accounting |
+| `/mission pause [note]` | Hold the mission; in-flight work stops and nothing is lost |
+| `/mission resume` | Continue |
+| `/mission decide <id> <approve\|deny\|direct\|abandon> [--note …]` | Answer an outstanding human request |
+| `/mission abandon [note]` | End the mission without completing it |
+| `/mission log [count]` | The most recent journal events, with the full Advisor and Lead texts |
+| `/mission archive` | Move a finished mission to the archive |
+| `goshcoder mission team` | The configured roles |
+
+While a mission is running it owns the Coder's session. Typing a prompt is
+refused with a notice; pause the mission to take over.
+
+## Recovery
+
+The mission record (`mission.json`) and its append-only journal
+(`events.jsonl`) live under `~/.goshcoder/agent/missions/<workspace key>/`.
+Writes are atomic with a previous-version fallback, and a torn journal line is
+quarantined on load rather than losing the record. On restart, GoshCoder
+re-dispatches the work that was in flight, bounded to three restarts per
+dispatch, reruns verification that was running, and never counts Coder
+transcript messages twice.
+
+Provider failures are classified deterministically (authentication, revoked
+authorization, unsupported model, metered budget exhaustion, model quota,
+subscription exhaustion, temporary rate limit, outage, network, unknown). A
+transient failure is retried with backoff; a confirmed exhaustion switches to
+the next authorized fallback; repeated identical recovery attempts ask the
+Lead instead of spinning.
+
+## Migrate from 2.3.x and 2.4.x
+
+```sh
+goshcoder mission migrate
+goshcoder mission migrate --apply
+```
+
+The preview maps the 2.x executor, advisor, and arbitrator to the Coder,
+Advisor, and Lead, shows every conflict between `auto.json` profiles and
+`advisor.json`, and shows the budgets it will carry over. Applying writes
+`team.json` (keeping a backup of any existing file) and, when the workspace
+has a 2.x state file, converts it into a mission: the full objective (never
+the truncated copy), the roadmap, the authorization, unresolved blocking
+findings as the first corrective assignment, the accounting, the inherited
+iteration count, sessions, jobs, and Git state. Obsolete fields are archived
+inside the records so nothing is lost. The 2.x files are not modified or
+deleted; keep the 2.4.x release installed as the rollback.
+
+`--legacy-state <file>` migrates from a copy of a state file, which is how
+production state is tested on an isolated copy before touching the live one.
+
+## Limitations
+
+- Model quality decides the quality of reviews and decisions; the engine makes
+  the process deterministic, not the judgment.
+- Verification is only as good as the configured commands. Without them, the
+  Coder's own runs are the evidence.
+- Coding agents have their own permission and sandbox behavior; GoshCoder
+  cannot grant them more than their sign-in allows.
+- The interactive advisor configured in `advisor.json` stays out of mission
+  turns; it reviews only the work you do yourself in a session.

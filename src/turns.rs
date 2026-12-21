@@ -14,6 +14,56 @@ use std::{sync::Arc, time::Duration};
 
 use crate::{agent, compaction, llm, session::SessionNoticeSender, stream};
 
+/// How a turn recovers from temporary provider rate limits and overloads.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RateLimitRecoveryPolicy {
+    pub enabled: bool,
+    /// Bounded retry attempts on temporary rate limits and overloads.
+    pub max_retries: u32,
+    /// Initial exponential backoff in seconds when no `Retry-After` hint is present.
+    pub initial_backoff_seconds: u64,
+    /// Maximum delay for any single backoff wait.
+    pub max_backoff_seconds: u64,
+    /// Honor `Retry-After` headers and provider reset hints (clamped to `max_backoff_seconds`).
+    pub respect_retry_after: bool,
+    /// Maximum cumulative wait across the retries of one turn.
+    pub max_total_wait_seconds: u64,
+    /// Continue the interrupted turn on the same provider after waiting.
+    pub auto_continue_after_wait: bool,
+    /// Never silently fall back to another provider or metered billing when rate-limited.
+    pub never_fallback_to_metered: bool,
+}
+
+impl Default for RateLimitRecoveryPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_retries: 6,
+            initial_backoff_seconds: 5,
+            max_backoff_seconds: 300,
+            respect_retry_after: true,
+            max_total_wait_seconds: 900,
+            auto_continue_after_wait: true,
+            never_fallback_to_metered: true,
+        }
+    }
+}
+
+impl RateLimitRecoveryPolicy {
+    pub fn sanitized(mut self) -> Self {
+        self.max_retries = self.max_retries.min(20);
+        self.initial_backoff_seconds = self.initial_backoff_seconds.clamp(1, 300);
+        self.max_backoff_seconds = self
+            .max_backoff_seconds
+            .clamp(self.initial_backoff_seconds, 1_800);
+        self.max_total_wait_seconds = self
+            .max_total_wait_seconds
+            .clamp(self.max_backoff_seconds, 7_200);
+        self
+    }
+}
+
 /// Post-run retry and rate-limit recovery policy.
 ///
 /// Defaults preserve pi's `settings.retry` (3 retries, 2 s doubling capped at 60 s).
@@ -57,8 +107,8 @@ impl Default for RetryPolicy {
 }
 
 impl RetryPolicy {
-    /// Builds a turn retry policy from Auto Mode's configurable [`crate::auto_config::RateLimitRecoveryPolicy`].
-    pub fn from_rate_limit_policy(cfg: &crate::auto_config::RateLimitRecoveryPolicy) -> Self {
+    /// Builds a turn retry policy from a [`RateLimitRecoveryPolicy`].
+    pub fn from_rate_limit_policy(cfg: &RateLimitRecoveryPolicy) -> Self {
         let clean = cfg.clone().sanitized();
         Self {
             enabled: clean.enabled,
@@ -1555,7 +1605,7 @@ mod tests {
             Some(Duration::from_secs(90))
         );
 
-        let cfg = crate::auto_config::RateLimitRecoveryPolicy {
+        let cfg = RateLimitRecoveryPolicy {
             enabled: true,
             max_retries: 5,
             initial_backoff_seconds: 5,
