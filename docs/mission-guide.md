@@ -105,17 +105,22 @@ still demands that evidence before an assignment completes.
 
 Git mode is `manual` (the team never runs Git), `local-checkpoints` (verified
 work is committed locally after each assignment), or `verified-publish`
-(verified work is also published to an explicitly authorized remote and
-branch). Checkpoints only include paths the team changed, scan diffs for
+(verified work is committed the same way, and `goshcoder git publish` sends it
+to an explicitly authorized remote and branch when you ask). Checkpoints only include paths the team changed, scan diffs for
 secrets, and never force-push. Publication requires an authorization recorded
-with `goshcoder git authorize`.
+with `goshcoder git authorize`, and publishes only a verified checkpoint that
+the Advisor approved when each assignment is reviewed.
+
+Files you save in the workspace while a mission runs count as the team's
+work. Pause the mission and commit your own edits first to keep them apart.
 
 ### Budgets and limits
 
 The mission's budget is the one the human set: an optional total metered spend
 and optional per-role call and spend limits. Subscription and coding-agent
 logins are never metered, and a role may not incur metered charges unless its
-`meteredAllowed` is true. The Lead cannot raise budgets. Reaching a budget
+`meteredAllowed` is true: a model billed per token is refused before it is
+called. Raising a budget in `team.json` reaches the mission under way. The Lead cannot raise budgets. Reaching a budget
 pauses the mission safely and reports it. A `maxSpendUsd` of `0` authorizes
 no metered spending: a model marked `meteredAllowed` is refused (its role
 moves to an unmetered fallback when one is configured, otherwise the mission
@@ -125,7 +130,8 @@ validator warns when a role may incur charges without one.
 
 Bounds on autonomous behavior (Coder turns per assignment, idle turns,
 verification failures, identical recovery attempts, dispatch retries) are
-settings, not budgets. Reaching one asks the Lead.
+settings, not budgets. Reaching one asks the Lead. An assignment the Lead has
+decided on eight times is brought to you instead.
 
 ### Human escalation
 
@@ -154,7 +160,8 @@ authorization, budgets, Git permissions, review and audits, fallbacks, and
 review and save. Press `a` for the advanced bounds. The wizard writes
 `~/.goshcoder/agent/team.json`; a trusted project may add
 `.goshcoder/team.json` with its own roles and preferences, but a project never
-widens budgets, Git permissions, or billing authorization. Inside a session,
+widens budgets, Git permissions, or billing authorization. It changes only the
+settings it names, and applies in every directory of the project. Inside a session,
 `/setup` opens the same wizard.
 
 Pick the Coder from an installed coding agent (Claude Code, Codex, Muse Code,
@@ -207,7 +214,12 @@ with the same command; the mission is where the record says it is.
 | `goshcoder mission team` | The configured roles |
 
 While a mission is running it owns the Coder's session. Typing a prompt is
-refused with a notice; pause the mission to take over.
+refused with a notice, and so are the commands that would change or replace
+that session. Esc pauses the mission, and you can take over.
+
+One GoshCoder process runs a mission at a time. The commands above also work
+from another terminal: they are passed to the process that runs the mission,
+which acts on them within a second or two. A second `mission run` is refused.
 
 ## Recovery
 
@@ -242,7 +254,7 @@ the truncated copy), the roadmap, the authorization, unresolved blocking
 findings as the first corrective assignment, the accounting, the inherited
 iteration count, sessions, jobs, and Git state. Obsolete fields are archived
 inside the records so nothing is lost. The 2.x files are not modified or
-deleted; keep the 2.4.x release installed as the rollback.
+deleted; 2.4.3 stays available as the rollback.
 
 `--legacy-state <file>` migrates from a copy of a state file, which is how
 production state is tested on an isolated copy before touching the live one.

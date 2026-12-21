@@ -17,7 +17,7 @@ The second option keeps subscription credentials inside each vendor's own comman
 
 Interactive use is the default: a session with tools, an optional model advisor, Ralph iteration loops, and a planner. Unattended work is a *mission*: one authorized objective that the engine runs through assignments, verification, independent review, dispute resolution, Git checkpoints, session rotation, and recovery, asking the human only for genuine authorization decisions. Nothing runs unattended until you configure a team and start a mission.
 
-Version 3.0.0 is a release candidate that has not been published; the 2.4.x release remains the rollback. See the [known limitations](docs/limitations/index.md) for behavior that is partial, unverified, or unsupported, and the [evidence index](docs/evidence/index.md) for the scope of recorded verification.
+Version 3.0.1 is the first published 3.x release; 2.4.3 remains available as the rollback. See the [known limitations](docs/limitations/index.md) for behavior that is partial, unverified, or unsupported, and the [evidence index](docs/evidence/index.md) for the scope of recorded verification.
 
 ## Supported platforms
 

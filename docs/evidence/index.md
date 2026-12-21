@@ -18,11 +18,13 @@ The records use the GoshDocs evidence states:
 
 A state applies to the exact claim in its record, not to the whole product. For example, a verified test run says nothing about production reliability, and a verified unit test does not establish live provider compatibility.
 
-## Current records (3.0.0 release candidate, 2026-12-21)
+## Current records (3.0.1, 2026-12-21)
+
+The test record is for 3.0.1. The others were made with the 3.0.0 release candidate and were not repeated.
 
 | Record | Claim scope |
 | --- | --- |
-| [cargo-tests.evidence.yaml](cargo-tests.evidence.yaml) | Linux test results for the release candidate: the complete ordinary and hermetic runs at the final code commit, and the earlier runs |
+| [cargo-tests.evidence.yaml](cargo-tests.evidence.yaml) | Linux test results: the complete ordinary and hermetic runs for 3.0.1, and the earlier runs of the candidate |
 | [cli-surface.evidence.yaml](cli-surface.evidence.yaml) | The 3.0 command surface against the help output of the cross-built Windows binary |
 | [migration-acceptance.evidence.yaml](migration-acceptance.evidence.yaml) | Migration of a sanitized copy of the GoshDOS 2.4.x production state on Linux and native Windows |
 | [live-acceptance.evidence.yaml](live-acceptance.evidence.yaml) | The live three-model mission on native Windows with the installed coding agents, and the unattended run |

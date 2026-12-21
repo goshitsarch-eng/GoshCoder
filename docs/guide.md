@@ -213,7 +213,7 @@ The engine breaks the objective into assignments, runs the Coder, verifies every
 /mission abandon
 ```
 
-While a mission runs it owns the Coder's session; typing a prompt is refused with a notice until you pause. The [mission guide](mission-guide.md) explains the roles, the lifecycle, disputes, verification, budgets, recovery, and the migration from 2.x.
+While a mission runs it owns the Coder's session; typing a prompt is refused with a notice until you pause; Esc pauses it. `goshcoder mission pause`, `resume` and `decide` also work from another terminal. The [mission guide](mission-guide.md) explains the roles, the lifecycle, disputes, verification, budgets, recovery, and the migration from 2.x.
 
 ### Automate Git checkpoints and publication
 
@@ -223,7 +223,7 @@ Git automation is manual by default:
 | --- | --- |
 | `manual` | GoshCoder does not commit or push automatically |
 | `local-checkpoints` | Creates local checkpoints on configured triggers without pushing |
-| `verified-publish` | Publishes verified commits to an explicitly authorized repository, remote, and branch |
+| `verified-publish` | Creates the same checkpoints, and lets `goshcoder git publish` send verified ones to an explicitly authorized repository, remote, and branch |
 
 Authorize a destination explicitly:
 

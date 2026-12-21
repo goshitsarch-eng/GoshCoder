@@ -1,19 +1,28 @@
 schema_version: "1"
 id: goshcoder-cargo-tests-2026-12-21
 claim: >-
-  On Linux (WSL 2, Rust 1.100.1) the 3.0.0 release candidate at commit
-  c029dc8 passes 1,247 unit tests and all four integration suites
-  (aperture_core 30, driven_agents 25, mcp_servers 2, mission_e2e 3), both
+  On Linux (WSL 2, Rust 1.100.1) GoshCoder 3.0.1 at commit
+  212c1c0 passes 1,282 unit tests and all four integration suites
+  (aperture_core 30, driven_agents 25, mcp_servers 2, mission_e2e 4), both
   ordinary and with the hermeticity probe variables set, and clippy with
   warnings denied and rustfmt are clean.
 state: verified
 subject:
   project: GoshCoder
-  version: 3.0.0 (unpublished release candidate)
-  commit: c029dc8
+  version: 3.0.1
+  commit: 212c1c0
   platform: Linux x86_64 (WSL 2 on Windows 11)
 date: "2026-12-21"
 evidence:
+  - type: test
+    path: artifacts/cargo-test-linux-212c1c0.txt
+    command: the test binaries of cargo test --locked --all-targets, ordinary and hermetic
+    result: 1282-unit-passed-0-failed; integration 61 passed; both passes
+    environment: WSL 2 Ubuntu, Rust 1.100.1, 12 CPUs, 7 GB RAM
+    limitations: >-
+      Linux only; built without debug information. Three unit tests that need
+      an explicit opt-in are ignored. macOS and Windows are covered by the
+      continuous integration run of the released commit.
   - type: test
     path: artifacts/cargo-test-linux-c029dc8.txt
     command: cargo test --locked, run per suite, ordinary and hermetic
@@ -54,3 +63,7 @@ history:
     to: verified
     date: "2026-12-21"
     reason: Re-recorded for the 3.0.0 release candidate on Linux; the complete rerun at c029dc8 passed.
+  - from: verified
+    to: verified
+    date: "2026-12-21"
+    reason: Re-recorded for 3.0.1 at 212c1c0.

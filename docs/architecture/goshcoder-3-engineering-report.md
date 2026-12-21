@@ -1,5 +1,9 @@
 # GoshCoder 3.0 engineering report
 
+> This report describes the 3.0.0 candidate and is kept as it was written.
+> 3.0.1, the first published release, adds the fixes listed in the
+> [changelog](../../CHANGELOG.md); the CI and release statements below predate it.
+
 Release candidate 3.0.0 on branch `goshcoder-3.0`, 2026-12-21. Not merged,
 not tagged, not published; the installed 2.4.3 remains the production binary
 and the rollback. This report states what was built, what was removed, what

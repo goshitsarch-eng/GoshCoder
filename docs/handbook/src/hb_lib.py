@@ -15,10 +15,10 @@ META = {
     "branch": "claude/brave-babbage-rkr6ob",
     "audit_date": "2026-10-08",
     "toolchain": "rustc 1.97.0 / cargo 1.97.0",
-    # The 3.0.0 update: what this edition of the handbook describes. The audit
+    # The 3.0.1 update: what this edition of the handbook describes. The audit
     # fields above stay as they were, since the findings chapter is the record
     # of that audit.
-    "current_version": "3.0.0",
+    "current_version": "3.0.1",
     "current_date": "2026-12-21",
     "current_toolchain": "Rust 1.100.1 (pinned in rust-toolchain.toml)",
 }

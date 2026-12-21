@@ -2,7 +2,7 @@
 
 ## Scope
 
-This document covers the GoshCoder 3.0.0 release candidate as represented by the current source tree. It distinguishes behavior that is implemented but unverified from behavior that is not supported. Release history is in [CHANGELOG.md](../../CHANGELOG.md); the scope and method of verification are in the [testing guide](../testing/index.md) and [evidence index](../evidence/index.md).
+This document covers GoshCoder 3.0.1 as represented by the current source tree. It distinguishes behavior that is implemented but unverified from behavior that is not supported. Release history is in [CHANGELOG.md](../../CHANGELOG.md); the scope and method of verification are in the [testing guide](../testing/index.md) and [evidence index](../evidence/index.md).
 
 ## Functional limitations
 
@@ -26,7 +26,7 @@ Verification is only as strong as `verification.commands`. Without configured co
 
 Roadmap progression follows headings and checklists in the authorized documents. Documents that do not use headings or checklist items for phases yield a single-phase mission. Scope judgments beyond the recorded exclusions and boundaries are made by the Advisor and Lead, not by deterministic code.
 
-A mission runs in one process at a time per workspace; the store lock replaces only a lock whose owning process is dead. Running the fullscreen session and `goshcoder mission run` against the same workspace at once is refused.
+A mission runs in one process at a time per workspace; a second one is refused, and operator commands given elsewhere are passed to the first. Files saved in the workspace while a mission runs cannot be told apart from the team's work, so they are verified, reviewed and checkpointed with it.
 
 ### Git
 
@@ -58,7 +58,7 @@ The following claims do not have current, independently reproduced acceptance ev
 - Sustained unattended operation: the eight-hour run planned for the release candidate was not performed; the live mission ran for 28 minutes (two roadmap phases) before the acceptance host stopped it for memory pressure.
 - The Engineering Lead with a live model; no dispute arose in the live run and none was fabricated.
 - Live MCP interoperability with every client and agent.
-- The macOS and Windows results of the ordinary test suite for this release candidate; the suite was run on Linux (WSL) during development, and the cross-platform CI run requires the branch to be pushed, which the release-candidate policy defers to the operator.
+- The fixes made between the 3.0.0 candidate and 3.0.1 in a live mission. They are covered by the automated suite, which runs on Linux, macOS and Windows in CI; the live, migration and performance records are from the candidate.
 
 Evidence records must not be promoted to `verified` without an artifact that directly supports the claim. Where no artifact exists, the state remains `implemented-unverified`, `partially-implemented`, `experimental`, `unsupported`, or `unknown`.
 
@@ -68,4 +68,4 @@ Evidence records must not be promoted to `verified` without an artifact that dir
 
 The mission record is written atomically with a previous-version fallback, and its journal is append-only with a checksum per line. A torn journal line is quarantined on load. No backup protects against every disk, filesystem, or operator failure: store independent backups of important repositories and `~/.goshcoder/agent/`, use version control for source changes, and review agent-created commits before publication.
 
-The 2.x migration never modifies or deletes `auto.json`, `advisor.json`, or `auto/state-*.json`; the 2.4.x release stays installed as the rollback. Re-running the migration against a workspace that already has a mission is refused unless `--force` is given, which replaces the mission record.
+The 2.x migration never modifies or deletes `auto.json`, `advisor.json`, or `auto/state-*.json`; 2.4.3 stays available as the rollback. Re-running the migration against a workspace that already has a mission is refused unless `--force` is given, which replaces the mission record.

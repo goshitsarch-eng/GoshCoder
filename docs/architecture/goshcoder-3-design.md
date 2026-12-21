@@ -353,8 +353,8 @@ the 767-kilobyte journal keeps the complete legacy state as its first event.
 
 - **Version string.** The manifest carries `3.0.0`, not `3.0.0-rc.1`: the
   version-format test and the installers assume a plain `x.y.z`, and the
-  release-candidate status is a documentation statement. Nothing is tagged
-  or published.
+  release-candidate status was a documentation statement. 3.0.0 was never
+  tagged; 3.0.1 is the first published release.
 - **Interactive advisor and missions.** The interactive advisor in
   `advisor.json` still exists for ordinary sessions. During a mission it is
   told, through a probe installed by the runtime, that the engine owns the

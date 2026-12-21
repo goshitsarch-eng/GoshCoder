@@ -80,9 +80,9 @@ irm https://raw.githubusercontent.com/goshitsarch-eng/goshcoder/main/install.ps1
 <h4>From a checkout</h4>
 {code('''git clone https://github.com/goshitsarch-eng/goshcoder
 cd goshcoder
-make build      # release binary in bin/goshcoder, stamped with exact tag or 3.0.0-dev+<sha>
+make build      # release binary in bin/goshcoder, stamped with exact tag or 3.0.1-dev+<sha>
 make install    # copies it to ~/.cargo/bin (or $CARGO_INSTALL_ROOT/bin)''')}
-<p><code>make build</code> stamps tagged commits with the exact tag (<code>git describe --tags --exact-match --match 'v*'</code>) and untagged <code>main</code> commits with <code>2.4.1-dev+&lt;commit&gt;</code>; a plain <code>cargo build --release --locked</code> reports the manifest version, <code>2.4.1</code>. rustup installs the pinned toolchain on first use. The Makefile targets require a POSIX shell; native Windows users can run <code>cargo build --release --locked --bin goshcoder</code> and copy <code>target\\release\\goshcoder.exe</code> onto their PATH.</p>
+<p><code>make build</code> stamps tagged commits with the exact tag (<code>git describe --tags --exact-match --match 'v*'</code>) and untagged <code>main</code> commits with <code>3.0.1-dev+&lt;commit&gt;</code>; a plain <code>cargo build --release --locked</code> reports the manifest version, <code>3.0.1</code>. rustup installs the pinned toolchain on first use. The Makefile targets require a POSIX shell; native Windows users can run <code>cargo build --release --locked --bin goshcoder</code> and copy <code>target\\release\\goshcoder.exe</code> onto their PATH.</p>
 """, audience="user", topic="install", platform="linux macos windows", status="source"))
 
     u.append(unit("first-launch", "First launch", f"""

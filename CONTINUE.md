@@ -38,10 +38,10 @@ and [evidence index](docs/evidence/index.md) separate implementation checks,
 release-time records, and unverified claims. `.goshdocs-baseline.json` preserves
 historical findings; new documentation debt must not be added to it silently.
 
-## Current state: 3.0.0 release candidate (2026-12-21)
+## Current state: 3.0.1 (2026-12-21)
 
-See **3.0.0** in `CHANGELOG.md`. Branch `goshcoder-3.0`; not merged, not
-tagged, not published. The 2.4.x engine (`auto_config`, `auto_lifecycle`,
+See **3.0.1** and **3.0.0** in `CHANGELOG.md`; 3.0.0 was a candidate and was
+never tagged. The 2.4.x engine (`auto_config`, `auto_lifecycle`,
 `auto_runtime`, `auto_ui`, `decision`, `summarizer`, `presets`, `failover`,
 `mission_scope`, the ten-stage wizard and their tests) is gone. The
 unattended path is the mission engine: `mission.rs` (record), `orchestrator.rs`

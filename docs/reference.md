@@ -26,7 +26,7 @@ boundaries, and known gaps. Where a statement applies only to an earlier
 release, the release is named.
 
 The current configuration schema is `team.json` version 3. The current
-application version is 3.0.0, an unpublished release candidate that replaces the
+application version is 3.0.1, the first published 3.x release. It replaces the
 2.3.x and 2.4.x Auto Mode engine (decision engine, summarizer, profiles,
 specialist and auditor roles, probabilistic lifecycle) with a deterministic
 mission engine around exactly three AI roles: the Coder, the Advisor, and the
@@ -3225,7 +3225,7 @@ Coder markers, parsed from the final assistant message of a turn:
 | `<promise>COMPLETE</promise>` | A completion claim: verification runs, then the Advisor reviews |
 | `<promise>BLOCKED</promise>` | A blockage: the Lead decides, or a human request is raised when the reason is an authorization boundary |
 | `<disagree>…</disagree>` | A disagreement with review findings: a dispute opens for the Lead |
-| `<phase-complete>id</phase-complete>` | A roadmap phase is reported complete |
+| `<phase-complete>id</phase-complete>` | A roadmap phase is claimed complete; the roadmap moves on when that assignment is approved |
 
 ### `team.json`
 
@@ -3234,7 +3234,10 @@ Global file: `~/.goshcoder/agent/team.json`. A trusted project may add
 `verification`, `limits`, and `authorization` apply, while `budget`, `git`,
 and every `meteredAllowed` come from the global file only. Files are
 rewritten atomically with a `team.json.bak-<timestamp>` copy of the previous
-version, under a cross-process edit lock.
+version, under a cross-process edit lock. A project file changes only the
+settings it names: one that sets `verification.commands` keeps the roles and
+the other settings of the global file. It is found from the project's root
+whichever of its directories GoshCoder is opened in.
 
 Role fields (`coder`, `advisor`, `lead`; each is a model with optional
 `fallbacks`, an ordered list of the same shape):
@@ -3244,7 +3247,7 @@ Role fields (`coder`, `advisor`, `lead`; each is a model with optional
 | `provider`, `model` | required | The catalog reference |
 | `reasoning` | model default | Reasoning effort in the provider's vocabulary |
 | `auth` | catalog decides | Pinned authentication mechanism |
-| `meteredAllowed` | `false` | Whether the role may incur metered API charges; subscription and coding-agent logins are never metered |
+| `meteredAllowed` | `false` | Whether the role may incur metered API charges; subscription and coding-agent logins are never metered. A model billed per token is refused before dispatch without it |
 | `rotateAtContextPercent` | provider default | Coder only: rotate to a fresh session, with a handover built from the record, when the context is this full (30–95) |
 | `timeoutSeconds` | 900 | Advisor and Lead only: one request's timeout (10–3600) |
 | `limits.maxCalls`, `limits.maxSpendUsd` | none | Per-role limits for the mission |
@@ -3253,8 +3256,8 @@ Other sections:
 
 | Section | Fields and defaults |
 | --- | --- |
-| `authorization` | `scopePolicy` (`approved-roadmap-progression`), `roadmapPaths` (`ROADMAP.md`, `docs/ROADMAP.md`, `PLAN.md`), `exclusions` (none), `workspaceBoundaries` (whole workspace); applied when a mission starts and recorded in it |
-| `budget` | `maxSpendUsd` (none; `0` authorizes no metered spending and refuses `meteredAllowed` models) and per-role `roles` limits; the Lead cannot raise them |
+| `authorization` | `scopePolicy` (`approved-roadmap-progression`), `roadmapPaths` (`ROADMAP.md`, `docs/ROADMAP.md`, `PLAN.md`; these defaults are used only when the scope policy allows roadmap work and they have work left), `exclusions` (none), `workspaceBoundaries` (whole workspace); applied when a mission starts and recorded in it |
+| `budget` | `maxSpendUsd` (none; `0` authorizes no metered spending and refuses `meteredAllowed` models) and per-role `roles` limits; the Lead cannot raise them. A change reaches a mission under way |
 | `git` | `mode` (`manual`, `local-checkpoints`, `verified-publish`; default `manual`), `secretScanning` (`true`), `authorizedRepositories` written by `goshcoder git authorize` |
 | `review` | `reviewEachAssignment` (`true`), `maxRevisionRounds` (2), `auditEveryAssignments` (8; 0 disables), `auditEveryHours` (0), `verifyLeadDecisions` (`true`) |
 | `verification` | `commands` (none; the Coder's own reliable runs are then the evidence), `required` (`true`), `timeoutSeconds` (14400) |
@@ -3270,7 +3273,9 @@ Scope policies: `strict-task-scope`, `approved-roadmap-progression`,
 record), `mission.json.prev` (the previous version, used when the record is
 torn), `events.jsonl` (the append-only journal; each line carries a sequence
 number and a checksum, and a torn tail is quarantined on load), `store.lock`
-(the owning process; a stale lock from a dead process is replaced), and
+(held while the record is written; a stale lock from a dead process is
+replaced), `driver.lock` (held by the process that runs the mission),
+`commands/` (what other processes ask of it), and
 `archive/` for finished missions. The workspace key is the SHA-256 of the
 canonical workspace path.
 
@@ -3308,7 +3313,19 @@ from the Lead is bounded to one round before the Lead is treated as
 unavailable; a dispatch interrupted by a restart is re-dispatched at most
 three times; identical recovery attempts are bounded; budget checks run
 before every dispatch; a passing verification is bound to the implementation
-digest it verified, and a checkpoint commits only that digest.
+digest it verified, and a checkpoint commits only that digest; after eight
+Lead decisions on one assignment the human is asked instead; nothing is
+dispatched while the mission is paused, and a verification that a pause
+stopped runs again on resume.
+
+One process runs a mission. `pause`, `resume`, `abandon` and `decide` from any
+other are left in `commands/` for it and carried out within a second or two;
+when no process runs the mission they take effect at once. A second
+`mission run` is refused while the first is alive.
+
+Files you save in the workspace while a mission runs count as the team's
+work: they are verified, reviewed and checkpointed with it. Pause the mission
+and commit your own edits first to keep them apart.
 
 ### Commands
 
@@ -3324,7 +3341,14 @@ digest it verified, and a checkpoint commits only that digest.
 
 Inside a session the same operations are `/mission <subcommand>`, `/git
 <subcommand>`, and `/setup` or `/settings`. While a mission is running it owns
-the Coder's session and a typed prompt is refused with a notice.
+the Coder's session: a typed prompt, and session commands that would change
+or replace that session, are refused with a notice. Esc pauses the mission.
+An open session runs the mission itself, so `mission run` is only for a
+terminal without one.
+
+`git publish` publishes `HEAD` only when it is a checkpoint of the mission
+that passed verification, and that the Advisor approved when
+`review.reviewEachAssignment` is on. No Git mode publishes on its own.
 
 ### Migration from 2.3.x and 2.4.x
 
@@ -3350,7 +3374,9 @@ the mapping and every conflict:
 
 `--apply` writes `team.json` with a backup, refuses to overwrite an existing
 mission unless `--force` is given, and journals the full legacy state as the
-first events. The 2.x files stay in place as the rollback.
+first events. An existing mission is detected before anything is written, and
+a `team.json` you already have is left alone when there is no `auto.json` or
+`advisor.json` to convert. The 2.x files stay in place as the rollback.
 
 ## MCP servers
 
@@ -3918,7 +3944,9 @@ Documented at the top of each ported file. The notable ones:
   matching skips pi's Unicode NFKC step, which would need a new crate; `read`
   refuses lines that are not UTF-8 rather than showing replacement characters;
   and `grep` searches files of up to 4 MiB itself instead of running ripgrep,
-  naming how many larger files it skipped.
+  naming how many larger files it skipped. Globs take `*`, `**`, `?`,
+  `{a,b}`, `[a-z]` and `[!a-z]`; brackets also match themselves, so
+  `app/[id]/page.tsx` finds that file.
 
 ## Development
 

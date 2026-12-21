@@ -5,14 +5,15 @@ For detailed technical handoff notes and earlier release history back to `0.7.0`
 
 ## Summary
 
-GoshCoder 3.0.0 is a release candidate that has not been published. It
+GoshCoder 3.0.1 is the first published 3.x release. 3.0.0 was a release
+candidate that was never tagged. The 3.x line
 replaces the 2.3.x and 2.4.x Auto Mode engine with a deterministic Rust engine
 around exactly three AI roles: a Coder that does the work, an Advisor that
 reviews it, and an Engineering Lead that settles disputes and directs
 recovery. Missions have a permanent identity, a durable record and journal,
 verification bound to the implementation it verified, local Git checkpoints,
 per-role fallbacks, coherent budgets, and human escalation only for genuine
-authorization decisions. The 2.4.x release stays installed as the rollback,
+authorization decisions. The 2.4.3 release stays available as the rollback,
 and `goshcoder mission migrate` converts existing configuration and workspace
 state without modifying the 2.x files. User-facing behavior is in the
 [user guide](docs/guide.md), [mission guide](docs/mission-guide.md), and
@@ -28,9 +29,56 @@ was not executed for 2.4.3 because the GoshDocs CLI is not installed on the
 release workstation; documentation updates were verified manually against the
 GoshDocs editorial and release rules.
 
+## [3.0.1] - 2026-12-21
+
+First published 3.x release: everything in 3.0.0 below, and the defects found
+in a review of the whole code base before publication.
+
+### Behavior to know about
+
+- One GoshCoder process drives a mission at a time. A `goshcoder mission pause`, `resume`, `decide` or `abandon` given elsewhere is passed to that process, which acts on it within a second or two. A second `mission run` is refused.
+- Esc during a mission's Coder turn pauses the mission. While a mission runs, session commands that would take over the Coder's session are refused with a notice.
+- A model the catalog bills per token is refused before dispatch unless its role sets `meteredAllowed`.
+- `goshcoder git publish` publishes only a commit that is a verified checkpoint of the mission, and one the Advisor approved when `review.reviewEachAssignment` is on. Publication happens only when you ask for it, in every Git mode.
+- A project's `team.json` changes only the settings it names, and is found from any directory of the project.
+- The default roadmap files are used only when the scope policy allows roadmap work and they have work left. A roadmap named explicitly that cannot be read is an error.
+- An assignment that has had eight Lead decisions is brought to you instead of a ninth.
+- Changing the budget in `team.json` reaches a mission that is already under way.
+
+### Fixed
+
+- **Missions:** the team's configured Coder model and its fallbacks are applied to the Coder's session; pausing stops the Coder's turn and running verification, and nothing is dispatched while paused; resuming during verification runs it again instead of skipping it; a restart no longer waits for a job that has died; only the mission's own dispatched turns count as Coder turns; a checkpoint commits only the tree that was verified; a review that asks for changes without a parsed finding is no longer an approval; a wrong request id given to `decide` is an error and leaves the request open; retry counts reset after a success; markers are read from the end of the last message only; journal sequence numbers are not reused; the wizard's scope setting is saved.
+- **Git:** a publication that never reached the remote no longer blocks later ones; long lists of paths no longer overflow the command line; prefixes and placeholders are no longer reported as secrets.
+- **Providers:** failed sends are reported and retried; `Retry-After` is honored; parallel tool calls are kept apart; credentials are not sent on to another host by a redirect; a finished reply is kept when the connection drops after it; Bedrock, Google and Mistral stream errors keep their status and cause.
+- **Coding agents and jobs:** Windows `.cmd` agents are stopped with their whole process tree; the outcome of a finished turn is not lost; background commands whose agent exits are reported as unknown instead of running for ever; output that is not UTF-8 no longer ends a session; Ralph archives are not overwritten.
+- **Interactive advisor:** it no longer blocks a mission's tools; checks run in the background or behind `&&` are not taken as passing; verdicts are read by whole words with their negation; commands that write or run other programs are not taken as read-only; paths outside ASCII and from subdirectories are tracked; `advisor off` also applies to the project setting; Enter no longer confirms a reset.
+- **Sessions:** a permission prompt is shown above any open panel and gives your draft back; leaving chat lets go of queued messages; resuming works for projects opened through another spelling of their path; slash commands accept a line break after their name; differences with bytes that are not UTF-8 are shown.
+- **File tools:** a new file named through another spelling of the workspace path is accepted; `edit` accepts the argument forms models send; `null` for an optional parameter is ignored; `grep` skips a file with a line too long for the pattern instead of failing; globs support `[a-z]` and `[!a-z]`; `edit` and `write` never open a target through a symlink or a pipe; exFAT and FAT32 drives and read-only files on Windows are handled.
+- **Gateways and credentials:** Aperture uses the base URL of each API; Google credentials are found on Windows; commands that supply a key keep their quoting on Windows and are stopped with their children on timeout; a symbolic link in place of `auth.json` is kept; onboarding keeps provider settings; AltGr characters are accepted in secrets.
+- **MCP:** a server that changes its tools while they are being listed is asked again; pausing clears an earlier start timeout; configuration written with a byte order mark is read.
+- **Rendering:** underscores inside names stay as they are; code ending in a backslash is closed; `***text***` and deeply nested quotations export as valid HTML; only the visible part of a long pasted line is measured at each key.
+- **Installers:** `install.ps1` finds the latest version in PowerShell 7 and builds from source in Windows PowerShell 5.1; development builds take their version from `Cargo.toml`.
+- **Migration:** a workspace reached through a symbolic link or a Windows short name is no longer taken for a boundary of itself; an existing `team.json` is left alone when there is no 2.x configuration; an existing mission is detected before anything is written.
+
+### Migration and operator action
+
+Upgrading from 2.4.x: run `goshcoder mission migrate` in each workspace to preview, then `--apply`, and set `verification.commands` in `team.json`. The 2.x files are not modified; to roll back, install 2.4.3 again and it finds them as they were. An API-billed role that worked in the 3.0.0 candidate without `meteredAllowed` now needs it.
+
+### Verification
+
+Linux (WSL 2, Rust 1.100.1) at `212c1c0`: 1,282 unit tests and 61 integration
+tests pass, ordinary and hermetic; clippy, rustfmt and the audit are clean
+([test record](docs/evidence/cargo-tests.evidence.yaml)). The release is
+tagged only from a commit whose continuous integration run passes on Ubuntu,
+macOS and Windows. The live mission, migration and performance records are
+from the 3.0.0 candidate and were not repeated. Still not done: the
+eight-hour unattended run, the Engineering Lead with a live model, and a
+mission sidebar screenshot; see the
+[known limitations](docs/limitations/index.md).
+
 ## [3.0.0] - 2026-12-21
 
-Unpublished release candidate. Rebuilds the autonomous engineering system
+Release candidate, never tagged or published; superseded by 3.0.1. Rebuilds the autonomous engineering system
 around three AI roles and a deterministic engine, removing the decision
 engine, summarizer, engineering profiles, provider failover teams, mission
 scope machinery, and the probabilistic lifecycle that caused the production

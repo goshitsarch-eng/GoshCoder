@@ -1,0 +1,28 @@
+GoshCoder 3.0.1, commit 212c1c0, 2026-12-21
+WSL 2 Ubuntu, rustc 1.100.1 (20ddd0171 2026-11-25), 12 CPUs. Test profile without debug information; the ordinary and hermetic passes ran at the same time, four test threads for each binary.
+
+ordinary: == aperture_core
+ordinary: test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+ordinary: == driven_agents
+ordinary: test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 160.21s
+ordinary: == goshcoder
+ordinary: test result: ok. 1282 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 42.87s
+ordinary: == mcp_servers
+ordinary: test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.25s
+ordinary: == mission_e2e
+ordinary: test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.87s
+
+hermetic: == aperture_core
+hermetic: test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.47s
+hermetic: == driven_agents
+hermetic: test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 159.45s
+hermetic: == goshcoder
+hermetic: test result: ok. 1282 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 43.13s
+hermetic: == mcp_servers
+hermetic: test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.60s
+hermetic: == mission_e2e
+hermetic: test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 16.08s
+
+cargo fmt --all -- --check: clean
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings: clean
+cargo audit: no vulnerabilities, 3 allowed yanked-crate warnings
