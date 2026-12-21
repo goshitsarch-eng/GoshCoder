@@ -75,6 +75,8 @@ pub mod turns;
 mod ui;
 #[cfg(test)]
 mod v240_tests;
+#[cfg(test)]
+mod v243_tests;
 pub mod webaccess;
 
 use std::{

@@ -26,9 +26,12 @@ boundaries, and known gaps. Where a statement applies only to an earlier
 release, the release is named.
 
 The current configuration schema is `auto.json` version 2. The current
-application version is 2.4.1, which separates the 64 KiB preferred workspace
-state size from the mandatory 4 MiB safety limit and removes the 2.4.0
-destructive 64 KiB pre-write trimming pass.
+application version is 2.4.3, which builds on the 2.4.1 workspace-state
+persistence fix and 2.4.2 background-job reconciliation fix to improve
+sustained unattended Full Auto reliability (parent mission restoration after
+hardening, Ralph mission lineage preservation, intelligent `<promise>BLOCKED</promise>`
+triage, external-agent Git checkpoint provenance, and structured pause
+diagnosis).
 
 ### Document map
 
@@ -1653,9 +1656,12 @@ the loop on.
   The limits are settings. Raise them in `/advisor` (or with `/advisor set
   maxPerTask 30`) for a loop you mean to leave running, or choose a policy
   that reviews less often.
-- **`<promise>BLOCKED</promise>`** in the agent's last reply pauses the
-  loop: `paused x at iteration N: the agent says it cannot go on without
-  you. /ralph resume x continues it.`
+- **`<promise>BLOCKED</promise>`** in the agent's last reply pauses a manual
+  Ralph loop (`paused x at iteration N: the agent says it cannot go on without
+  you. /ralph resume x continues it.`). In Full Auto (2.4.3+), GoshCoder first
+  triages the blocker against deterministic human authorization boundaries,
+  authorized local Git checkpoint settings, and persisted mission scope before
+  pausing, bounded by a two-attempt workspace-state anti-loop guard.
 - **Two turns in a row in which the agent ran nothing** pause it as well:
   `paused x at iteration N: the agent ended 2 turns in a row without doing
   anything. /ralph resume x continues it.`
@@ -3393,6 +3399,7 @@ Global CLI flag: `-auto` (enables Assisted Auto), `-auto=manual`, `-auto=assiste
 
 ### Troubleshooting Auto Mode
 
+- **Parent mission restoration, Ralph lineage, and intelligent BLOCKED triage (`2.4.3`):** GoshCoder `2.4.3` separates the overarching parent mission (`parentMissionSummary`, full 65,536-character `originalObjective`) from temporary phases (`temporaryObjective`, `lastCompletedTemporaryObjective`), preserves mature Ralph mission lineage across archived session rotations and restarts without spawning replacement `auto-task-*` loops, restores parent mission context to both Ralph and the Advisor when Hardening completes, triages executor `<promise>BLOCKED</promise>` declarations against deterministic human boundaries and persisted mission authority, aligns external-agent Git checkpoint provenance (excluding `.ralph/`), prevents toolchain discovery probes (`command -v`, `--version`, `--help`) from poisoning Hardening checks, and reports structured `Pause diagnosis` and `LIMIT WARNING` telemetry in `goshcoder auto status`.
 - **Stuck unmonitored external background jobs (`2.4.1` → `2.4.2`):** GoshCoder `2.4.2` automatically reconciles `unmonitored-external` jobs from trustworthy job-specific evidence (`TaskStop`, Claude stream-json `task_notification`, provider task output files, and read-only OS/WSL process conflict checks), transitions unverifiable stopped jobs to `unverifiable` (never fabricating a pass), arranges safe monitored or foreground verification, and automatically dispatches the mandatory advisor review once fresh passing verification succeeds. For exceptional cases that cannot be resolved automatically, run `/auto jobs status`, `/auto jobs reconcile [job-id|--all]`, or `/auto jobs recover <job-id|--all> [--status unverifiable|cancelled|failed] [--reason "<why>"] [--force]` (also available via `goshcoder auto jobs ...`).
 - **Hardening running under incompatible `audit` profile from `2.3.5` (or pending `/auto override hardening`):** Run `goshcoder auto status`, `goshcoder auto resume`, `goshcoder auto override clear`, and `goshcoder -continue`. `2.3.6` atomically switches to the configured `hardening` team (workspace-write permissions + fresh-session handover), clears poisoned pre-implementation review markers without discarding Stage 2 approval, preserves Stage 1/2 evidence, commits, budgets, and Ralph iteration `10/50`, and resumes Full Auto cleanly.
 - **Native Windows Codex CLI MCP approval rejection (`approval policy is never`):** `2.3.6` attaches MCP read-only annotations to GoshCoder relay tools and configures selective per-tool `mcp_servers.goshcoder.tools.<name>.approval_mode = "approve"` on the trusted `goshcoder` relay while retaining `sandboxPolicy: readOnly` (and excluding `resolve_audit_findings` during read-only audits). Structured fenced JSON fallback (`goshcoder-audit-result-v1`) + host-managed mandatory review remains active if a provider declines MCP calls.

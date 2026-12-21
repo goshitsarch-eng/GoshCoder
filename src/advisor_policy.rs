@@ -1472,9 +1472,26 @@ fn simple(segment: &Segment) -> Option<Simple<'_>> {
                 skip!(1);
                 skip!(options(words));
             }
-            "env" | "time" | "nohup" | "command" | "builtin" | "exec" | "nice" | "ionice"
-            | "stdbuf" | "xargs" | "watch" | "then" | "do" | "else" | "setsid" | "try"
-            | "catch" | "finally" | "done" | "fi" | "esac" => {
+            "command" => {
+                // `command -v foo` / `command -V foo` is a PATH/builtin lookup
+                // (like `which`/`type`), NOT an execution of `foo`.
+                let is_lookup = words[1..]
+                    .iter()
+                    .take_while(|word| word.starts_with('-') && word.as_str() != "--")
+                    .any(|word| {
+                        word == "-v"
+                            || word == "-V"
+                            || (!word.starts_with("--") && word[1..].contains(['v', 'V']))
+                    });
+                if is_lookup {
+                    break;
+                }
+                skip!(1);
+                skip!(options(words));
+            }
+            "env" | "time" | "nohup" | "builtin" | "exec" | "nice" | "ionice" | "stdbuf"
+            | "xargs" | "watch" | "then" | "do" | "else" | "setsid" | "try" | "catch"
+            | "finally" | "done" | "fi" | "esac" => {
                 skip!(1);
                 skip!(options(words));
             }
@@ -1592,11 +1609,12 @@ const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
 const ROUTINE: &[&str] = &[
     "grep", "egrep", "fgrep", "rg", "ag", "ack", "diff", "cmp", "comm", "test", "[", "[[", "find",
     "fd", "ls", "cat", "head", "tail", "wc", "stat", "file", "which", "whereis", "type", "hash",
-    "pgrep", "pidof", "ps", "kill", "pkill", "killall", "true", "false", ":", "sleep", "echo",
-    "printf", "cd", "pushd", "popd", "pwd", "export", "set", "unset", "source", ".", "read",
-    "wait", "lsof", "ss", "netstat", "nc", "ping", "curl", "wget", "sort", "uniq", "cut", "tr",
-    "awk", "sed", "jq", "xxd", "less", "more", "tee", "mkdir", "touch", "date", "env", "tree",
-    "du", "df", "basename", "dirname", "realpath", "readlink", "column", "nl", "rev", "tac",
+    "command", "pgrep", "pidof", "ps", "kill", "pkill", "killall", "true", "false", ":", "sleep",
+    "echo", "printf", "cd", "pushd", "popd", "pwd", "export", "set", "unset", "source", ".",
+    "read", "wait", "lsof", "ss", "netstat", "nc", "ping", "curl", "wget", "sort", "uniq", "cut",
+    "tr", "awk", "sed", "jq", "xxd", "less", "more", "tee", "mkdir", "touch", "date", "env",
+    "tree", "du", "df", "basename", "dirname", "realpath", "readlink", "column", "nl", "rev",
+    "tac",
 ];
 
 /// Programs whose first plain word names what they do.
@@ -1786,6 +1804,26 @@ fn powershell_routine(program: &str) -> Option<bool> {
     })
 }
 
+/// Whether a command is a pure version or help discovery probe (such as
+/// `cargo --version`, `rustc -V`, or `goshcoder auto --help`), which checks
+/// toolchain availability or CLI usage rather than verifying project code.
+fn is_version_or_help_probe(command: &Simple<'_>) -> bool {
+    let before_dashdash = command
+        .args
+        .iter()
+        .enumerate()
+        .take_while(|(_, word)| word.as_str() != "--");
+    if before_dashdash.into_iter().any(|(idx, word)| {
+        !command.args_quoted.get(idx).copied().unwrap_or(false)
+            && matches!(word.as_str(), "--version" | "--help")
+    }) {
+        return true;
+    }
+    command.args.len() == 1
+        && !command.args_quoted.first().copied().unwrap_or(false)
+        && matches!(command.args[0].as_str(), "-V" | "-h" | "/?")
+}
+
 fn is_routine(command: &Simple<'_>) -> bool {
     let program = command.program.as_str();
     // Version control records and moves the work; none of it is a check of
@@ -1797,6 +1835,7 @@ fn is_routine(command: &Simple<'_>) -> bool {
     ROUTINE.contains(&program)
         || NOT_CHECKS.contains(&program)
         || powershell_routine(program).unwrap_or(false)
+        || is_version_or_help_probe(command)
 }
 
 /// What a PowerShell command was given: the values of its named
@@ -5718,6 +5757,19 @@ impl Tracker {
         self.task.final_nudged = false;
         self.task.blocks_in_a_row = 0;
         self.task.continues = false;
+    }
+
+    /// Clears read-only Audit-phase command records (such as sandbox-denied probes during
+    /// Audit Stage 1/2) when entering Hardening in the same session, so Hardening starts with
+    /// a clean verification slate while still requiring fresh passing verification inside
+    /// Hardening before feature freeze can lift (2.4.3).
+    pub fn reset_checks_for_hardening_entry(&mut self) {
+        self.task.checks.clear();
+        self.task.failures.clear();
+        self.task.passed.clear();
+        self.task.regressed.clear();
+        self.task.regression = None;
+        self.task.last_check_failed = false;
     }
 
     /// Whether a consultation is currently required, so that failing to get

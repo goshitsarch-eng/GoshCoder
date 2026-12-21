@@ -322,6 +322,12 @@ pub struct AutoOverview {
     pub provider_availability: crate::failover::ProviderAvailabilityTracker,
     pub pending_config_activation: Option<crate::presets::PendingConfigActivation>,
     pub mission_scope: Option<crate::mission_scope::MissionAuthorizationRecord>,
+    pub parent_mission_summary: Option<String>,
+    pub temporary_objective: Option<crate::auto_lifecycle::TemporaryObjective>,
+    pub last_completed_temporary_objective:
+        Option<crate::auto_lifecycle::CompletedTemporaryObjective>,
+    pub pause_diagnosis: Option<crate::auto_lifecycle::PauseDiagnosis>,
+    pub limit_warnings: Vec<String>,
 }
 
 /// Resolution outcome when Auto Mode inspects an advisor `escalate` verdict for
@@ -1360,6 +1366,9 @@ pub struct AutoRuntime {
     /// Thread-safe callback pushing authoritative mission scope brief into `AdvisorRuntime`
     /// whenever mission authorization or active roadmap phase changes (2.4.0).
     advisor_mission_scope_sync: Arc<Mutex<Option<AdvisorMissionScopeSyncCallback>>>,
+    /// Thread-safe callback pushing authoritative parent mission objective into `AdvisorRuntime`
+    /// so internal continuation / rotated sessions never degrade to generic objectives (2.4.3).
+    advisor_objective_sync: Arc<Mutex<Option<AdvisorMissionScopeSyncCallback>>>,
     /// R10-15: Single-use validated scope authorization token bound to exact payload,
     /// task, configuration generation, and mission policy snapshot.
     validated_prompt_scope: Arc<Mutex<Option<ValidatedPromptScopeToken>>>,
@@ -2221,6 +2230,7 @@ impl AutoRuntime {
             ralph_summary_cache: Arc::new(Mutex::new((0, String::new()))),
             advisor_evidence_sync: Arc::new(Mutex::new(None)),
             advisor_mission_scope_sync: Arc::new(Mutex::new(None)),
+            advisor_objective_sync: Arc::new(Mutex::new(None)),
             validated_prompt_scope: Arc::new(Mutex::new(None)),
             #[cfg(test)]
             inject_tx_failure: Arc::new(Mutex::new(None)),
@@ -4708,8 +4718,8 @@ impl AutoRuntime {
         self.push_advisor_review_evidence();
     }
 
-    /// Registers a callback that pushes the authoritative mission scope brief into
-    /// [`AdvisorRuntime`] whenever mission scope authorization or active phase changes.
+    /// Registers a callback that pushes the authoritative mission scope & lifecycle brief
+    /// into [`AdvisorRuntime`] whenever mission scope authorization, phase, or settings change.
     /// R31-P0-02C: Extracts and drops any displaced callback strictly OUTSIDE the mutex!
     pub fn set_advisor_mission_scope_sync(&self, cb: Arc<dyn Fn(Option<String>) + Send + Sync>) {
         let prev = lock(&self.advisor_mission_scope_sync).replace(cb);
@@ -4717,7 +4727,124 @@ impl AutoRuntime {
         self.push_advisor_mission_scope();
     }
 
-    /// Formats and pushes the current authoritative mission scope brief into `AdvisorRuntime`.
+    /// Registers a callback that pushes the authoritative parent mission objective into
+    /// [`AdvisorRuntime`] so internal continuation / rotated sessions never degrade to
+    /// `"The user's request in this session."` (2.4.3).
+    pub fn set_advisor_objective_sync(&self, cb: Arc<dyn Fn(Option<String>) + Send + Sync>) {
+        let prev = lock(&self.advisor_objective_sync).replace(cb);
+        drop(prev);
+        self.push_advisor_mission_scope();
+    }
+
+    /// Formats the unified authoritative mission, lifecycle phase, delegated authority,
+    /// and Git automation brief injected into Advisor and Arbitrator consultations (2.4.3).
+    pub fn format_advisor_mission_and_phase_brief(&self) -> Option<String> {
+        let settings = self.settings();
+        let st = lock(&self.state).clone();
+        let active_auto = self.is_active();
+        if st.mission_scope.is_none()
+            && !active_auto
+            && st.original_objective.trim().is_empty()
+            && st.temporary_objective.is_none()
+            && st.last_completed_temporary_objective.is_none()
+        {
+            return None;
+        }
+        let mut lines: Vec<String> = Vec::new();
+        if let Some(summary) = st.effective_parent_mission_summary() {
+            lines.push(format!("Parent engineering mission: {summary}"));
+        }
+        let open_blk = st.open_blocking_findings_count();
+        let open_non_blk = st
+            .audit_findings
+            .iter()
+            .filter(|f| !f.resolved && !f.blocking)
+            .count();
+        lines.push(format!(
+            "Current lifecycle phase: {} (profile: `{}`) | Audit findings: {open_blk} open blocking, {open_non_blk} open non-blocking",
+            st.phase.title(),
+            if st.active_profile.is_empty() {
+                "none"
+            } else {
+                st.active_profile.as_str()
+            }
+        ));
+        if let Some(ref temp) = st.temporary_objective {
+            lines.push(format!(
+                "Active temporary objective: {} ({}) — {}",
+                temp.title,
+                temp.kind.title(),
+                temp.scope_summary
+            ));
+        } else if st.phase == LifecyclePhase::Implementation
+            && let Some(ref closed) = st.last_completed_temporary_objective
+        {
+            lines.push(format!(
+                "Last completed temporary objective: {} — CLOSED. {} Remaining {open_non_blk} non-blocking finding(s) are NOT mandatory blockers.",
+                closed.title, closed.outcome_summary
+            ));
+        }
+        if let Some(ref ms) = st.mission_scope {
+            lines.push(ms.format_for_advisor_brief(&self.workspace_root));
+            if ms.policy.allows_automatic_roadmap_progression() {
+                lines.push(
+                    "Delegated engineering authority (active): Routine implementation sequencing, technical architecture choices within approved objectives, defect/regression fixes, bounded refactoring, regression test design, and justified deferral of non-blocking items are delegated to the engineering team — evaluate them on technical merits (`proceed`/`revise`) rather than escalating solely for human selection. Escalate ONLY for genuine human boundaries (explicit exclusions, unapproved material scope expansion, destructive/irreversible actions, unauthorized external publication, or budget increases)."
+                        .to_owned(),
+                );
+            }
+        } else if active_auto {
+            lines.push(format!(
+                "Mission scope authorization: NONE persisted yet for this workspace (unconfigured default policy: {}). Do NOT treat closed hardening scope as a restriction on the stated mission, but flag genuine material scope expansion or explicit user exclusions.",
+                settings.mission_scope.policy.title()
+            ));
+        }
+        let git_note = match settings.git.mode {
+            crate::git_auto::GitAutomationMode::Manual => {
+                "Git automation: manual (local commits and pushes require operator action or `/git mode local-checkpoints`)."
+            }
+            crate::git_auto::GitAutomationMode::LocalCheckpoints => {
+                "Git automation: local-checkpoints explicitly authorized (GoshCoder performs verified local checkpoint commits automatically; remote publication remains unauthorized unless explicitly configured)."
+            }
+            crate::git_auto::GitAutomationMode::VerifiedPublish => {
+                "Git automation: verified-publish (verified local checkpoints and repository-authorized remote publication are managed by GoshCoder)."
+            }
+        };
+        lines.push(git_note.to_owned());
+        if lines.is_empty() {
+            None
+        } else {
+            Some(lines.join("\n"))
+        }
+    }
+
+    /// Formats the concise authoritative parent mission objective synced to AdvisorRuntime
+    /// so consultations inside internal continuation or rotated sessions never fall back to
+    /// `"The user's request in this session."` (2.4.3).
+    pub fn authoritative_parent_objective_for_advisor(&self) -> Option<String> {
+        let st = lock(&self.state);
+        if let Some(sum) = st.effective_parent_mission_summary() {
+            if let Some(ref ms) = st.mission_scope
+                && let Some(active_phase) = ms
+                    .active_phase_id
+                    .as_deref()
+                    .and_then(|aid| ms.approved_phases.iter().find(|p| p.phase_id == aid))
+            {
+                return Some(format!(
+                    "{sum} | Active authorized roadmap phase: {} ({})",
+                    active_phase.title, active_phase.phase_id
+                ));
+            }
+            return Some(sum);
+        }
+        st.mission_scope.as_ref().and_then(|ms| {
+            ms.approved_objectives
+                .first()
+                .cloned()
+                .or_else(|| ms.approved_phases.first().map(|p| p.title.clone()))
+        })
+    }
+
+    /// Formats and pushes the current authoritative mission & phase brief into `AdvisorRuntime`.
     pub fn push_advisor_mission_scope(&self) {
         debug_assert!(
             !any_ranked_lock_active_on_current_thread(),
@@ -4729,21 +4856,23 @@ impl AutoRuntime {
         }
         let cb = lock(&self.advisor_mission_scope_sync).clone();
         if let Some(cb) = cb {
-            let brief = lock(&self.state)
-                .mission_scope
-                .as_ref()
-                .map(|m| m.format_for_advisor_brief(&self.workspace_root));
+            let brief = self.format_advisor_mission_and_phase_brief();
             cb(brief);
+        }
+        let obj_cb = lock(&self.advisor_objective_sync).clone();
+        if let Some(obj_cb) = obj_cb {
+            let obj = self.authoritative_parent_objective_for_advisor();
+            obj_cb(obj);
         }
     }
 
-    /// Explicitly synchronizes the current authoritative mission scope brief onto `advisor`.
+    /// Explicitly synchronizes the current authoritative mission scope brief and parent
+    /// objective onto `advisor`.
     pub fn sync_advisor_mission_scope(&self, advisor: &AdvisorRuntime) {
-        let brief = lock(&self.state)
-            .mission_scope
-            .as_ref()
-            .map(|m| m.format_for_advisor_brief(&self.workspace_root));
+        let brief = self.format_advisor_mission_and_phase_brief();
         advisor.set_mission_scope_brief(brief);
+        let obj = self.authoritative_parent_objective_for_advisor();
+        advisor.set_authoritative_objective(obj);
     }
 
     /// Builds the current immutable audit/hardening review evidence snapshot from state.
@@ -7506,8 +7635,687 @@ impl AutoRuntime {
         }
     }
 
+    /// Formats the concise authoritative parent-mission, lifecycle restoration, delegated
+    /// engineering authority, and Git automation context appended after the static Ralph
+    /// footer on EVERY Ralph continuation (post-hardening AND subsequent iterations) (2.4.3).
+    pub fn format_authoritative_mission_context_block(&self) -> Option<String> {
+        if !self.is_active() {
+            return None;
+        }
+        let settings = self.settings();
+        let st = lock(&self.state).clone();
+        let mut lines: Vec<String> = Vec::new();
+        lines.push("## Authoritative Mission & Lifecycle Context (GoshCoder)".to_owned());
+        if let Some(summary) = st.effective_parent_mission_summary() {
+            lines.push(format!("- Parent mission: {summary}"));
+        }
+        let open_blk = st.open_blocking_findings_count();
+        let open_non_blk = st
+            .audit_findings
+            .iter()
+            .filter(|f| !f.resolved && !f.blocking)
+            .count();
+        lines.push(format!(
+            "- Active lifecycle phase: {} (profile: `{}`) | Audit findings: {open_blk} blocking, {open_non_blk} non-blocking",
+            st.phase.title(),
+            if st.active_profile.is_empty() {
+                "none"
+            } else {
+                st.active_profile.as_str()
+            }
+        ));
+        if let Some(ref closed) = st.last_completed_temporary_objective
+            && st.phase == LifecyclePhase::Implementation
+            && st.temporary_objective.is_none()
+        {
+            lines.push(format!(
+                "- Parent mission restored: temporary objective `{}` is COMPLETE and CLOSED ({}). Do NOT remain artificially restricted to that closed temporary hardening/audit scope, and do NOT treat the {open_non_blk} remaining non-blocking finding(s) as mandatory blockers.",
+                closed.title, closed.outcome_summary
+            ));
+        }
+        if let Some(ref ms) = st.mission_scope {
+            let active_phase_line = ms
+                .active_phase_id
+                .as_deref()
+                .and_then(|aid| ms.approved_phases.iter().find(|p| p.phase_id == aid))
+                .map(|p| format!("{} ({})", p.title, p.phase_id))
+                .unwrap_or_else(|| "none selected".to_owned());
+            let next_phases: Vec<String> = ms
+                .approved_phases
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p.status,
+                        crate::mission_scope::RoadmapPhaseStatus::AuthorizedPending
+                            | crate::mission_scope::RoadmapPhaseStatus::InProgress
+                    ) && ms.active_phase_id.as_deref() != Some(p.phase_id.as_str())
+                })
+                .take(4)
+                .map(|p| p.title.clone())
+                .collect();
+            let next_suffix = if next_phases.is_empty() {
+                String::new()
+            } else {
+                format!(" | Upcoming approved phases: {}", next_phases.join("; "))
+            };
+            lines.push(format!(
+                "- Persisted mission scope authorization: {} (rev {}) | Active roadmap phase: {active_phase_line}{next_suffix}",
+                ms.policy.title(),
+                ms.authorization_revision
+            ));
+            if !ms.explicit_exclusions.is_empty() {
+                lines.push(format!(
+                    "- Binding explicit exclusions (MUST pause and ask user): {}",
+                    ms.explicit_exclusions.join("; ")
+                ));
+            }
+            if ms.policy.allows_automatic_roadmap_progression() {
+                lines.push(
+                    "- Delegated engineering authority: You are authorized to make and execute routine engineering decisions within the approved roadmap (implementation sequencing, technical architecture choices, prerequisite fixes, defect/regression fixes, regression tests, bounded refactoring, justified deferral of non-blocking items, and advancing to the next approved roadmap phase). Do NOT emit `<promise>BLOCKED</promise>` for routine engineering choices covered by this authorization; reserve `<promise>BLOCKED</promise>` strictly for genuine human authorization boundaries, explicit exclusions, or unrecoverable external blockers."
+                        .to_owned(),
+                );
+            }
+        } else {
+            lines.push(format!(
+                "- Mission scope authorization: no persisted workspace roadmap authorization yet (default policy: {}). If you hit a genuine scope boundary, state the exact decision needed.",
+                settings.mission_scope.policy.title()
+            ));
+        }
+        let git_line = match settings.git.mode {
+            crate::git_auto::GitAutomationMode::Manual => {
+                "- Git automation: manual mode (do NOT block waiting for commit permission if authorized engineering work can continue; GoshCoder will not auto-commit in manual mode)."
+            }
+            crate::git_auto::GitAutomationMode::LocalCheckpoints => {
+                "- Git automation: verified local checkpoints are explicitly AUTHORIZED and managed by GoshCoder (do NOT pause to ask permission for local commits; never force-push or push to unauthorized remotes)."
+            }
+            crate::git_auto::GitAutomationMode::VerifiedPublish => {
+                "- Git automation: verified local checkpoints and explicitly authorized remote publication are managed by GoshCoder (do NOT pause to ask permission for authorized local commits; never force-push or rewrite history)."
+            }
+        };
+        lines.push(git_line.to_owned());
+        Some(lines.join("\n"))
+    }
+
+    /// Evaluates an executor's `<promise>BLOCKED</promise>` declaration in Full Auto mode
+    /// BEFORE suspending the active Ralph loop, distinguishing routine/authorized decisions
+    /// from genuine human authorization boundaries and preventing repeat continuation loops (2.4.3).
+    pub fn handle_executor_ralph_blocked(
+        &self,
+        loop_state: &ralph::LoopState,
+        assistant: &llm::AssistantMessage,
+        advisor: Option<&AdvisorRuntime>,
+    ) -> crate::ralph_runtime::BlockedAction {
+        use crate::auto_lifecycle::{PauseCategory, PauseDiagnosis};
+        use crate::ralph_runtime::BlockedAction;
+
+        let raw_text: String = assistant
+            .content
+            .iter()
+            .filter_map(llm::ContentBlock::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let blocker_text = raw_text
+            .replace(crate::ralph::BLOCKED_MARKER, "")
+            .trim()
+            .to_owned();
+        let lower = blocker_text.to_ascii_lowercase();
+
+        let pause_with_diagnosis = |category: PauseCategory,
+                                    reason: String,
+                                    human_required: bool,
+                                    authority_checked: String,
+                                    advisor_attempted: bool,
+                                    next_action: String|
+         -> BlockedAction {
+            let now = now_millis();
+            let diag = PauseDiagnosis {
+                category,
+                reason: reason.clone(),
+                human_intervention_required: human_required,
+                authority_checked: authority_checked.clone(),
+                advisor_or_arbitrator_attempted: advisor_attempted,
+                next_action: next_action.clone(),
+                recorded_at_ms: now,
+            };
+            {
+                let mut st = lock(&self.state);
+                st.pause_diagnosis = Some(diag);
+                let _ = self.save_state(&mut st);
+            }
+            BlockedAction::Pause {
+                notice: format!(
+                    "paused {} at iteration {} [{}]: {reason} | Authority checked: {authority_checked} | Next action: {next_action}",
+                    loop_state.name,
+                    loop_state.iteration,
+                    category.title()
+                ),
+            }
+        };
+
+        // 2.4.3: Respect read-only mode, deferred startup writes, and durability recovery fences
+        // BEFORE performing any state persistence or Git checkpoint mutation!
+        if self.auto_read_only
+            || self.startup_writes_deferred()
+            || self.has_active_durability_fence()
+        {
+            return BlockedAction::Pause {
+                notice: format!(
+                    "paused {} at iteration {} [Orchestration]: Auto Mode state writes are deferred, read-only, or durability-fenced; inspect `goshcoder auto status` and recover explicitly before resuming.",
+                    loop_state.name, loop_state.iteration
+                ),
+            };
+        }
+
+        // Only perform autonomous blocker resolution when Full Auto is active and unpaused.
+        if self.mode() != OperatingMode::Full || self.startup_safe_mode_forced() {
+            return pause_with_diagnosis(
+                PauseCategory::HumanAuthorization,
+                "Executor emitted BLOCKED outside active Full Auto mode.".to_owned(),
+                true,
+                format!("mode={}", self.mode().as_str()),
+                false,
+                format!(
+                    "/ralph resume {} after reviewing the blocker.",
+                    loop_state.name
+                ),
+            );
+        }
+
+        let settings = self.settings();
+        let st_snap = lock(&self.state).clone();
+        if st_snap.paused || st_snap.phase.is_terminal_or_halted() {
+            return pause_with_diagnosis(
+                PauseCategory::Orchestration,
+                st_snap
+                    .pause_reason
+                    .clone()
+                    .unwrap_or_else(|| "Auto Mode is already paused or halted.".to_owned()),
+                true,
+                "active pause/halted state".to_owned(),
+                false,
+                "Inspect `goshcoder auto status` and run `/auto resume` when ready.".to_owned(),
+            );
+        }
+
+        // Compute strict workspace-state fingerprint (`head_sha:worktree_len:iteration`) for
+        // anti-loop protection so paraphrased LLM blocker wording across unchanged workspace
+        // state can NEVER spin past the cap (2.4.3).
+        let git_snap = crate::git_auto::inspect_repository_cancellable(
+            &self.workspace_root,
+            settings.git.command_timeout_seconds.min(15),
+            None,
+        );
+        let ws_sig = format!(
+            "{}:{}:{}",
+            git_snap.head_sha.as_deref().unwrap_or("nogit"),
+            git_snap.worktree_entries.len(),
+            loop_state.iteration
+        );
+        let blocker_fp = crate::presets::sha256_bytes_hex(ws_sig.as_bytes());
+        let same_fp_attempts = if st_snap.last_blocked_fingerprint.as_deref() == Some(&blocker_fp) {
+            st_snap.consecutive_same_blocker_attempts
+        } else {
+            0
+        };
+
+        // 1. Check hard human authorization boundaries FIRST (deterministic Rust), BEFORE the
+        //    anti-loop cap, so genuine human-boundary blockers always receive accurate
+        //    `HumanAuthorization` / `Budget` / `Engineering` diagnosis instead of `Orchestration`.
+        let matched_exclusion: Option<String> = st_snap
+            .mission_scope
+            .as_ref()
+            .and_then(|ms| ms.matches_exclusion(&blocker_text))
+            .map(str::to_owned);
+        let hard_boundary_reason: Option<(&'static str, PauseCategory, bool)> =
+            if matched_exclusion.is_some() {
+                Some((
+                    "explicit mission exclusion referenced in blocker",
+                    PauseCategory::HumanAuthorization,
+                    false,
+                ))
+            } else if [
+                "no space left on device",
+                "disk full",
+                "enospc",
+                "out of disk space",
+            ]
+            .iter()
+            .any(|k| lower.contains(k))
+            {
+                Some((
+                    "host disk space / environment exhaustion",
+                    PauseCategory::Engineering,
+                    true,
+                ))
+            } else if [
+                "increase budget",
+                "spending limit",
+                "raise the budget",
+                "more budget",
+                "billing limit",
+                "exhausted budget",
+            ]
+            .iter()
+            .any(|k| lower.contains(k))
+            {
+                Some((
+                    "spending or budget authorization change requested",
+                    PauseCategory::Budget,
+                    true,
+                ))
+            } else if [
+                "api key",
+                "secret key",
+                "credential",
+                "oauth login",
+                "sign in to",
+                "authentication token",
+                "password required",
+            ]
+            .iter()
+            .any(|k| lower.contains(k))
+            {
+                Some((
+                    "missing human credential or authentication",
+                    PauseCategory::HumanAuthorization,
+                    true,
+                ))
+            } else if [
+                "sudo ",
+                "administrator privilege",
+                "root privilege",
+                "requires root",
+                "apt install",
+                "elevated privileges",
+            ]
+            .iter()
+            .any(|k| lower.contains(k))
+            {
+                Some((
+                    "privileged host system / root installation required",
+                    PauseCategory::HumanAuthorization,
+                    false,
+                ))
+            } else if [
+                "physical hardware",
+                "real disk",
+                "flash firmware",
+                "bios flash",
+                "bare-metal hardware",
+                "destructive rewrite",
+                "force push",
+                "force-push",
+                "git push --force",
+                "drop production",
+                "production deploy",
+                "publish release",
+                "external publication",
+            ]
+            .iter()
+            .any(|k| lower.contains(k))
+            {
+                Some((
+                    "destructive, physical-hardware, or unauthorized external publication boundary",
+                    PauseCategory::HumanAuthorization,
+                    false,
+                ))
+            } else if [
+                "outside approved roadmap",
+                "outside authorized scope",
+                "material scope expansion",
+                "unapproved feature",
+                "new external dependency",
+            ]
+            .iter()
+            .any(|k| lower.contains(k))
+            {
+                Some((
+                    "genuine out-of-scope / material expansion request",
+                    PauseCategory::HumanAuthorization,
+                    false,
+                ))
+            } else {
+                None
+            };
+
+        let ms_opt = st_snap.mission_scope.as_ref();
+        let roadmap_authorized = ms_opt.is_some_and(|m| {
+            m.policy.allows_automatic_roadmap_progression() && m.pending_clarification.is_none()
+        });
+
+        // Always pause cleanly whenever any deterministic human authorization or safety boundary
+        // is detected (never suppress a detected hard boundary as a routine decision; 2.4.3).
+        if let Some((boundary_desc, category, _is_global_stop)) = hard_boundary_reason {
+            let auth_summary = ms_opt.map_or_else(
+                || "mission_scope=none (unconfigured)".to_owned(),
+                |m| {
+                    format!(
+                        "mission={} rev={} policy={}",
+                        m.mission_id,
+                        m.authorization_revision,
+                        m.policy.as_str()
+                    )
+                },
+            );
+            let excl_detail = matched_exclusion
+                .map(|e| format!(" (matched explicit exclusion: `{e}`)"))
+                .unwrap_or_default();
+            return pause_with_diagnosis(
+                category,
+                format!(
+                    "Genuine human authorization boundary detected ({boundary_desc}{excl_detail})."
+                ),
+                true,
+                auth_summary,
+                false,
+                format!(
+                    "Review the executor's specific question, authorize or adjust scope if desired, and run `/ralph resume {}`.",
+                    loop_state.name
+                ),
+            );
+        }
+
+        // Anti-loop protection: cap autonomous recovery at 2 consecutive attempts while
+        // workspace state (`head_sha:worktree_len:iteration`) remains unchanged (2.4.3).
+        if same_fp_attempts >= 2 {
+            return pause_with_diagnosis(
+                PauseCategory::Orchestration,
+                format!(
+                    "Executor emitted BLOCKED {} consecutive times without workspace or iteration progress.",
+                    same_fp_attempts + 1
+                ),
+                true,
+                "anti-loop cap (max 2 unchanged-workspace blocker recoveries)".to_owned(),
+                false,
+                format!(
+                    "Review executor message, resolve any remaining external ambiguity, and run `/ralph resume {}`.",
+                    loop_state.name
+                ),
+            );
+        }
+
+        // 2. Check if the blocker mentions committing verified changes and local Git checkpoints
+        //    are explicitly authorized!
+        let mentions_commit = lower.contains("commit")
+            || lower.contains("uncommitted")
+            || lower.contains("checkpoint");
+        let mut git_resolution_note: Option<String> = None;
+        if mentions_commit
+            && settings.git.mode != crate::git_auto::GitAutomationMode::Manual
+            && let Some(adv) = advisor
+        {
+            let cancel = CancellationToken::default();
+            let key = format!(
+                "blocked-recovery-iter-{}-{}",
+                loop_state.iteration,
+                now_millis()
+            );
+            let cp_out = self.run_git_checkpoint_cancellable(
+                crate::git_auto::GitCheckpointTrigger::RalphIteration,
+                &key,
+                Some("chore: verified autonomous engineering checkpoint"),
+                adv,
+                false,
+                false,
+                Some(&cancel),
+            );
+            match &cp_out {
+                crate::git_auto::GitOperationOutcome::Committed { record, .. } => {
+                    git_resolution_note = Some(format!(
+                        "GoshCoder executed an explicitly authorized verified local Git checkpoint commit `{}` on `{}`.",
+                        record.short_sha, record.branch
+                    ));
+                }
+                crate::git_auto::GitOperationOutcome::SkippedNoChanges
+                | crate::git_auto::GitOperationOutcome::SkippedDuplicateCheckpoint { .. } => {
+                    git_resolution_note = Some(
+                        "Working tree already matches the latest verified checkpoint; no additional commit is needed."
+                            .to_owned(),
+                    );
+                }
+                other => {
+                    git_resolution_note = Some(format!(
+                        "Local Git checkpoint gate reported: {} (safety/provenance gates preserved; continue authorized engineering work without rewriting history or committing unattributed human edits).",
+                        other.summary()
+                    ));
+                }
+            }
+        }
+
+        // 3. Determine whether existing persisted authorization covers resolving the blocker
+        //    (routine engineering choice, stale temporary hardening/audit scope, or authorized
+        //    local checkpoint + roadmap progression).
+        let is_routine_or_stale_scope_blocker = lower.contains("routine")
+            || lower.contains("defer")
+            || lower.contains("non-blocking")
+            || lower.contains("hardening")
+            || lower.contains("scope")
+            || lower.contains("roadmap")
+            || lower.contains("decision")
+            || lower.contains("option")
+            || lower.contains("alternative")
+            || lower.contains("helper")
+            || lower.contains("regression test")
+            || lower.contains("commit")
+            || lower.contains("uncommitted")
+            || lower.contains("next phase")
+            || lower.contains("continue")
+            || lower.contains("f-01")
+            || lower.contains("f-02");
+
+        // If a verified local checkpoint just resolved a commit-only blocker, OR if persisted
+        // mission scope authorizes roadmap progression and this is a routine/stale-scope blocker,
+        // resolve cleanly and continue!
+        let committed_checkpoint = git_resolution_note.as_deref().is_some_and(|n| {
+            n.contains("executed an explicitly authorized verified local Git checkpoint")
+        });
+        if roadmap_authorized && (is_routine_or_stale_scope_blocker || committed_checkpoint) {
+            let ms = ms_opt.expect("roadmap_authorized implies mission_scope is Some");
+            let active_phase = ms
+                .active_phase_id
+                .as_deref()
+                .and_then(|aid| ms.approved_phases.iter().find(|p| p.phase_id == aid))
+                .or_else(|| {
+                    ms.approved_phases.iter().find(|p| {
+                        matches!(
+                            p.status,
+                            crate::mission_scope::RoadmapPhaseStatus::AuthorizedPending
+                                | crate::mission_scope::RoadmapPhaseStatus::InProgress
+                        )
+                    })
+                });
+            let active_phase_label = active_phase
+                .map(|p| format!("{} ({})", p.title, p.phase_id))
+                .unwrap_or_else(|| "approved mission objectives".to_owned());
+            let task_anchor = active_phase
+                .map(|p| {
+                    let first_open = p
+                        .objectives
+                        .iter()
+                        .find(|o| {
+                            !o.trim_start().starts_with("[x]") && !o.trim_start().starts_with("[X]")
+                        })
+                        .cloned()
+                        .unwrap_or_default();
+                    if first_open.is_empty() {
+                        p.title.clone()
+                    } else {
+                        format!("{} — {}", p.title, first_open)
+                    }
+                })
+                .or_else(|| ms.approved_objectives.first().cloned())
+                .unwrap_or_else(|| {
+                    st_snap
+                        .effective_parent_mission_summary()
+                        .unwrap_or_else(|| "Continue authorized engineering mission".to_owned())
+                });
+
+            {
+                let mut st = lock(&self.state);
+                st.last_blocked_fingerprint = Some(blocker_fp);
+                st.consecutive_same_blocker_attempts = same_fp_attempts.saturating_add(1);
+                st.pause_diagnosis = None;
+                let _ = self.save_state(&mut st);
+            }
+
+            let mut resolution_lines: Vec<String> = Vec::new();
+            resolution_lines
+                .push("## Autonomous Blocker Triage & Resolution (GoshCoder)".to_owned());
+            resolution_lines.push(format!(
+                "- Persisted mission authority verified: `{}` (rev {}, policy: `{}`), active authorized phase: `{active_phase_label}`.",
+                ms.mission_id,
+                ms.authorization_revision,
+                ms.policy.title()
+            ));
+            if st_snap.phase == LifecyclePhase::Implementation
+                && st_snap.temporary_objective.is_none()
+                && let Some(ref closed) = st_snap.last_completed_temporary_objective
+            {
+                resolution_lines.push(format!(
+                    "- Temporary objective `{}` is COMPLETE and CLOSED; the parent development mission is restored.",
+                    closed.title
+                ));
+            }
+            if let Some(ref gnote) = git_resolution_note {
+                resolution_lines.push(format!("- Git status: {gnote}"));
+            } else if mentions_commit
+                && settings.git.mode == crate::git_auto::GitAutomationMode::Manual
+            {
+                resolution_lines.push(
+                    "- Git status: Git automation is in `manual` mode; do NOT block waiting for commit permission — leave committing to the operator (or `/git mode local-checkpoints`) and proceed with authorized engineering work."
+                        .to_owned(),
+                );
+            }
+            resolution_lines.push(
+                "- Resolution: The reported open choices are routine engineering decisions within your explicitly authorized roadmap and delegated authority (no explicit exclusion or material scope expansion applies). Choose the soundest, smallest verified engineering approach, document any justified deferral of non-blocking items in the task log, implement any valuable authorized regression test or next roadmap item, and continue without emitting `<promise>BLOCKED</promise>` unless a genuine human authorization boundary or unrecoverable external blocker occurs."
+                    .to_owned(),
+            );
+            if let Some(ctx) = self.format_authoritative_mission_context_block() {
+                resolution_lines.push(String::new());
+                resolution_lines.push(ctx);
+            }
+
+            // Structure the continuation prompt with the authorized roadmap task strictly before
+            // the standard Ralph static footer so R7-01/R10-01 `dispatch_guard` validates the
+            // exact authorized roadmap work while preserving full operational guidance below!
+            let follow_up_prompt = format!(
+                "{}\n[Authoritative mission scope: {} (rev {}) | Active authorized roadmap phase: {active_phase_label}]\n{task_anchor}\n---\n\n## Stale Prompt Guard\n\n{}\n\n{}",
+                crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX,
+                ms.policy.title(),
+                ms.authorization_revision,
+                crate::ralph::DEFAULT_STALE_PROMPT_GUARD,
+                resolution_lines.join("\n")
+            );
+            return BlockedAction::Continue {
+                follow_up_prompt,
+                notice: Some(format!(
+                    "resolved premature BLOCKED on {} (iter {}) within persisted mission authority `{}` (attempt {}/2); continuing authorized engineering work.",
+                    loop_state.name,
+                    loop_state.iteration,
+                    ms.policy.as_str(),
+                    same_fp_attempts + 1
+                )),
+                advance_iteration: false,
+            };
+        }
+
+        // 4. Not covered by persisted authorization -> diagnose truthfully (Configuration gap
+        //    vs genuine HumanAuthorization) and pause cleanly without spinning!
+        if ms_opt.is_none() {
+            let git_hint = if mentions_commit
+                && settings.git.mode == crate::git_auto::GitAutomationMode::Manual
+            {
+                " and `goshcoder git mode local-checkpoints`"
+            } else {
+                ""
+            };
+            return pause_with_diagnosis(
+                PauseCategory::Configuration,
+                "Executor requested human decision/scope confirmation and no explicit workspace mission scope is persisted yet (GoshCoder will not silently broaden authorization).".to_owned(),
+                true,
+                format!(
+                    "mission_scope=NONE (unconfigured default: {}), git.mode={}",
+                    settings.mission_scope.policy.as_str(),
+                    settings.git.mode.as_str()
+                ),
+                false,
+                format!(
+                    "Authorize mission scope with `goshcoder scope authorize --roadmap ROADMAP.md --policy approved-roadmap-with-bounded-improvements`{git_hint}, then run `/ralph resume {}`.",
+                    loop_state.name
+                ),
+            );
+        }
+
+        let ms = ms_opt.unwrap();
+        pause_with_diagnosis(
+            PauseCategory::HumanAuthorization,
+            "Executor reported a blocker that cannot be resolved solely under current persisted policy without human input.".to_owned(),
+            true,
+            format!(
+                "mission={} rev={} policy={} git.mode={}",
+                ms.mission_id,
+                ms.authorization_revision,
+                ms.policy.as_str(),
+                settings.git.mode.as_str()
+            ),
+            false,
+            format!(
+                "Review the executor's stated blocker and run `/ralph resume {}` after deciding.",
+                loop_state.name
+            ),
+        )
+    }
+
+    /// Detects operational limit conflicts between `advisor.json` and `auto.json` without
+    /// silently altering or raising any operator-configured budget or cap (2.4.3).
+    pub fn compute_operational_limit_warnings(&self, advisor: &AdvisorRuntime) -> Vec<String> {
+        let settings = self.settings();
+        let adv_ov = advisor.overview();
+        let mut warnings = Vec::new();
+        let active_prof = lock(&self.state).active_profile.clone();
+        let prof_adv_cap = settings
+            .profiles
+            .get(&active_prof)
+            .and_then(|p| p.advisor_max_per_task);
+        let eff_adv_task_cap = prof_adv_cap.unwrap_or(adv_ov.settings.max_per_task);
+        if let Some(auto_adv_budget) = settings.budgets.advisor.max_calls
+            && eff_adv_task_cap > 0
+            && eff_adv_task_cap < auto_adv_budget
+            && auto_adv_budget >= 200
+        {
+            warnings.push(format!(
+                "Operational limit mismatch: advisor.json/profile maxPerTask ({eff_adv_task_cap}) is stricter than auto.json budgets.advisor.maxCalls ({auto_adv_budget}); advisor consultations will cap at {eff_adv_task_cap} per task unless you explicitly adjust advisor.json or profile advisorMaxPerTask."
+            ));
+        }
+        if let Some(auto_adv_budget) = settings.budgets.advisor.max_calls
+            && adv_ov.settings.max_per_session > 0
+            && adv_ov.settings.max_per_session < auto_adv_budget
+            && auto_adv_budget >= 200
+        {
+            warnings.push(format!(
+                "Operational limit mismatch: advisor.json maxPerSession ({}) is stricter than auto.json budgets.advisor.maxCalls ({auto_adv_budget}); advisor consultations will cap at {} per session.",
+                adv_ov.settings.max_per_session, adv_ov.settings.max_per_session
+            ));
+        }
+        let prof_arb_cap = settings
+            .profiles
+            .get(&active_prof)
+            .and_then(|p| p.arbitrator_max_per_task);
+        let eff_arb_task_cap = prof_arb_cap.unwrap_or(adv_ov.settings.arbitrator.max_per_task);
+        if let Some(auto_arb_budget) = settings.budgets.arbitrator.max_calls
+            && eff_arb_task_cap > 0
+            && eff_arb_task_cap < auto_arb_budget
+            && auto_arb_budget >= 100
+        {
+            warnings.push(format!(
+                "Operational limit mismatch: advisor.json arbitrator.maxPerTask ({eff_arb_task_cap}) is stricter than auto.json budgets.arbitrator.maxCalls ({auto_arb_budget})."
+            ));
+        }
+        warnings
+    }
+
     /// Builds a Ralph continuation prompt for the currently active Ralph loop,
-    /// if any.
+    /// including authoritative parent-mission restoration, scope, authority, and Git context.
     pub fn build_ralph_continuation_prompt(
         &self,
         session: &SessionRuntime,
@@ -7544,12 +8352,16 @@ impl AutoRuntime {
                 )
             })
             .unwrap_or_default();
-        Some(format!(
+        let base = format!(
             "{}{}\n{}",
             crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX,
             scope_note,
             ralph::build_prompt_for(&loop_state, &task_content, false, by_agent)
-        ))
+        );
+        Some(match self.format_authoritative_mission_context_block() {
+            Some(ctx) => format!("{base}\n\n{ctx}"),
+            None => base,
+        })
     }
 
     /// Distinguishes all 5 Ralph lifecycle states cleanly without inventing
@@ -8428,10 +9240,10 @@ impl AutoRuntime {
                             Ok((None, None))
                         }
                     };
-                    let staged_revise_did = match dispute_clear_res {
+                    let (prompt, staged_revise_did) = match dispute_clear_res {
                         Ok((Some(exp), did)) => {
                             advisor.clear_pending_standoff_arbitration_if_matches(&exp);
-                            did
+                            (Some(prompt), did)
                         }
                         Ok((None, did)) => {
                             // Ordinary (non-arbitration) advisor revise invalidates audit record here.
@@ -8440,7 +9252,33 @@ impl AutoRuntime {
                                 advisor.consultation_count(),
                                 &summary,
                             );
-                            did
+                            if did.is_some() {
+                                (Some(prompt), did)
+                            } else {
+                                match self.stage_protected_continuation_dispatch(
+                                    &format!("audit-advisor-revise-{consultation_id}"),
+                                    prompt,
+                                    format!(
+                                        "audit advisor review #{consultation_id} requested revisions"
+                                    ),
+                                    cancel,
+                                ) {
+                                    Ok(pair) => pair,
+                                    Err(err) => {
+                                        self.notices.push(NOTICE_KIND, err.clone());
+                                        self.pause(Some(err.clone()));
+                                        self.sync_session_label(session);
+                                        self.sync_live_snapshot(session, advisor, ralph);
+                                        notices.push(err);
+                                        return Err(ReconcileOutcome {
+                                            paused: true,
+                                            notices: std::mem::take(notices),
+                                            stage_state: StageLifecycleState::PausedOrBlocked,
+                                            ..ReconcileOutcome::default()
+                                        });
+                                    }
+                                }
+                            }
                         }
                         Err(err) => {
                             self.notices.push(NOTICE_KIND, err.clone());
@@ -8461,7 +9299,7 @@ impl AutoRuntime {
                         "Audit-phase advisor review (#{consultation_id}) requested revisions before advancing (full feedback delivered to executor; inspect with `/advisor history {consultation_id}`): {summary}"
                     ));
                     return Err(ReconcileOutcome {
-                        follow_up_prompt: Some(prompt),
+                        follow_up_prompt: prompt,
                         dispatch_id: staged_revise_did,
                         notices: std::mem::take(notices),
                         ..ReconcileOutcome::default()
@@ -8701,6 +9539,41 @@ impl AutoRuntime {
                     });
                 }
             }
+        }
+    }
+
+    /// Stages a bound pending stage dispatch for an internal protected-phase continuation
+    /// (Independent Audit Stage 1/2 clarification/resume or Hardening continuation) so
+    /// `authorize_pending_executor_messages` recognizes GoshCoder's own internal continuation
+    /// instead of rejecting it as an untrusted user prompt under active Mission Scope (2.4.3).
+    fn stage_protected_continuation_dispatch(
+        &self,
+        tx_prefix: &str,
+        prompt: String,
+        reason: String,
+        cancel: &CancellationToken,
+    ) -> Result<(Option<String>, Option<String>), String> {
+        let st_live = lock(&self.state).clone();
+        if st_live.mission_scope.is_none() {
+            return Ok((Some(prompt), None));
+        }
+        match self.stage_pending_dispatch_if_unchanged_with_ralph_flag(
+            format!("{tx_prefix}-{}", now_millis()),
+            st_live.task_id,
+            st_live.phase,
+            st_live.active_profile.clone(),
+            st_live.history.back().map(|h| h.id),
+            Some(st_live.pause_generation),
+            cancel,
+            prompt.clone(),
+            reason,
+            false,
+        ) {
+            Ok(Some(did)) => Ok((Some(prompt), Some(did))),
+            Ok(None) => Ok((None, None)),
+            Err(err) => Err(format!(
+                "Auto Mode paused: failed persisting protected-phase continuation dispatch ({err})."
+            )),
         }
     }
 
@@ -11230,12 +12103,33 @@ impl AutoRuntime {
                                 "{} Submit your revised structured Independent Audit Stage 1 result via `{AUDIT_RESULT_TOOL_NAME}` (`stage: 1`) so the independent advisor can review and bind approval before advancing to Stage 2 (attempt {attempt}/{MAX_AUDIT_CLARIFICATION_ATTEMPTS}).",
                                 crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
                             );
-                            notices.push(format!(
+                            let reason = format!(
                                 "Stage 1 structured result awaits revised submission and bound independent advisor approval (attempt {attempt}/{MAX_AUDIT_CLARIFICATION_ATTEMPTS})."
-                            ));
+                            );
+                            let (follow_up_prompt, dispatch_id) = match self
+                                .stage_protected_continuation_dispatch(
+                                    &format!("audit-s1-revise-{attempt}"),
+                                    prompt,
+                                    reason.clone(),
+                                    cancel,
+                                ) {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    self.pause(Some(err.clone()));
+                                    notices.push(err);
+                                    self.sync_live_snapshot(session, advisor, ralph);
+                                    return ReconcileOutcome {
+                                        paused: true,
+                                        notices,
+                                        ..ReconcileOutcome::default()
+                                    };
+                                }
+                            };
+                            notices.push(reason);
                             self.sync_live_snapshot(session, advisor, ralph);
                             return ReconcileOutcome {
-                                follow_up_prompt: Some(prompt),
+                                follow_up_prompt,
+                                dispatch_id,
                                 notices,
                                 ..ReconcileOutcome::default()
                             };
@@ -11322,13 +12216,34 @@ impl AutoRuntime {
                             } else {
                                 errors.join("; ")
                             };
-                            notices.push(format!(
+                            let reason = format!(
                                 "Audit result not yet registered ({err_detail}); requesting structured submission (attempt {attempt}/{}).",
                                 MAX_AUDIT_CLARIFICATION_ATTEMPTS
-                            ));
+                            );
+                            let (follow_up_prompt, dispatch_id) = match self
+                                .stage_protected_continuation_dispatch(
+                                    &format!("audit-s1-clarify-{attempt}"),
+                                    prompt,
+                                    reason.clone(),
+                                    cancel,
+                                ) {
+                                Ok(pair) => pair,
+                                Err(err) => {
+                                    self.pause(Some(err.clone()));
+                                    notices.push(err);
+                                    self.sync_live_snapshot(session, advisor, ralph);
+                                    return ReconcileOutcome {
+                                        paused: true,
+                                        notices,
+                                        ..ReconcileOutcome::default()
+                                    };
+                                }
+                            };
+                            notices.push(reason);
                             self.sync_live_snapshot(session, advisor, ralph);
                             return ReconcileOutcome {
-                                follow_up_prompt: Some(prompt),
+                                follow_up_prompt,
+                                dispatch_id,
                                 notices,
                                 ..ReconcileOutcome::default()
                             };
@@ -11377,10 +12292,30 @@ impl AutoRuntime {
                     "{} Continue Independent Audit Stage 1 now. Inspect the repository directly and complete your independent engineering assessment.",
                     crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
                 );
+                let reason = "Continuing incomplete Independent Audit Stage 1.".to_owned();
+                let (follow_up_prompt, dispatch_id) = match self
+                    .stage_protected_continuation_dispatch(
+                        "audit-s1-resume",
+                        prompt,
+                        reason.clone(),
+                        cancel,
+                    ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        self.pause(Some(err.clone()));
+                        self.sync_live_snapshot(session, advisor, ralph);
+                        return ReconcileOutcome {
+                            paused: true,
+                            notices: vec![err],
+                            ..ReconcileOutcome::default()
+                        };
+                    }
+                };
                 self.sync_live_snapshot(session, advisor, ralph);
                 return ReconcileOutcome {
-                    follow_up_prompt: Some(prompt),
-                    notices: vec!["Continuing incomplete Independent Audit Stage 1.".to_owned()],
+                    follow_up_prompt,
+                    dispatch_id,
+                    notices: vec![reason],
                     ..ReconcileOutcome::default()
                 };
             }
@@ -11444,13 +12379,34 @@ impl AutoRuntime {
                         } else {
                             errors.join("; ")
                         };
-                        notices.push(format!(
+                        let reason = format!(
                             "Audit result not yet registered ({err_detail}); requesting structured submission (attempt {attempt}/{}).",
                             MAX_AUDIT_CLARIFICATION_ATTEMPTS
-                        ));
+                        );
+                        let (follow_up_prompt, dispatch_id) = match self
+                            .stage_protected_continuation_dispatch(
+                                &format!("audit-s2-clarify-{attempt}"),
+                                prompt,
+                                reason.clone(),
+                                cancel,
+                            ) {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                self.pause(Some(err.clone()));
+                                notices.push(err);
+                                self.sync_live_snapshot(session, advisor, ralph);
+                                return ReconcileOutcome {
+                                    paused: true,
+                                    notices,
+                                    ..ReconcileOutcome::default()
+                                };
+                            }
+                        };
+                        notices.push(reason);
                         self.sync_live_snapshot(session, advisor, ralph);
                         return ReconcileOutcome {
-                            follow_up_prompt: Some(prompt),
+                            follow_up_prompt,
+                            dispatch_id,
                             notices,
                             ..ReconcileOutcome::default()
                         };
@@ -11519,12 +12475,30 @@ impl AutoRuntime {
                     crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX,
                     AUDIT_RESULT_TOOL_NAME
                 );
+                let reason = "Continuing incomplete Independent Audit Stage 2 reconciliation without repeating Stage 1.".to_owned();
+                let (follow_up_prompt, dispatch_id) = match self
+                    .stage_protected_continuation_dispatch(
+                        "audit-s2-resume",
+                        prompt,
+                        reason.clone(),
+                        cancel,
+                    ) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        self.pause(Some(err.clone()));
+                        self.sync_live_snapshot(session, advisor, ralph);
+                        return ReconcileOutcome {
+                            paused: true,
+                            notices: vec![err],
+                            ..ReconcileOutcome::default()
+                        };
+                    }
+                };
                 self.sync_live_snapshot(session, advisor, ralph);
                 return ReconcileOutcome {
-                    follow_up_prompt: Some(prompt),
-                    notices: vec![
-                        "Continuing incomplete Independent Audit Stage 2 reconciliation without repeating Stage 1.".to_owned(),
-                    ],
+                    follow_up_prompt,
+                    dispatch_id,
+                    notices: vec![reason],
                     ..ReconcileOutcome::default()
                 };
             } else {
@@ -11900,14 +12874,47 @@ impl AutoRuntime {
                                             Ok((None, None))
                                         }
                                     };
-                                    let staged_revise_did = match dispute_clear_res {
+                                    let (prompt, staged_revise_did) = match dispute_clear_res {
                                         Ok((Some(exp), did)) => {
                                             advisor.clear_pending_standoff_arbitration_if_matches(
                                                 &exp,
                                             );
-                                            did
+                                            (Some(prompt), did)
                                         }
-                                        Ok((None, did)) => did,
+                                        Ok((None, did)) => {
+                                            if did.is_some() {
+                                                (Some(prompt), did)
+                                            } else {
+                                                match self.stage_protected_continuation_dispatch(
+                                                    &format!(
+                                                        "hardening-advisor-revise-{consultation_id}"
+                                                    ),
+                                                    prompt,
+                                                    format!(
+                                                        "hardening advisor review #{consultation_id} requested revisions"
+                                                    ),
+                                                    cancel,
+                                                ) {
+                                                    Ok(pair) => pair,
+                                                    Err(err) => {
+                                                        self.notices.push(NOTICE_KIND, err.clone());
+                                                        self.pause(Some(err.clone()));
+                                                        self.sync_session_label(session);
+                                                        self.sync_live_snapshot(
+                                                            session, advisor, ralph,
+                                                        );
+                                                        notices.push(err);
+                                                        return ReconcileOutcome {
+                                                            paused: true,
+                                                            notices,
+                                                            stage_state:
+                                                                StageLifecycleState::PausedOrBlocked,
+                                                            ..ReconcileOutcome::default()
+                                                        };
+                                                    }
+                                                }
+                                            }
+                                        }
                                         Err(err) => {
                                             self.notices.push(NOTICE_KIND, err.clone());
                                             self.pause(Some(err.clone()));
@@ -11932,7 +12939,7 @@ impl AutoRuntime {
                                         "{label} (#{consultation_id}) requested revisions before returning to sustained development: {summary}"
                                     ));
                                     return ReconcileOutcome {
-                                        follow_up_prompt: Some(prompt),
+                                        follow_up_prompt: prompt,
                                         dispatch_id: staged_revise_did,
                                         notices,
                                         ..ReconcileOutcome::default()
@@ -12503,12 +13510,38 @@ impl AutoRuntime {
                             prompt.push_str("\n\nExisting Corrective Work:");
                             prompt.push_str(&commits_note);
                         }
+                        let (follow_up_prompt, dispatch_id) = match self
+                            .stage_protected_continuation_dispatch(
+                                &format!(
+                                    "hardening-cont-{}-{}",
+                                    st_snap.hardening_cycles_in_task,
+                                    st_snap.hardening_continuation_turns
+                                ),
+                                prompt,
+                                reason.clone(),
+                                cancel,
+                            ) {
+                            Ok(pair) => pair,
+                            Err(err) => {
+                                self.pause(Some(err.clone()));
+                                notices.push(err);
+                                self.sync_live_snapshot(session, advisor, ralph);
+                                return ReconcileOutcome {
+                                    rotated: pre_transitioned,
+                                    transitioned: pre_transitioned,
+                                    paused: true,
+                                    notices,
+                                    ..ReconcileOutcome::default()
+                                };
+                            }
+                        };
                         notices.push(format!("Auto Mode continuing Hardening: {reason}"));
                         self.sync_live_snapshot(session, advisor, ralph);
                         return ReconcileOutcome {
                             rotated: pre_transitioned,
                             transitioned: pre_transitioned,
-                            follow_up_prompt: Some(prompt),
+                            follow_up_prompt,
+                            dispatch_id,
                             notices,
                             ..ReconcileOutcome::default()
                         };
@@ -19254,8 +20287,8 @@ impl AutoRuntime {
                  {findings_section}{unmonitored_note}{reconciled_note}{foreground_verif_guidance}\n\
                  Instructions:\n\
                  1. Continue directly from current commits and working tree — do NOT duplicate still-running background jobs.\n\
-                 2. Establish fresh, trustworthy passing verification evidence for the current working tree using direct foreground commands (or `set -o pipefail`).\n\
-                 3. Once all blocking findings are fixed and verified, ensure `{}` has been called with concrete resolution and verification evidence; GoshCoder will then dispatch the mandatory independent advisor review automatically.",
+                 2. Establish fresh, trustworthy passing verification evidence for the current working tree using direct foreground commands (or `set -o pipefail`) without creating or deleting temporary scripts in the workspace.\n\
+                 3. Once all blocking findings are fixed and verified, call `{}` (or, if that tool is not exposed by your coding agent, emit a fenced ```` ```goshcoder-hardening-resolution-v1 ```` JSON block with `resolvedFindingIds`, `resolutionEvidence`, and `verificationSummary` in your final reply); GoshCoder will then dispatch the mandatory independent advisor review automatically.",
                 settings.max_hardening_continuation_turns,
                 acceptance.missing_requirements.join("\n- "),
                 HARDENING_RESOLUTION_TOOL_NAME
@@ -21123,6 +22156,7 @@ impl AutoRuntime {
                 .as_ref()
                 .map(|m| m.policy.as_str().to_owned())
                 .or_else(|| Some(ov.settings.mission_scope.policy.as_str().to_owned())),
+            mission_scope_authorized: ov.mission_scope.is_some(),
             mission_scope_summary: ov.mission_scope.as_ref().map(|m| m.compact_sidebar_badge()),
             active_roadmap_phase: ov.mission_scope.as_ref().and_then(|m| {
                 m.active_phase_id.as_deref().and_then(|aid| {
@@ -21137,6 +22171,17 @@ impl AutoRuntime {
                     .as_ref()
                     .map(|p| format!("{} [{}]", p.proposed_work, p.classification.title()))
             }),
+            parent_mission_summary: ov.parent_mission_summary.clone(),
+            temporary_objective_summary: ov
+                .temporary_objective
+                .as_ref()
+                .map(|t| format!("{} ({})", t.title, t.kind.title())),
+            last_completed_temporary_objective_summary: ov
+                .last_completed_temporary_objective
+                .as_ref()
+                .map(|c| format!("{} — {}", c.title, c.outcome_summary)),
+            pause_diagnosis: ov.pause_diagnosis.clone(),
+            limit_warnings: ov.limit_warnings.clone(),
         };
         // R39-P0-01: Enforce live cross-process & cross-runtime transition ownership when
         // publishing the live session snapshot so an already-running runtime NEVER writes a
@@ -21448,6 +22493,8 @@ impl AutoRuntime {
         let audit_attempts = st.audit_attempts_in_task.max(st.audits_in_task);
         let audit_restarts = st.audit_restarts_in_task;
         let override_state = st.effective_override_state();
+        let parent_mission_summary = st.effective_parent_mission_summary();
+        let limit_warnings = self.compute_operational_limit_warnings(advisor);
         AutoOverview {
             mode: settings.mode,
             mode_source,
@@ -21521,6 +22568,11 @@ impl AutoRuntime {
             provider_availability: st.provider_availability,
             pending_config_activation: st.pending_config_activation,
             mission_scope: st.mission_scope,
+            parent_mission_summary,
+            temporary_objective: st.temporary_objective,
+            last_completed_temporary_objective: st.last_completed_temporary_objective,
+            pause_diagnosis: st.pause_diagnosis,
+            limit_warnings,
             settings,
         }
     }
@@ -23009,10 +24061,41 @@ impl AutoRuntime {
                     }
                     _ => (false, false),
                 };
+            // 2.4.3: When resuming an existing session log containing an unanswered historical
+            // Ralph iteration message (`existing_index.is_some()`) recorded prior to explicit
+            // human `scope authorize`, recognize it as a trusted Ralph payload ONLY if it has
+            // strictly text-only content, no extra user guidance, starts strictly at position 0
+            // with `RALPH LOOP:` or `AUTO_INTERNAL_PROMPT_PREFIX`, AND ends verbatim with
+            // `DEFAULT_STALE_PROMPT_GUARD` (zero arbitrary trailing text after the stale guard),
+            // AND its workspace `.ralph/*.md` baseline hashes were explicitly captured by the
+            // operator's `scope authorize` (preserving R10-01 against untrusted user prompts and
+            // forged JSONL!).
+            let has_positional_ralph_header = trimmed_msg.starts_with("RALPH LOOP:")
+                || trimmed_msg.starts_with(crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX);
+            let has_verbatim_stale_guard_end = trimmed_msg
+                .rfind("\n## Stale Prompt Guard")
+                .is_some_and(|idx| {
+                    is_valid_ralph_static_footer(
+                        &trimmed_msg[idx + "\n## Stale Prompt Guard".len()..],
+                        false,
+                    )
+                });
+            let historical_preauthorized_ralph = existing_index.is_some()
+                && !has_non_text_blocks
+                && user.extra_user_guidance.is_none()
+                && has_positional_ralph_header
+                && trimmed_msg.contains("\n## Current Task (from .ralph/")
+                && has_verbatim_stale_guard_end
+                && lock(&self.state)
+                    .mission_scope
+                    .as_ref()
+                    .is_some_and(|ms| !ms.authorized_ralph_baseline_line_hashes.is_empty());
             self.authorize_final_executor_dispatch_inner(
                 &text,
                 is_verified_internal_stage,
-                user.internal_ralph_dispatch || verified_internal_is_ralph,
+                user.internal_ralph_dispatch
+                    || verified_internal_is_ralph
+                    || historical_preauthorized_ralph,
                 cancel,
             )?;
             if is_verified_internal_stage
@@ -23365,7 +24448,89 @@ impl AutoRuntime {
             is_trusted_ralph_dispatch,
             None,
         );
-        self.enforce_mission_scope_for_work(&extracted_work, None, None, cancel)
+        // 2.4.3: For trusted Ralph dispatches in mature workspaces where pre-existing
+        // `.ralph/*.md` task history was already present when the operator ran `scope authorize`,
+        // ALWAYS check hard-block signals and explicit exclusions across the FULL payload first,
+        // then strip only exact pre-authorized baseline lines so mature iteration logs do not
+        // falsely pause authorized missions while every new or modified line still undergoes
+        // strict scope validation!
+        let effective_work = if is_trusted_ralph_dispatch {
+            let baseline_info = {
+                let st = lock(&self.state);
+                st.mission_scope.as_ref().and_then(|ms| {
+                    if ms.authorized_ralph_baseline_line_hashes.is_empty() {
+                        return None;
+                    }
+                    let active_phase_title = ms
+                        .active_phase_id
+                        .as_deref()
+                        .and_then(|aid| ms.approved_phases.iter().find(|p| p.phase_id == aid))
+                        .or_else(|| {
+                            ms.approved_phases.iter().find(|p| {
+                                matches!(
+                                    p.status,
+                                    crate::mission_scope::RoadmapPhaseStatus::AuthorizedPending
+                                        | crate::mission_scope::RoadmapPhaseStatus::InProgress
+                                )
+                            })
+                        })
+                        .map(|p| p.title.clone());
+                    Some((ms.clone(), active_phase_title))
+                })
+            };
+            if let Some((ms_snap, active_phase_title)) = baseline_info {
+                let full_signals =
+                    crate::mission_scope::extract_scope_signals_from_work(&extracted_work);
+                let has_exclusion_hit = ms_snap.matches_exclusion(&extracted_work).is_some();
+                let has_boundary_violation = !crate::mission_scope::check_workspace_boundaries(
+                    &self.workspace_root,
+                    &ms_snap.workspace_boundaries,
+                    &full_signals.touched_paths,
+                )
+                .is_empty();
+                let has_hard_signal = full_signals.requests_budget_increase
+                    || full_signals.requests_git_permission_expansion
+                    || has_boundary_violation
+                    || !full_signals.external_services_added.is_empty()
+                    || has_exclusion_hit;
+                if has_hard_signal {
+                    extracted_work
+                } else {
+                    let mut matched_baseline_count = 0usize;
+                    let mut new_or_modified: Vec<&str> = Vec::new();
+                    for line in extracted_work.lines().flat_map(|l| l.split("; ")) {
+                        let l = line.trim();
+                        if l.is_empty() {
+                            continue;
+                        }
+                        if let Some(h) = crate::mission_scope::hash_ralph_baseline_line(l)
+                            && ms_snap.authorized_ralph_baseline_line_hashes.contains(&h)
+                        {
+                            matched_baseline_count += 1;
+                        } else {
+                            new_or_modified.push(l);
+                        }
+                    }
+                    if new_or_modified.is_empty() && matched_baseline_count > 0 {
+                        // All substantive lines matched the pre-existing human-authorized Ralph
+                        // task file; validate against the active authorized roadmap phase so
+                        // roadmap integrity and policy checks still run cleanly.
+                        active_phase_title.unwrap_or(extracted_work)
+                    } else if !new_or_modified.is_empty() {
+                        new_or_modified.join("; ")
+                    } else {
+                        // Zero substantive lines (e.g. empty/boilerplate-only doc): preserve
+                        // exact fail-closed behavior (R38-P1 empty_obj_doc!).
+                        extracted_work
+                    }
+                }
+            } else {
+                extracted_work
+            }
+        } else {
+            extracted_work
+        };
+        self.enforce_mission_scope_for_work(&effective_work, None, None, cancel)
     }
 
     /// Enforces workspace confinement against the active mission authorization record
@@ -23655,6 +24820,32 @@ impl AutoRuntime {
         st.git_state
             .provenance
             .validate_pre_edit_cancellable(&self.workspace_root, path, cancel);
+        if st.git_state.provenance.ambiguous_paths.len() != before_ambig
+            && let Err(err) = self.save_state(&mut st)
+        {
+            self.notices.push(
+                NOTICE_KIND,
+                format!("Warning: failed persisting pre-edit Git ambiguity state ({err})."),
+            );
+        }
+    }
+
+    /// Validates pre-edit Git provenance for an external coding agent turn using the synchronous
+    /// `AgentStart` worktree snapshot so asynchronous external stdio events do not race against the
+    /// external agent's own write while still catching pre-existing or interleaved human edits (2.4.3).
+    pub fn validate_git_pre_edit_external_turn(
+        &self,
+        path: &Path,
+        turn_before: &BTreeMap<String, String>,
+    ) {
+        let _git_guard = lock(&self.git_op_lock);
+        let mut st = lock(&self.state);
+        let before_ambig = st.git_state.provenance.ambiguous_paths.len();
+        st.git_state.provenance.validate_pre_edit_external_turn(
+            &self.workspace_root,
+            path,
+            turn_before,
+        );
         if st.git_state.provenance.ambiguous_paths.len() != before_ambig
             && let Err(err) = self.save_state(&mut st)
         {
@@ -26592,7 +27783,7 @@ impl AutoRuntime {
                 let open = st.open_blocking_findings_count();
                 (
                     format!(
-                        "{} Continue feature-freeze Hardening on the replacement executor ({open} open blocking finding(s) remaining). Resolve all confirmed findings, run fresh verification checks, and submit resolution via `{HARDENING_RESOLUTION_TOOL_NAME}`.",
+                        "{} Continue feature-freeze Hardening on the replacement executor ({open} open blocking finding(s) remaining). Resolve all confirmed findings, run fresh verification checks, and submit resolution via `{HARDENING_RESOLUTION_TOOL_NAME}` (or a fenced `goshcoder-hardening-resolution-v1` JSON block if the tool is not exposed).",
                         crate::auto_lifecycle::AUTO_INTERNAL_PROMPT_PREFIX
                     ),
                     false,
@@ -32816,6 +34007,20 @@ impl AutoRuntime {
         // R6-01 + R7-01 + R7-06 + R10-15 + R23-P0-07: Enforce explicit mission scope on EVERY
         // ordinary user prompt (NEVER trusting user-typed `[GoshCoder Auto Mode]` prefixes!) while
         // sharing ONE authoritative provisional task budget & accrual with initial planning!
+        if !in_protected_phase && st_snapshot.mission_scope.is_none() && !prompt.trim().is_empty() {
+            let p_low = prompt.to_ascii_lowercase();
+            let asks_persist_scope = (p_low.contains("persist") || p_low.contains("authorize"))
+                && (p_low.contains("mission scope")
+                    || p_low.contains("mission-authorization")
+                    || p_low.contains("scope mechanism"));
+            if asks_persist_scope {
+                self.notices.push(
+                    NOTICE_KIND,
+                    "Note: chat messages cannot self-authorize persisted mission scope. To persist roadmap authorization so Full Auto and the advisor enforce it across restarts, run `/scope authorize --roadmap ROADMAP.md --policy approved-roadmap-with-bounded-improvements` (or `goshcoder scope authorize ...`)."
+                        .to_owned(),
+                );
+            }
+        }
         if !in_protected_phase && st_snapshot.mission_scope.is_some() && !prompt.trim().is_empty() {
             let (scope_cancel, _scope_cancel_guard) = self.arm_cancellation();
             let scope_budgets = is_fresh_rollover.then_some(&provisional_fresh_budgets);
@@ -32970,7 +34175,15 @@ impl AutoRuntime {
                     let mut st = lock(&self.state);
                     let prev_st = st.clone();
                     st.task_id = st.task_id.saturating_add(1);
-                    st.original_objective = prompt.trim().chars().take(4_000).collect();
+                    st.original_objective = prompt.trim().chars().take(65_536).collect();
+                    let summary =
+                        crate::auto_lifecycle::build_parent_mission_summary(&st.original_objective);
+                    st.parent_mission_summary = (!summary.is_empty()).then_some(summary);
+                    st.temporary_objective = None;
+                    st.last_completed_temporary_objective = None;
+                    st.last_blocked_fingerprint = None;
+                    st.consecutive_same_blocker_attempts = 0;
+                    st.pause_diagnosis = None;
                     st.task_started_at_ms = now_millis();
                     st.decisions_in_task = scope_decisions_used;
                     st.summarizations_in_task = 0;
@@ -33342,7 +34555,15 @@ impl AutoRuntime {
             if did_fresh_rollover {
                 st.task_id = st.task_id.saturating_add(1);
                 pre_decision_baseline.task_id = st.task_id;
-                st.original_objective = prompt.trim().chars().take(4_000).collect();
+                st.original_objective = prompt.trim().chars().take(65_536).collect();
+                let summary =
+                    crate::auto_lifecycle::build_parent_mission_summary(&st.original_objective);
+                st.parent_mission_summary = (!summary.is_empty()).then_some(summary);
+                st.temporary_objective = None;
+                st.last_completed_temporary_objective = None;
+                st.last_blocked_fingerprint = None;
+                st.consecutive_same_blocker_attempts = 0;
+                st.pause_diagnosis = None;
                 st.task_started_at_ms = now_millis();
                 // R7-06 + R10-04: Preserve EVERY billable scope classification attempt & spend
                 // already incurred for THIS new task across rollover!
@@ -45453,23 +46674,44 @@ impl AutoRuntime {
             suspended_name,
             suspended_instance_id,
             suspended_owner_sid,
-            archived_session_ids,
+            mission_lineage_session_ids,
         ) = {
             let st = lock(&self.state);
-            let archived: Vec<String> = st
-                .archived_sessions
-                .iter()
-                .rev()
-                .map(|a| a.session_id.clone())
-                .filter(|s| !s.trim().is_empty())
-                .collect();
+            // 2.4.3: Collect ALL persisted mission-lineage session IDs — including both archived
+            // source sessions AND their rotated `successor_session_id`s, watermarked executor/advisor
+            // sessions, and active session seed — so a mission loop owned by the latest rotated
+            // session (never itself archived yet) is recognized and resumed at its exact iteration
+            // instead of silently creating a replacement `auto-task-N` loop!
+            // Strictly excludes empty (`""`) unowned and unrelated foreign sessions (R38-P0-04).
+            let mut lineage: Vec<String> = Vec::new();
+            let mut push_sid = |sid: &str| {
+                let s = sid.trim();
+                if !s.is_empty() && !lineage.iter().any(|existing| existing == s) {
+                    lineage.push(s.to_owned());
+                }
+            };
+            for a in st.archived_sessions.iter().rev() {
+                push_sid(&a.session_id);
+                if let Some(ref succ) = a.successor_session_id {
+                    push_sid(succ);
+                }
+            }
+            if let Some(ref exec_sid) = st.executor_msg_watermark_session {
+                push_sid(exec_sid);
+            }
+            if let Some(ref adv_sid) = st.advisor_sync_watermark_session {
+                push_sid(adv_sid);
+            }
+            if let Some(ref seed) = st.active_session_seed {
+                push_sid(&seed.session_id);
+            }
             (
                 st.task_id.max(1),
                 st.phase,
                 st.suspended_ralph_loop.clone(),
                 st.suspended_ralph_loop_instance_id.clone(),
                 st.suspended_ralph_loop_owner_session_id.clone(),
-                archived,
+                lineage,
             )
         };
         let returning_from_audit_or_hardening = {
@@ -45484,7 +46726,7 @@ impl AutoRuntime {
             !owner.trim().is_empty()
                 && (owner == current_session_id
                     || tx_source_sid.as_deref() == Some(owner)
-                    || archived_session_ids.iter().any(|id| id == owner))
+                    || mission_lineage_session_ids.iter().any(|id| id == owner))
         };
         // R38-P0-04 + R39-P0-09: Only recognize a loop that is BOTH:
         // - Explicitly owned by a non-empty mission session (NEVER `""` unowned and NEVER an
@@ -46454,6 +47696,7 @@ fn format_jev_activity_detail(plan: &OrchestrationPlan) -> String {
     let outcome = match plan.canonical_policy_outcome() {
         "accepted" => "Accepted",
         "deterministic-policy" => "Policy",
+        "paused-budget" => "Paused (budget)",
         "paused-low-confidence" => "Paused (low conf)",
         "fallback-low-confidence" => "Fallback",
         "paused" => "Paused",
@@ -46851,6 +48094,96 @@ fn strip_leading_structural_rules(mut s: &str) -> &str {
     }
 }
 
+/// Validates that the tail following `\n## Stale Prompt Guard` consists strictly of Ralph's
+/// canonical generated footer (and, only when `allow_context_block` is true for live trusted
+/// dispatches, GoshCoder's structured authoritative mission context block). Any arbitrary or
+/// forged trailing text returns `false` so R10-01 never strips unvalidated instructions (2.4.3).
+fn is_valid_ralph_static_footer(tail: &str, allow_context_block: bool) -> bool {
+    let t = tail.trim();
+    if t.is_empty() || t == crate::ralph::DEFAULT_STALE_PROMPT_GUARD {
+        return true;
+    }
+    let Some(mut rest) = t.strip_prefix(crate::ralph::DEFAULT_STALE_PROMPT_GUARD) else {
+        return false;
+    };
+    rest = rest.trim_start();
+    if rest.is_empty() {
+        return true;
+    }
+    if let Some(after_reload) = rest.strip_prefix("Reload state file `") {
+        let Some((state_path, after_line)) =
+            after_reload.split_once("` before acting on this prompt.")
+        else {
+            return false;
+        };
+        if !state_path.starts_with(".ralph/")
+            || state_path.contains("..")
+            || state_path.chars().any(char::is_whitespace)
+        {
+            return false;
+        }
+        rest = after_line.trim_start();
+    }
+    if let Some(after_cg) = rest.strip_prefix("## Completion Gate") {
+        let after_cg = after_cg.trim_start();
+        let Some(after_body) = after_cg.strip_prefix(crate::ralph::DEFAULT_COMPLETION_GATE) else {
+            return false;
+        };
+        rest = after_body.trim_start();
+    }
+    if let Some(after_ins) = rest.strip_prefix("## Instructions") {
+        let ins_block = after_ins.trim_start();
+        let (ins_lines_str, trailing) = if let Some(ctx_idx) =
+            ins_block.find("\n## Authoritative Mission & Lifecycle Context (GoshCoder)\n")
+        {
+            (&ins_block[..ctx_idx], ins_block[ctx_idx + 1..].trim())
+        } else if let Some(ctx_idx) =
+            ins_block.find("\n## Autonomous Blocker Triage & Resolution (GoshCoder)\n")
+        {
+            (&ins_block[..ctx_idx], ins_block[ctx_idx + 1..].trim())
+        } else {
+            (ins_block, "")
+        };
+        let complete_line = format!(
+            "3. When FULLY COMPLETE and the completion gate is satisfied, respond with: {}",
+            crate::ralph::COMPLETE_MARKER
+        );
+        let blocked_line = format!(
+            "4. Otherwise, end your turn when this iteration's work is done: the next iteration is started for you (you have no ralph_done tool to call). If you cannot go on without the user, say why and end with: {}",
+            crate::ralph::BLOCKED_MARKER
+        );
+        let ins_ok = ins_lines_str
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .all(|l| {
+                (l.starts_with("You are in a Ralph loop (iteration ") && l.ends_with(")."))
+                    || (l.starts_with("**THIS ITERATION: process approximately ")
+                        && (l.ends_with(" items, then end your turn.**")
+                            || l.ends_with(" items, then call ralph_done.**")))
+                    || (l.starts_with("1. Work on the next ~")
+                        && l.ends_with(" items from your checklist"))
+                    || l == "1. Continue working on the task"
+                    || (l.starts_with("2. Update the task file (.ralph/")
+                        && !l.contains("..")
+                        && l.ends_with(") with your progress"))
+                    || l == complete_line
+                    || l == "4. Otherwise, call the ralph_done tool to proceed to the next iteration"
+                    || l == blocked_line
+            });
+        if !ins_ok {
+            return false;
+        }
+        rest = trailing;
+    }
+    if rest.is_empty() {
+        return true;
+    }
+    allow_context_block
+        && (rest.starts_with("## Authoritative Mission & Lifecycle Context (GoshCoder)\n")
+            || rest.starts_with("## Autonomous Blocker Triage & Resolution (GoshCoder)\n"))
+}
+
 /// Extracts the COMPLETE substantive engineering work payload directly from an immutable
 /// executor dispatch string (including Ralph-formatted iteration prompts) WITHOUT
 /// re-reading any external task file after authorization and WITHOUT discarding prose
@@ -46885,10 +48218,7 @@ fn extract_work_from_dispatch_payload(
     if !allow_structural {
         return trimmed.to_owned();
     }
-    let is_valid_stale_guard_tail = |tail: &str| {
-        let t = tail.trim();
-        t.is_empty() || t.starts_with(crate::ralph::DEFAULT_STALE_PROMPT_GUARD)
-    };
+    let is_valid_stale_guard_tail = |tail: &str| is_valid_ralph_static_footer(tail, true);
     let without_footer = if is_trusted_ralph {
         if let Some(end_idx) = trimmed.rfind("\n---\n\n## Stale Prompt Guard")
             && let tail = &trimmed[end_idx + "\n---\n\n## Stale Prompt Guard".len()..]

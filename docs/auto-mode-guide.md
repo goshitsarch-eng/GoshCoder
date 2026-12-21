@@ -280,10 +280,18 @@ Git automation is a deterministic Rust lifecycle operation. It does not ask Jev 
 | Mode | Behavior |
 | --- | --- |
 | `manual` | No automatic commits or pushes; this is the default |
-| `local-checkpoints` | Create local checkpoints on configured triggers without pushing |
+| `local-checkpoints` | Create verified local checkpoints on configured triggers without pushing |
 | `verified-publish` | Commit verified work and publish only to an explicitly authorized destination |
 
-Authorize and inspect publication explicitly:
+To enable verified local checkpoints for an autonomous mission without authorizing any remote push, set `git.mode` to `local-checkpoints` and allow intermediate checkpoints in `auto.json` (or via `goshcoder setup --advanced`):
+
+```sh
+goshcoder auto set git.mode local-checkpoints
+goshcoder auto set git.allowIntermediateLocalCheckpoints true
+goshcoder git status
+```
+
+Authorize and inspect remote publication separately and explicitly:
 
 ```sh
 goshcoder git authorize --remote origin --branch dev/feature
@@ -295,7 +303,7 @@ goshcoder git publish
 
 `--allow-hardening-ff` is an additional explicit grant for fast-forwarding the authorized destination from hardening. `--local-only` records local-only authorization. Revoke remote publication with `goshcoder git revoke`.
 
-Agent-owned files carry content fingerprints and Git blob hashes. Pre-existing dirty human files are preserved, and concurrent ambiguous ownership pauses the operation. Before commit or push, GoshCoder scans for secrets. Before publication, it checks verification, bound Advisor approval where required, unresolved findings, background jobs, staged changes, and the remote relationship.
+Agent-owned files carry content fingerprints and Git blob hashes. Pre-existing dirty human files are preserved untouched, internal Ralph metadata under `.ralph/` is excluded from agent checkpoints, and external coding-agent turns are validated against a synchronous turn-start snapshot so agent-authored edits are not misclassified as ambiguous while pre-existing or interleaved human edits still pause safely. Before commit or push, GoshCoder scans for secrets. Before publication, it checks verification, bound Advisor approval where required, unresolved findings, background jobs, staged changes, and the remote relationship.
 
 GoshCoder never force-pushes or rewrites published history. Remote divergence pauses publication with local commits intact. An interrupted push records publication intent so restart reconciliation can determine whether the push already happened instead of creating a duplicate or reporting false success.
 
@@ -337,24 +345,91 @@ goshcoder scope policy approved-roadmap-with-bounded-improvements
 goshcoder scope decide approve-phase --request-id <id>
 ```
 
-Authorization pins the roadmap's SHA-256 and structural phase fingerprints. Routine progress checkoffs are allowed. Adding a phase, objective, or exclusion bypass creates drift and requires a decision. The policies are `strict-task-scope`, `approved-roadmap-progression`, `approved-roadmap-with-bounded-improvements`, and `ask-before-material-expansion`.
+Authorization pins the roadmap's SHA-256 and structural phase fingerprints. Routine progress checkoffs (including marking completed phases `[x]` or `(complete)`) are allowed. Adding a phase, objective, or exclusion bypass creates drift and requires a decision. The policies are `strict-task-scope`, `approved-roadmap-progression`, `approved-roadmap-with-bounded-improvements`, and `ask-before-material-expansion`.
 
 When GoshCoder needs a decision, it presents the proposed work and why it is outside scope. The options are `approve-action`, `approve-phase`, `approve-roadmap`, `reject`, and `pause`. Decisions are persisted with a request ID and fingerprint, and repeated identical requests are not asked again. Models and configuration imports cannot expand those decisions.
 
+## Configuring sustained unattended engineering (2.4.3)
+
+Sustained unattended Full Auto requires explicit workspace authorization before starting. Without persisted mission scope and Git checkpoint settings, GoshCoder defaults to conservative pause behavior rather than silently assuming delegation.
+
+1. Authorize the mission roadmap and routine engineering policy in the workspace:
+
+   ```sh
+   goshcoder scope authorize --roadmap ROADMAP.md \
+     --policy approved-roadmap-with-bounded-improvements \
+     --exclude "Do not flash physical hardware or push to remote branches"
+   ```
+
+   Use `approved-roadmap-with-bounded-improvements` when the engineering team should sequence implementation across authorized roadmap phases, select between routine technical alternatives, add regression tests, fix defects, perform bounded refactoring, and defer non-blocking follow-up items with documented justification.
+
+2. Enable verified local Git checkpoints if you want the runtime to commit verified milestones automatically while preserving pre-existing dirty human files and keeping remote publication off:
+
+   ```sh
+   goshcoder auto set git.mode local-checkpoints
+   goshcoder auto set git.allowIntermediateLocalCheckpoints true
+   ```
+
+3. Align operational ceilings across `advisor.json` and `auto.json`. A tight `advisor.json` `maxPerTask` limit (for example, 8 or 100) overrides a higher `auto.json` `budgets.advisor.maxCalls` budget and pauses multi-day missions early. Run `goshcoder auto status` to check for `LIMIT WARNING` notices before leaving a mission unattended.
+
+4. Verify effective configuration with `goshcoder auto status`, `goshcoder scope status`, and `goshcoder config validate --json`.
+
+### Parent missions and temporary objectives
+
+GoshCoder separates the overarching parent mission from temporary lifecycle phases:
+
+- The parent engineering mission records the full authorized objective (up to 65,536 characters), a concise summary, and the active authorized roadmap phase.
+- Temporary objectives track bounded phases such as Independent Audit Stage 1, Independent Audit Stage 2, Feature-Freeze Hardening, and Specialist Escalation.
+- When Hardening or Specialist Escalation finishes with fresh passing verification and mandatory independent Advisor approval, GoshCoder clears the temporary objective, records it as completed, restores the configured sustained return profile, refreshes the Advisor and Ralph prompt context with the restored parent mission, and resumes the preserved Ralph loop without resetting its name or iteration counter.
+- Non-blocking audit findings remain tracked for optional follow-up and do not block return to the parent mission or later roadmap progression.
+
+### How Full Auto handles executor BLOCKED declarations
+
+In manual Ralph loops, an executor's `<promise>BLOCKED</promise>` pauses the loop immediately. In Full Auto, GoshCoder evaluates the blocker in deterministic Rust policy before suspending the mission:
+
+1. Hard human boundaries always pause immediately. Explicit scope exclusions, unapproved material scope expansion, budget or spending-cap increases, unauthorized remote Git publication, destructive or irreversible actions, credential or permission changes, and active durability fences cannot be overridden by any model or by Jev.
+2. When the executor asks permission to commit verified changes and `git.mode` is explicitly `local-checkpoints` (or `verified-publish`), GoshCoder executes the deterministic verified local checkpoint directly (preserving human files, scanning for secrets, and excluding `.ralph/`) and resumes the mission. When Git remains `manual`, GoshCoder pauses with a `Configuration` diagnosis showing the exact command to authorize local checkpoints if desired.
+3. When a mission scope is explicitly authorized and the blocker is a routine engineering decision or stale post-hardening scope restriction, GoshCoder resolves it within the existing mandate and continues the Ralph loop with authoritative parent-mission context.
+4. An anti-loop guard tracks consecutive blocker recovery attempts keyed to the workspace state (`HEAD`, dirty tree, and Ralph iteration). After two recovery attempts without workspace progress, GoshCoder pauses cleanly with an `Orchestration` diagnosis rather than spinning indefinitely.
+
+### When human intervention remains necessary
+
+Delegated Full Auto authority does not remove human control over consequential boundaries. GoshCoder still pauses for explicit operator authorization on:
+
+- Any action matching an explicit mission exclusion or expanding scope beyond the authorized roadmap.
+- Any request to raise monetary spending limits, call caps, or provider billing authorization.
+- Any remote Git push to an unauthorized repository or branch, or any remote divergence.
+- Ambiguous concurrent human edits or detected secrets during a Git checkpoint.
+- Unresolved technical deadlocks escalated by the Independent Arbitrator.
+- Unconfigured workspace state (missing `scope authorize`, manual Git mode when a commit is requested, or mismatched `advisor.json` call caps).
+
 ## Recovery and troubleshooting
+
+### Diagnosing paused missions
+
+Run `goshcoder auto status` to inspect why autonomous development stopped. Starting in 2.4.3, status output shows:
+
+- `Parent mission` and `Active temporary objective` (or confirmation that the parent mission was restored after Hardening).
+- `Mission scope` status distinguishing explicitly `AUTHORIZED` roadmaps from `NOT AUTHORIZED` workspaces.
+- `Git automation` mode and last verified checkpoint.
+- `LIMIT WARNING` notices when `advisor.json` ceilings conflict with `auto.json` task budgets.
+- `Pause diagnosis` naming the pause category (`Configuration`, `HumanBoundary`, `Engineering`, `Provider`, `Budget`, or `Orchestration`), whether human authorization is genuinely required, which existing authority was evaluated, and the exact recovery command.
 
 ### General recovery sequence
 
 1. Stop automation with `/auto pause` or `/auto off` if continuing would be unsafe.
-2. Inspect `goshcoder auto status`, `goshcoder auto history`, and `goshcoder config validate --json`.
+2. Inspect `goshcoder auto status`, `goshcoder scope status`, `goshcoder git status`, `goshcoder auto history`, and `goshcoder config validate --json`.
 3. Preserve `~/.goshcoder/agent/`, workspace `.goshcoder/`, `.ralph/`, and session archives before editing anything.
-4. Restart with `goshcoder -continue` so the reconciliation path can process an interrupted transition.
+4. Restart with `goshcoder -continue` so the reconciliation path can process an interrupted transition without replacing the active Ralph mission identity.
 5. Resume only after the reported state matches the work you expect.
 
 ### Symptom table
 
 | Symptom | Likely cause and action |
 | --- | --- |
+| Mission paused after `<promise>BLOCKED</promise>` on routine engineering or commit | Run `goshcoder auto status` and read `Pause diagnosis`. If the category is `Configuration`, authorize the roadmap with `goshcoder scope authorize --roadmap ROADMAP.md --policy approved-roadmap-with-bounded-improvements` and enable local checkpoints with `goshcoder auto set git.mode local-checkpoints` before running `/auto resume`. |
+| Executor stayed confined to a finished Hardening scope | Upgrade to 2.4.3 and run `goshcoder -continue`. Parent mission restoration injects the restored overarching objective, active roadmap phase, and closed-hardening status into both Ralph and Advisor context. |
+| Advisor call ceiling reached unexpectedly during a long mission | Check `goshcoder auto status` for `LIMIT WARNING` notices showing a lower `advisor.json` `maxPerTask` cap than `auto.json` `budgets.advisor.maxCalls`. Raise `maxPerTask` deliberately with `/advisor set maxPerTask <n>` if authorized. |
 | No Auto Mode decisions occur | Auto Mode is Manual, decision credentials are missing, or no profile is eligible. Run `goshcoder auto status` and `goshcoder auto test`. |
 | A decision request returns HTTP 401 or 403 | Check the TypeSafe or OpenRouter credential and run `goshcoder auto test`. Authentication failures are not retried as transient outages. |
 | A decision request times out or returns 429, 500, 503, or 529 | GoshCoder retries within bounds and then applies `decision.onFailure`. Use `/auto pause` or `/auto off` if the provider remains unavailable. |

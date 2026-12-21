@@ -2,7 +2,7 @@
 
 ## Scope
 
-This document covers GoshCoder 2.4.1 as represented by the current source tree and release configuration. It distinguishes behavior that is implemented but unverified from behavior that is not supported. Release history is in [CHANGELOG.md](../../CHANGELOG.md); the scope and method of verification are in the [testing guide](../testing/index.md) and [evidence index](../evidence/index.md).
+This document covers GoshCoder 2.4.3 as represented by the current source tree and release configuration. It distinguishes behavior that is implemented but unverified from behavior that is not supported. Release history is in [CHANGELOG.md](../../CHANGELOG.md); the scope and method of verification are in the [testing guide](../testing/index.md) and [evidence index](../evidence/index.md).
 
 ## Functional limitations
 
@@ -32,7 +32,9 @@ Provider failover depends on the availability and truthful reporting of the unde
 
 ### Interface and documentation artifacts
 
-The illustrated handbook and screenshots are release artifacts from 2.4.0. They have not been recaptured against 2.4.1. Handbook search, filtering, and themes work locally in a browser, but the handbook does not provide a documentation website, hosting, or server-side search.
+The illustrated handbook and screenshots are release artifacts from 2.4.0. They have not been recaptured against 2.4.3. Handbook search, filtering, and themes work locally in a browser, but the handbook does not provide a documentation website, hosting, or server-side search.
+
+Automated `goshdocs check` CLI validation was not executed for the 2.4.3 documentation updates because the GoshDocs CLI is not installed on the release workstation. Documentation edits were reviewed manually against the GoshDocs editorial and release rules in `.agents/skills/goshdocs/`.
 
 Screen reader behavior, high-contrast use, keyboard-only coverage beyond the documented shortcuts, and assistive technology compatibility have not been independently audited.
 
@@ -51,7 +53,9 @@ The following claims do not have current, independently reproduced acceptance ev
 - Release-time live-provider acceptance results recorded in [CHANGELOG.md](../../CHANGELOG.md), including third-party agent versions and account-specific model access. These are historical release records, not tests rerun for this documentation change.
 - Native Windows extended soak, stress, and performance measurements from earlier releases. The test code remains in the repository, but equivalent long-duration runs are not part of ordinary documentation validation.
 - Production behavior in any specific deployment, including uptime, data integrity, security, accessibility, or fitness for a particular purpose.
-- Screenshot currency for 2.4.1 and behavior of every supported external coding-agent version.
+- Screenshot currency for 2.4.3 and behavior of every supported external coding-agent version.
+- Automated `goshdocs check` CLI execution for 2.4.3 documentation changes (manual rule audit performed instead; GoshDocs CLI was not installed on the test workstation).
+- Eight-hour continuous wall-clock duration on a single unattended engineering project. The 2.4.3 native Windows unattended multi-phase engineering acceptance project (`tinywal`) completed all four authorized phases honestly in 31 minutes 43.5 seconds with zero human interventions rather than padding runtime. Multi-day live runs remain dependent on vendor CLI stability, provider quotas, and user configuration.
 - Live MCP interoperability with every client and agent. GoshDocs MCP validation is performed through the GoshDocs CLI and stdio protocol, which does not prove compatibility with other clients.
 - A single default-parallel Windows test result. Three timing-sensitive tests failed under default parallelism and passed in isolation; a bounded four-thread run completed with 1,567 passes and no failures. See the [cargo test evidence](../evidence/cargo-tests.evidence.yaml).
 

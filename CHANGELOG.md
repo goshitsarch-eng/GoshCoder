@@ -5,24 +5,73 @@ For detailed technical handoff notes and earlier release history back to `0.7.0`
 
 ## Summary
 
-GoshCoder 2.4.2 is the current maintenance release. It resolves the 2.4.1
-production lifecycle deadlock caused by unmonitored external background jobs
-(such as Claude Code `run_in_background` tasks) remaining recorded as active
-and blocking mandatory advisor review, hardening exit, and Ralph continuation.
-GoshCoder 2.4.1 fixed the 2.4.0 workspace-state size regression, and GoshCoder
-2.4.0 introduced the configuration wizard, portable configuration bundles,
-deterministic Git automation, provider failover, and mission scope
-authorization. Detailed user-facing behavior is in the [user guide](docs/guide.md),
+GoshCoder 2.4.3 is the current production reliability and maintenance release.
+It fixes the orchestration, mission-lineage, parent-mission restoration,
+`<promise>BLOCKED</promise>` triage, external-agent Git checkpoint, and
+Hardening verification defects identified from live production GoshDOS
+transcripts and native Windows runs so explicitly authorized Full Auto missions
+can sustain unattended engineering without unnecessary human pauses. GoshCoder
+2.4.2 resolved the 2.4.1 unmonitored external background-job deadlock, 2.4.1
+fixed the 2.4.0 workspace-state size regression, and 2.4.0 introduced the
+configuration wizard, portable configuration bundles, deterministic Git
+automation, provider failover, and mission scope authorization. Detailed
+user-facing behavior is in the [user guide](docs/guide.md),
 [Auto Mode guide](docs/auto-mode-guide.md), and [reference](docs/reference.md).
 
 ## Known issues
 
-The 2.4.1 unmonitored external background job deadlock is fixed in 2.4.2, and
-the 2.4.0 64 KiB state-write refusal and destructive pre-write trimming are
-fixed in 2.4.1. Normal collection bounds and the 4 MiB mandatory safety limit
-still apply. Current functional, platform, data-safety, and verification
-limitations are maintained in [docs/limitations/index.md](docs/limitations/index.md)
-rather than repeated in every release entry.
+Current functional, platform, data-safety, and verification limitations are
+maintained in [docs/limitations/index.md](docs/limitations/index.md) rather
+than repeated in every release entry. Automated `goshdocs check` CLI validation
+was not executed for 2.4.3 because the GoshDocs CLI is not installed on the
+release workstation; documentation updates were verified manually against the
+GoshDocs editorial and release rules.
+
+## [2.4.3] - 2026-12-21
+
+Production autonomous engineering reliability release addressing the confirmed
+root causes of unnecessary Full Auto pauses observed across the live GoshDOS
+mission history (versions 2.3.6 through 2.4.2) and native Windows live-provider
+acceptance runs.
+
+### User-visible changes
+
+- **Parent mission restoration and temporary objective separation (`src/auto_lifecycle.rs`, `src/auto_runtime.rs`, `src/advisor_runtime.rs`, `src/advisor.rs`):**
+  - Persists explicit `parentMissionSummary`, `temporaryObjective` (Independent Audit, Hardening, Specialist Escalation), and `lastCompletedTemporaryObjective` separately from the overarching objective, and raises `originalObjective` capture from 4,000 to 65,536 characters so full roadmaps are preserved without silent truncation.
+  - On exit from Audit, Hardening, or Specialist Escalation back to `Implementation`, clears the temporary objective, restores the overarching parent mission context into both Ralph iteration prompts and the Advisor brief, clears stale Audit/Hardening request anchors, resets `currentCategory` from `IndependentAudit` back to `ProjectContinuation`, and updates `lastHandover.authoritative`.
+  - Updates Advisor guidance so closed hardening cycles and remaining non-blocking findings are distinguished from binding human authorization boundaries.
+- **Intelligent Full Auto `<promise>BLOCKED</promise>` handling (`src/auto_runtime.rs`, `src/ralph_runtime.rs`, `src/runtime.rs`):**
+  - Evaluates executor `<promise>BLOCKED</promise>` declarations in deterministic Rust policy before suspending an authorized Full Auto Ralph loop, while leaving manual Ralph behavior unchanged.
+  - Hard human boundaries (explicit scope exclusions, unapproved material scope expansion, budget increases, unauthorized remote publication, destructive or irreversible actions, active durability fences) always pause immediately and cannot be bypassed by models or Jev.
+  - When an executor asks whether to commit verified work and `git.mode` is explicitly `local-checkpoints` or `verified-publish`, GoshCoder executes the deterministic verified local checkpoint directly and continues; when `git.mode` is `manual`, it pauses with a `Configuration` diagnosis showing the exact authorization command.
+  - Resolves routine delegated engineering choices and stale post-hardening scope restrictions within persisted mission authority, bounded by a two-attempt anti-loop cap keyed strictly to workspace state (`HEAD`, dirty tree, and Ralph iteration).
+- **Structured pause diagnosis and operational limit warnings (`src/auto_lifecycle.rs`, `src/auto_runtime.rs`, `src/auto_ui.rs`):**
+  - `goshcoder auto status` now surfaces `Parent mission`, `Active temporary objective` (or restored parent notice), truthful `Mission scope: AUTHORIZED` vs `NOT AUTHORIZED`, `Git automation` mode, `LIMIT WARNING` notices when `advisor.json` caps (`maxPerTask` / `maxPerSession`) conflict with `auto.json` task budgets, and structured `Pause diagnosis` (`Configuration`, `HumanBoundary`, `Engineering`, `Provider`, `Budget`, or `Orchestration`).
+
+### Fixed
+
+- **Ralph mission lineage preservation across restarts and rotations (`src/auto_runtime.rs`):** Fixed `ensure_ralph_loop` to recognize mature active Ralph loops owned by prior sessions in the workspace's archived lineage (`archivedSessions[*].successorSessionId`, `executorMsgWatermarkSession`, `advisorSyncWatermarkSession`, and `activeSessionSeed.sessionId`), preventing mature loops such as `goshdos-next` (iteration 16/50) from being orphaned and replaced by a fresh `auto-task-1` (iteration 1/100) while preserving cross-workspace ownership protections.
+- **External coding-agent Git checkpoint provenance and `.ralph/` exclusion (`src/git_auto.rs`, `src/runtime.rs`):** Added `validate_pre_edit_external_turn` using synchronous `AgentStart` turn-start snapshots so asynchronous external coding-agent tool events (`muse-code`, `claude-code`, `codex-cli`) do not race against the agent's own writes and falsely pause checkpoints as ambiguous ownership, while still catching pre-existing or interleaved human edits. Excluded internal `.ralph/` state files from Git provenance tracking and agent checkpoints.
+- **Hardening check hygiene, protected-phase continuation binding, and external-agent resolution guidance (`src/advisor_policy.rs`, `src/advisor_runtime.rs`, `src/auto_runtime.rs`):**
+  - Cleared read-only Audit-phase command records on `Audit -> Hardening` entry (`reset_checks_for_hardening_entry`) while keeping fresh Hardening verification mandatory.
+  - Stopped POSIX/CLI toolchain discovery probes (`command -v`, `command -V`, unquoted `--version`, `--help`, and sole `-V`/`-h`/`/?`) from being recorded as failing verification checks that permanently blocked automatic Hardening advisor dispatch, while keeping real command execution (`command cargo test`) tracked.
+  - Bound all protected Audit/Hardening continuation and ordinary Audit/Hardening Advisor `revise` dispatches through `stage_protected_continuation_dispatch` so GoshCoder's own lifecycle follow-ups and advisor revision prompts are never misclassified as `Mission scope decision required`.
+  - Added `goshcoder-hardening-resolution-v1` fenced-JSON fallback guidance to Hardening continuation and advisor-revision prompts and included resolved non-blocking findings in the Hardening review brief.
+- **Mission scope parsing, multi-phase roadmaps, and security hardening (`src/mission_scope.rs`, `src/auto_runtime.rs`, `src/advisor_runtime.rs`):**
+  - Recognized `(complete)` / `[complete]` headings and all-checked `[x]` phases as `Completed` during roadmap parsing, preserved `RoadmapPhaseStatus::Deferred` without auto-reactivation, handled WSL `/mnt/<drive>/...` paths in workspace boundary checks, fixed balanced parenthetical splitting and 2-character file extensions (`.md`, `.rs`) in scope evaluation, and supported authorized multi-phase roadmap spans under progression policies.
+  - Tightened prohibition scoping in `contains_affirmative_signal`, validated Ralph static footers verbatim line-by-line, enforced `ms.matches_exclusion(...)` on both `<promise>BLOCKED</promise>` and final dispatch gates, added recursive sub-clause checking against parenthetical smuggling, and added `owns_lifecycle` guarding on `WeakAdvisorHandle::upgrade()` drops.
+
+### Migration and operator action
+
+No destructive state migration is required. Existing 2.4.x workspaces, Ralph loops, audits, approvals, accounting ledgers, and Git state load cleanly. Existing workspaces that have not previously authorized mission scope or local Git checkpoints remain conservatively paused until the operator explicitly runs `goshcoder scope authorize --roadmap ROADMAP.md --policy approved-roadmap-with-bounded-improvements` and `goshcoder auto set git.mode local-checkpoints`.
+
+### Verification
+
+- **Production Reproduction & Sanitized 3.95 MiB GoshDOS State Regression:** Reproduced the exact `2.4.2` failures on isolated, sanitized copies of the actual GoshDOS production workspace state (`3.95 MiB` state + `goshdos-next` iter `16/50` + `auto-task-1` iter `4/100` + `17` non-blocking findings): verified `2.4.2` orphaned `goshdos-next` into `auto-task-1` and blindly suspended Ralph on routine F-01/F-02 `<promise>BLOCKED</promise>`, while `2.4.3` preserved `goshdos-next` at `16/50`, diagnosed unconfigured state truthfully (`Configuration`, `LIMIT WARNING`), authorized `ROADMAP.md` cleanly, autonomously implemented and verified `test_e1000isp.py` (`18/18` passing), triaged premature `<promise>BLOCKED</promise>` without suspending Ralph, and paused cleanly on explicit exclusions (`no physical hardware flash`).
+- **Native Windows Live-Provider Acceptance (Real Installed Muse Code Ember 1.1 Max, Claude Code Opus, Codex CLI Astra, OpenRouter Jev & Haiku, WSL Rust 1.100.1):**
+  - End-to-end Audit, Hardening, Parent Mission Restoration, and Git checkpoint suites (`suite-b`, `suite-c2`, `suite-c2-rc6`, `suite-c3`, `suite-d`): verified stale external background-job reconciliation (`unverifiable -> verified-followup`), verified local Git auto-checkpoints (`1e3bf2d`, `02e69ab`, `65a0ab3`) preserving dirty `human_notes.txt` untouched and `.ralph/` uncommitted, isolated Codex read-only Stage 1 & Stage 2 audit discovering seeded `src/parser.rs` panic (`F-01`) + stale `ROADMAP.md` (`F-02`), Opus approvals (`#3`, `#5`, and bound Hardening approval `#6 proceed`), deterministic `Hardening -> Implementation (sustained)` transition restoring `parentMissionSummary` and recording `lastCompletedTemporaryObjective`, live 3-way provider-family failover preview (`metered=false`), genuine live arbitration escalation (`Arbitration #1`), restart scope preservation, and clean out-of-scope blocking.
+  - Sustained unattended multi-phase engineering mission (`tinywal`, 4-phase crash-safe Rust WAL + KV engine + advisory locks + CLI + soak/fuzz + docs): completed all 4 authorized phases honestly in `31m 43.5s` (`1,903.5 s`) with `0` human interventions, `0` unnecessary pauses, genuine Opus `revise` -> autonomous remediation -> `proceed`, `55/55` independently verified WSL tests, `$0.00007` metered expenditure, and flat `5.4-55.6 MiB` RSS. *(Because all four authorized phases completed cleanly in `31m 43.5s`, runtime was not artificially padded to 8 hours; see [docs/limitations/index.md](docs/limitations/index.md).)*
+- **Automated Regression, Bounded Independent Review & Cross-Platform CI:** Added 9 targeted `v243_tests` covering every confirmed root cause and all 11 bounded independent code-review findings; verified `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo audit`, complete unit (`1,621`) and all 12 integration test suites under both standard and 4-var AWS hermeticity probes, installer syntax checks (`sh -n install.sh` + PowerShell AST check on `install.ps1`), and cross-platform GitHub Actions CI.
 
 ## [2.4.2] - 2026-12-20
 

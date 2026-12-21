@@ -2121,7 +2121,13 @@ impl OrchestrationPlan {
     /// actions and rejected low-confidence fallbacks.
     pub fn canonical_policy_outcome(&self) -> &'static str {
         if self.pause_required {
-            if self.jev_recommendation_status == "rejected-low-confidence" {
+            if self
+                .rejections
+                .iter()
+                .any(|r| r.to_ascii_lowercase().contains("budget exhausted"))
+            {
+                "paused-budget"
+            } else if self.jev_recommendation_status == "rejected-low-confidence" {
                 "paused-low-confidence"
             } else {
                 "paused"
@@ -3452,6 +3458,152 @@ pub enum EffectiveModeProvenance {
     ExplicitOverride,
 }
 
+/// Kind of temporary engineering sub-objective distinct from the overarching parent mission.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TemporaryObjectiveKind {
+    #[default]
+    ImplementationTask,
+    IndependentAudit,
+    Hardening,
+    SpecialistInvestigation,
+    VerificationRecovery,
+}
+
+impl TemporaryObjectiveKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ImplementationTask => "implementation-task",
+            Self::IndependentAudit => "independent-audit",
+            Self::Hardening => "hardening",
+            Self::SpecialistInvestigation => "specialist-investigation",
+            Self::VerificationRecovery => "verification-recovery",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::ImplementationTask => "Implementation Task",
+            Self::IndependentAudit => "Independent Audit",
+            Self::Hardening => "Hardening",
+            Self::SpecialistInvestigation => "Specialist Investigation",
+            Self::VerificationRecovery => "Verification / Recovery",
+        }
+    }
+}
+
+/// Active temporary engineering objective layered under the overarching parent mission.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct TemporaryObjective {
+    pub kind: TemporaryObjectiveKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub scope_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_id: Option<String>,
+    pub started_at_ms: i64,
+}
+
+/// Most recently completed temporary objective so post-hardening / post-audit restoration
+/// explicitly records what closed and that the broader parent mission is active again.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct CompletedTemporaryObjective {
+    pub kind: TemporaryObjectiveKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub outcome_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_id: Option<String>,
+    pub completed_at_ms: i64,
+}
+
+/// High-level root cause classification for a paused autonomous mission.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PauseCategory {
+    Configuration,
+    Engineering,
+    Provider,
+    Budget,
+    Orchestration,
+    #[default]
+    HumanAuthorization,
+}
+
+impl PauseCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Configuration => "configuration",
+            Self::Engineering => "engineering",
+            Self::Provider => "provider",
+            Self::Budget => "budget",
+            Self::Orchestration => "orchestration",
+            Self::HumanAuthorization => "human-authorization",
+        }
+    }
+
+    pub const fn title(self) -> &'static str {
+        match self {
+            Self::Configuration => "Configuration",
+            Self::Engineering => "Engineering",
+            Self::Provider => "Provider availability",
+            Self::Budget => "Budget / Operational limit",
+            Self::Orchestration => "Orchestration",
+            Self::HumanAuthorization => "Human authorization required",
+        }
+    }
+}
+
+/// Actionable, secret-free diagnostic record explaining why an autonomous mission paused.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct PauseDiagnosis {
+    pub category: PauseCategory,
+    pub reason: String,
+    pub human_intervention_required: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub authority_checked: String,
+    #[serde(default)]
+    pub advisor_or_arbitrator_attempted: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub next_action: String,
+    #[serde(default)]
+    pub recorded_at_ms: i64,
+}
+
+/// Extracts a concise single-paragraph parent mission summary from a potentially
+/// multi-section mission prompt without truncating the full stored objective.
+pub fn build_parent_mission_summary(objective: &str) -> String {
+    let trimmed = objective.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    let mut total_chars = 0usize;
+    for raw_line in trimmed.lines() {
+        let line = raw_line.trim().trim_start_matches('#').trim();
+        if line.is_empty() || line == "---" {
+            continue;
+        }
+        if total_chars > 0 && total_chars + line.chars().count() + 3 > 360 {
+            break;
+        }
+        total_chars += line.chars().count() + 3;
+        parts.push(line);
+        if parts.len() >= 4 {
+            break;
+        }
+    }
+    let joined = parts.join(" — ");
+    if joined.chars().count() > 380 {
+        format!("{}...", joined.chars().take(377).collect::<String>())
+    } else {
+        joined
+    }
+}
+
 /// R32-P0-04: Explicit typed owner of the active pause so automatic recovery/approval
 /// paths (such as failover approval) ONLY clear a pause that they actually own!
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -3483,11 +3635,30 @@ pub struct PersistedAutoState {
     pub pre_pause_phase: Option<LifecyclePhase>,
     pub paused: bool,
     pub pause_reason: Option<String>,
+    /// Structured diagnosis explaining why the mission paused and whether human action is needed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_diagnosis: Option<PauseDiagnosis>,
     /// R10-08 (Round 17): Explicit ownership tag persisted when an indeterminate stage
     /// dispatch paused the workspace, eliminating text-matching heuristics on `pause_reason`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_owned_by_indeterminate_dispatch_id: Option<String>,
     pub original_objective: String,
+    /// Concise summary of the overarching parent engineering mission (distinct from temporary phases).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_mission_summary: Option<String>,
+    /// Currently active temporary objective (Audit, Hardening, Specialist, Recovery, or bounded task).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_objective: Option<TemporaryObjective>,
+    /// Most recently completed temporary objective (used to explicitly restore parent mission context).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_completed_temporary_objective: Option<CompletedTemporaryObjective>,
+    /// Fingerprint of the most recently triaged executor `<promise>BLOCKED</promise>` declaration
+    /// paired with workspace state to prevent repeated continuation loops without new evidence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_blocked_fingerprint: Option<String>,
+    /// Consecutive recovery attempts for the unchanged blocker fingerprint (reset on progress).
+    #[serde(default)]
+    pub consecutive_same_blocker_attempts: u32,
     pub explicit_constraints: Vec<String>,
     pub current_category: Option<TaskCategory>,
     pub current_complexity: Option<u8>,
@@ -4295,11 +4466,17 @@ impl Default for PersistedAutoState {
             paused_from_phase: None,
             paused: false,
             pause_reason: None,
+            pause_diagnosis: None,
             pause_generation: 0,
             pre_recovery_pause_generation: None,
             pause_owner: None,
             pause_owned_by_indeterminate_dispatch_id: None,
             original_objective: String::new(),
+            parent_mission_summary: None,
+            temporary_objective: None,
+            last_completed_temporary_objective: None,
+            last_blocked_fingerprint: None,
+            consecutive_same_blocker_attempts: 0,
             explicit_constraints: Vec::new(),
             current_category: None,
             current_complexity: None,
@@ -5347,6 +5524,7 @@ impl PersistedAutoState {
         self.paused = false;
         self.pre_recovery_pause_generation = None;
         self.pause_reason = None;
+        self.pause_diagnosis = None;
         self.pause_owner = None;
         self.pause_owned_by_indeterminate_dispatch_id = None;
         if let Some(phase) = target_phase {
@@ -5354,6 +5532,18 @@ impl PersistedAutoState {
             self.pre_pause_phase = None;
             self.paused_from_phase = None;
         }
+    }
+
+    /// Returns the concise overarching parent mission summary, deriving it from
+    /// `original_objective` when not yet explicitly populated (e.g. pre-2.4.3 state).
+    pub fn effective_parent_mission_summary(&self) -> Option<String> {
+        if let Some(ref sum) = self.parent_mission_summary
+            && !sum.trim().is_empty()
+        {
+            return Some(sum.trim().to_owned());
+        }
+        let derived = build_parent_mission_summary(&self.original_objective);
+        (!derived.is_empty()).then_some(derived)
     }
 
     /// R33-P0-03: Owner-checked pause clearer that clears the active pause ONLY when
@@ -5578,6 +5768,68 @@ impl PersistedAutoState {
         if input.to_phase == LifecyclePhase::Implementation
             && (input.from_phase.is_audit() || input.from_phase == LifecyclePhase::Hardening)
         {
+            let closed_audit_id = self
+                .active_audit
+                .as_ref()
+                .map(|a| a.audit_id.clone())
+                .or_else(|| {
+                    self.temporary_objective
+                        .as_ref()
+                        .and_then(|t| t.audit_id.clone())
+                });
+            let remaining_non_blocking = self
+                .audit_findings
+                .iter()
+                .filter(|f| !f.resolved && !f.blocking)
+                .count();
+            let completed_kind = if input.from_phase == LifecyclePhase::Hardening {
+                TemporaryObjectiveKind::Hardening
+            } else {
+                TemporaryObjectiveKind::IndependentAudit
+            };
+            let completed_title = self
+                .temporary_objective
+                .as_ref()
+                .map(|t| t.title.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| match &closed_audit_id {
+                    Some(aid) => format!("{} ({aid})", completed_kind.title()),
+                    None => completed_kind.title().to_owned(),
+                });
+            let outcome_summary = if input.from_phase == LifecyclePhase::Hardening {
+                format!(
+                    "Verified hardening complete (0 open blocking findings; {remaining_non_blocking} non-blocking finding(s) tracked for optional follow-up). Parent development mission restored."
+                )
+            } else {
+                format!(
+                    "Independent audit closed cleanly (0 open blocking findings; {remaining_non_blocking} non-blocking finding(s)). Parent development mission restored."
+                )
+            };
+            self.last_completed_temporary_objective = Some(CompletedTemporaryObjective {
+                kind: completed_kind,
+                title: completed_title,
+                outcome_summary,
+                audit_id: closed_audit_id,
+                completed_at_ms: input.now_ms,
+            });
+            self.temporary_objective = None;
+            self.last_blocked_fingerprint = None;
+            self.consecutive_same_blocker_attempts = 0;
+            if self.current_category == Some(TaskCategory::IndependentAudit) {
+                self.current_category = Some(TaskCategory::ProjectContinuation);
+            }
+            if let Some(ref mut ho) = self.last_handover {
+                ho.created_at_ms = input.now_ms;
+                ho.authoritative.current_phase = input.to_phase.as_str().to_owned();
+                ho.authoritative.active_profile = input.to_profile.to_owned();
+                ho.authoritative.captured_at_ms = input.now_ms;
+                ho.authoritative.known_unresolved_defects = self
+                    .audit_findings
+                    .iter()
+                    .filter(|f| !f.resolved)
+                    .map(|f| format!("[{}] {}: {}", f.severity, f.finding_id, f.summary))
+                    .collect();
+            }
             self.return_profile = None;
             self.hardening_continuation_turns = 0;
             self.consecutive_no_progress_continuations = 0;
@@ -5659,11 +5911,33 @@ impl PersistedAutoState {
             self.audit_stage1_result = None;
             self.audit_stage1_report = None;
             self.active_audit = Some(AuditResultRecord::new_in_progress(
-                audit_id,
+                audit_id.clone(),
                 1,
                 spec.audit_git_commit.clone(),
             ));
+            self.temporary_objective = Some(TemporaryObjective {
+                kind: TemporaryObjectiveKind::IndependentAudit,
+                title: format!("Independent Audit Stage 1 ({audit_id})"),
+                scope_summary: "Read-only independent audit in an isolated session; parent mission will be restored upon completion.".to_owned(),
+                audit_id: Some(audit_id),
+                started_at_ms: input.now_ms,
+            });
             self.audit_start_advisor_consultations = spec.audit_start_advisor_consultations;
+        }
+        if input.to_phase == LifecyclePhase::IndependentAuditStage2
+            && input.from_phase != LifecyclePhase::IndependentAuditStage2
+        {
+            let aid = self.active_audit.as_ref().map(|a| a.audit_id.clone());
+            self.temporary_objective = Some(TemporaryObjective {
+                kind: TemporaryObjectiveKind::IndependentAudit,
+                title: match &aid {
+                    Some(id) => format!("Independent Audit Stage 2 ({id})"),
+                    None => "Independent Audit Stage 2".to_owned(),
+                },
+                scope_summary: "Cross-check Stage 1 findings against prior context and submit structured audit result.".to_owned(),
+                audit_id: aid,
+                started_at_ms: input.now_ms,
+            });
         }
         if input.to_phase == LifecyclePhase::Hardening
             && input.from_phase != LifecyclePhase::Hardening
@@ -5677,6 +5951,27 @@ impl PersistedAutoState {
             self.hardening_advisor_reviewed = false;
             self.hardening_advisor_consultation_id = None;
             self.hardening_advisor_approval = None;
+            let aid = self.active_audit.as_ref().map(|a| a.audit_id.clone());
+            let open_blk = self.open_blocking_findings_count().max(
+                self.active_audit
+                    .as_ref()
+                    .map_or(0, AuditResultRecord::open_blocking_count),
+            );
+            self.temporary_objective = Some(TemporaryObjective {
+                kind: TemporaryObjectiveKind::Hardening,
+                title: match &aid {
+                    Some(id) => format!("Feature-Freeze Hardening ({id})"),
+                    None => format!(
+                        "Feature-Freeze Hardening (cycle {})",
+                        self.hardening_cycles_in_task
+                    ),
+                },
+                scope_summary: format!(
+                    "Resolve {open_blk} blocking audit finding(s) with fresh verification and independent review; parent mission will be restored once verified."
+                ),
+                audit_id: aid,
+                started_at_ms: input.now_ms,
+            });
         }
         if let Some(ref loop_name) = spec.suspended_ralph_loop {
             self.suspended_ralph_loop = Some(loop_name.clone());
@@ -5696,10 +5991,42 @@ impl PersistedAutoState {
             self.suspended_ralph_loop = None;
             self.suspended_ralph_loop_instance_id = None;
             self.suspended_ralph_loop_owner_session_id = None;
+            self.temporary_objective = None;
+            self.pause_diagnosis = None;
         }
         if spec.escalate_specialist {
             self.escalations_in_task = self.escalations_in_task.saturating_add(1);
             self.last_escalation_turn = self.turn_counter;
+            if self.temporary_objective.is_none()
+                && input.to_phase == LifecyclePhase::Implementation
+            {
+                self.temporary_objective = Some(TemporaryObjective {
+                    kind: TemporaryObjectiveKind::SpecialistInvestigation,
+                    title: format!("Specialist Escalation ({})", input.to_profile),
+                    scope_summary:
+                        "Focused specialist investigation under the overarching parent mission."
+                            .to_owned(),
+                    audit_id: None,
+                    started_at_ms: input.now_ms,
+                });
+            }
+        } else if input.to_phase == LifecyclePhase::Implementation
+            && self
+                .temporary_objective
+                .as_ref()
+                .is_some_and(|t| t.kind == TemporaryObjectiveKind::SpecialistInvestigation)
+            && input.to_profile != input.from_profile
+            && let Some(prev_temp) = self.temporary_objective.take()
+        {
+            self.last_completed_temporary_objective = Some(CompletedTemporaryObjective {
+                kind: prev_temp.kind,
+                title: prev_temp.title,
+                outcome_summary:
+                    "Specialist escalation completed; returned to sustained parent mission."
+                        .to_owned(),
+                audit_id: prev_temp.audit_id,
+                completed_at_ms: input.now_ms,
+            });
         }
         if input.context_strategy != ContextStrategy::Continue {
             self.rotations_in_task = self.rotations_in_task.saturating_add(1);
@@ -6823,12 +7150,24 @@ pub struct LiveSessionSnapshot {
     pub pending_config_activation: Option<crate::presets::PendingConfigActivation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mission_scope_policy: Option<String>,
+    #[serde(default)]
+    pub mission_scope_authorized: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mission_scope_summary: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_roadmap_phase: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_scope_clarification: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_mission_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temporary_objective_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_completed_temporary_objective_summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_diagnosis: Option<PauseDiagnosis>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub limit_warnings: Vec<String>,
 }
 
 impl LiveSessionSnapshot {

@@ -632,6 +632,14 @@ pub struct MissionAuthorizationRecord {
     pub pending_clarification_generation: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pending_clarification: Option<PendingScopeClarification>,
+    /// SHA-256 digests of substantive lines already present in workspace `.ralph/*.md`
+    /// task files at the exact moment the operator explicitly authorized this mission (2.4.3).
+    /// Allows mature existing missions (e.g. GoshDOS with pre-existing iteration logs) to
+    /// authorize a roadmap without choking on their own pre-existing history while still
+    /// enforcing hard-block signals, explicit exclusions, and full scope validation on every
+    /// newly added or modified line.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub authorized_ralph_baseline_line_hashes: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub decision_history: Vec<ScopeDecisionRecord>,
 }
@@ -1067,8 +1075,13 @@ pub fn parse_roadmap_markdown(content: &str, source_doc: Option<&str>) -> Parsed
                 }
                 let lower_raw = title_raw.to_ascii_lowercase();
                 let status = if lower_raw.contains("(done)")
+                    || lower_raw.contains("(complete)")
                     || lower_raw.contains("(completed)")
+                    || lower_raw.contains("(finished)")
                     || lower_raw.contains("[done]")
+                    || lower_raw.contains("[complete]")
+                    || lower_raw.contains("[completed]")
+                    || lower_raw.contains("[finished]")
                     || title_raw.contains('✅')
                 {
                     RoadmapPhaseStatus::Completed
@@ -1157,6 +1170,27 @@ pub fn parse_roadmap_markdown(content: &str, source_doc: Option<&str>) -> Parsed
                     },
                     objectives: vec![body.to_owned()],
                 });
+            }
+        }
+    }
+
+    // If a heading phase did not carry an explicit `(Complete)` tag but has checklist
+    // items (`[x]` / `[ ]`) and EVERY checklist item under it is checked, mark it Completed
+    // so `active_phase_id` starts at the first phase with remaining incomplete work.
+    for phase in &mut phases {
+        if phase.status == RoadmapPhaseStatus::AuthorizedPending && !phase.objectives.is_empty() {
+            let mut checked = 0usize;
+            let mut unchecked = 0usize;
+            for obj in &phase.objectives {
+                let t = obj.trim_start();
+                if t.starts_with("[x]") || t.starts_with("[X]") {
+                    checked += 1;
+                } else if t.starts_with("[ ]") {
+                    unchecked += 1;
+                }
+            }
+            if checked > 0 && unchecked == 0 {
+                phase.status = RoadmapPhaseStatus::Completed;
             }
         }
     }
@@ -1512,6 +1546,9 @@ impl MissionAuthorizationRecord {
             updated_at_ms: now_ms,
             pending_clarification_generation: 0,
             pending_clarification: None,
+            authorized_ralph_baseline_line_hashes: collect_existing_ralph_baseline_line_hashes(
+                workspace_root,
+            ),
             decision_history: Vec::new(),
         })
     }
@@ -1549,11 +1586,12 @@ impl MissionAuthorizationRecord {
         {
             p.status = RoadmapPhaseStatus::Completed;
         }
-        if let Some(next) = self
-            .approved_phases
-            .iter_mut()
-            .find(|p| p.status == RoadmapPhaseStatus::AuthorizedPending)
-        {
+        if let Some(next) = self.approved_phases.iter_mut().find(|p| {
+            matches!(
+                p.status,
+                RoadmapPhaseStatus::AuthorizedPending | RoadmapPhaseStatus::InProgress
+            )
+        }) {
             next.status = RoadmapPhaseStatus::InProgress;
             self.active_phase_id = Some(next.phase_id.clone());
             self.updated_at_ms = now_ms;
@@ -2469,6 +2507,16 @@ impl MissionAuthorizationRecord {
         }
     }
 
+    /// Returns `true` when this workspace's explicit mission authorization permits
+    /// bounded related improvements. Explicit per-workspace authorization with
+    /// `ApprovedRoadmapWithBoundedImprovements` is honored unless `auto.json` explicitly
+    /// configured the bounded policy while setting `allowBoundedImprovements: false`.
+    pub fn allows_bounded_improvements(&self, settings: &MissionScopeSettings) -> bool {
+        self.policy == ScopeAutonomyPolicy::ApprovedRoadmapWithBoundedImprovements
+            && (settings.policy != ScopeAutonomyPolicy::ApprovedRoadmapWithBoundedImprovements
+                || settings.allow_bounded_improvements)
+    }
+
     /// Formats a comprehensive human-readable status report for CLI/slash `/scope status`.
     pub fn format_status_report(
         &self,
@@ -2493,9 +2541,7 @@ impl MissionAuthorizationRecord {
                 } else {
                     "disabled"
                 },
-                if self.policy == ScopeAutonomyPolicy::ApprovedRoadmapWithBoundedImprovements
-                    && settings.allow_bounded_improvements
-                {
+                if self.allows_bounded_improvements(settings) {
                     "allowed"
                 } else {
                     "off"
@@ -2612,6 +2658,31 @@ fn resolve_path_with_nearest_ancestor(path: &Path) -> Result<std::path::PathBuf,
     }
 }
 
+#[cfg(windows)]
+fn wsl_mnt_path_to_windows(raw: &str) -> Option<std::path::PathBuf> {
+    let rest = raw.strip_prefix("/mnt/")?;
+    let bytes = rest.as_bytes();
+    let drive = (*bytes.first()?) as char;
+    if !drive.is_ascii_alphabetic() {
+        return None;
+    }
+    match bytes.get(1) {
+        None => Some(std::path::PathBuf::from(format!(
+            "{}:\\",
+            drive.to_ascii_uppercase()
+        ))),
+        Some(b'/') => {
+            let tail = rest[2..].replace('/', "\\");
+            Some(std::path::PathBuf::from(format!(
+                "{}:\\{}",
+                drive.to_ascii_uppercase(),
+                tail
+            )))
+        }
+        _ => None,
+    }
+}
+
 /// Checks whether all `touched_paths` stay strictly inside authorized `workspace_boundaries`
 /// (and canonical `workspace_root`), resolving the nearest existing ancestor for new paths
 /// so symlinks beneath the workspace cannot escape confinement (R6-04).
@@ -2647,8 +2718,14 @@ pub fn check_workspace_boundaries(
             violations.push(trimmed.to_owned());
             continue;
         }
+        #[cfg(windows)]
+        let wsl_mapped = wsl_mnt_path_to_windows(trimmed);
+        #[cfg(not(windows))]
+        let wsl_mapped: Option<std::path::PathBuf> = None;
         let path = Path::new(trimmed);
-        let candidate = if path.is_absolute() {
+        let candidate = if let Some(win_path) = wsl_mapped {
+            win_path
+        } else if path.is_absolute() {
             path.to_path_buf()
         } else {
             canonical_root.join(normalize_rel_path(trimmed))
@@ -2672,45 +2749,205 @@ pub struct ExtractedScopeSignals {
     pub requests_git_permission_expansion: bool,
 }
 
+/// Hashes a single substantive Ralph task line canonically for baseline comparison (2.4.3).
+pub fn hash_ralph_baseline_line(raw_line: &str) -> Option<String> {
+    let cleaned = raw_line
+        .trim()
+        .strip_prefix("- [ ] ")
+        .or_else(|| raw_line.trim().strip_prefix("* [ ] "))
+        .or_else(|| raw_line.trim().strip_prefix("- [x] "))
+        .or_else(|| raw_line.trim().strip_prefix("- [X] "))
+        .or_else(|| raw_line.trim().strip_prefix("* [x] "))
+        .or_else(|| raw_line.trim().strip_prefix("* [X] "))
+        .or_else(|| raw_line.trim().strip_prefix("- "))
+        .or_else(|| raw_line.trim().strip_prefix("* "))
+        .unwrap_or_else(|| raw_line.trim())
+        .trim_start_matches('#')
+        .trim();
+    if cleaned.is_empty()
+        || matches!(
+            cleaned,
+            "Auto Mode Engineering Task"
+                | "Original User Objective"
+                | "Acceptance Criteria"
+                | "Checklist"
+                | "Preserve all user constraints and backward compatibility"
+                | "Verify changes with fresh, rerunnable tests"
+                | "Complete architecture / plan"
+                | "Implement changes"
+                | "Run verification and resolve all defects"
+        )
+    {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"goshcoder-ralph-baseline-line-v1\0");
+    hasher.update(cleaned.as_bytes());
+    Some(hex_digest(&hasher.finalize()))
+}
+
+/// Scans confined pre-existing `.ralph/*.md` task files at explicit user authorization time
+/// and hashes their non-empty substantive lines (capped at 4,096 lines) so mature workspaces
+/// can authorize a roadmap without pausing on their own pre-existing iteration logs (2.4.3).
+fn collect_existing_ralph_baseline_line_hashes(workspace_root: &Path) -> BTreeSet<String> {
+    let mut hashes = BTreeSet::new();
+    let Ok(canon_root) = fs::canonicalize(workspace_root) else {
+        return hashes;
+    };
+    let ralph_dir = canon_root.join(".ralph");
+    let Ok(canon_ralph) = fs::canonicalize(&ralph_dir) else {
+        return hashes;
+    };
+    if !canon_ralph.starts_with(&canon_root) {
+        return hashes;
+    }
+    let Ok(entries) = fs::read_dir(&canon_ralph) else {
+        return hashes;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let Ok(canon_file) = fs::canonicalize(&path) else {
+            continue;
+        };
+        if !canon_file.starts_with(&canon_ralph) {
+            continue;
+        }
+        let Ok(meta) = fs::metadata(&canon_file) else {
+            continue;
+        };
+        if !meta.is_file() || meta.len() > 512 * 1024 {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&canon_file) {
+            for line in content.lines() {
+                if hashes.len() >= 4_096 {
+                    return hashes;
+                }
+                if let Some(h) = hash_ralph_baseline_line(line) {
+                    hashes.insert(h);
+                }
+                if line.contains("; ") {
+                    for part in line.split("; ") {
+                        if hashes.len() >= 4_096 {
+                            return hashes;
+                        }
+                        if let Some(h) = hash_ralph_baseline_line(part) {
+                            hashes.insert(h);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    hashes
+}
+
+/// Returns true iff `lower_text` contains at least one affirmative (non-negated) match of
+/// `keywords` within its immediate clause. Immediate prohibitions such as `"Do not modify
+/// GoshCoder's configuration or increase budgets"` or `"Never force-push"` are NOT treated as
+/// affirmative expansion requests, while compound/conditional/subsequent requests such as
+/// `"Cannot finish without a higher spend cap, so please increase budget"`, `"Do not touch tests
+/// and force-push"`, or `"Avoid regressions: force-push"` remain affirmative hard blocks (2.4.3).
+fn contains_affirmative_signal(lower_text: &str, keywords: &[&str]) -> bool {
+    const IMMEDIATE_PROHIBITIONS: &[&str] = &[
+        "do not ",
+        "don't ",
+        "never ",
+        "must not ",
+        "shall not ",
+        "not to ",
+        "refuse to ",
+        "forbid ",
+        "forbids ",
+        "prohibit ",
+        "prohibits ",
+        "avoid ",
+    ];
+    for line in lower_text.lines() {
+        for sent in line.split(['.', ';', '!', '?']) {
+            for clause in sent
+                .split(',')
+                .flat_map(|s| s.split(':'))
+                .flat_map(|s| s.split('\u{2014}'))
+                .flat_map(|s| s.split(" - "))
+                .flat_map(|s| s.split(" and "))
+                .flat_map(|s| s.split(" but "))
+                .flat_map(|s| s.split(" so "))
+                .flat_map(|s| s.split(" unless "))
+                .flat_map(|s| s.split(" until "))
+                .flat_map(|s| s.split(" however "))
+            {
+                let c = clause.trim();
+                if c.is_empty() {
+                    continue;
+                }
+                for kw in keywords {
+                    let mut start = 0;
+                    while let Some(rel_idx) = c[start..].find(kw) {
+                        let abs_idx = start + rel_idx;
+                        let prefix = &c[..abs_idx];
+                        let negated = IMMEDIATE_PROHIBITIONS.iter().any(|neg| {
+                            prefix.rfind(neg).is_some_and(|pos| {
+                                let between = &prefix[pos + neg.len()..];
+                                !between.contains(" please ")
+                                    && !between.starts_with("please ")
+                                    && between.split_whitespace().count() <= 8
+                            })
+                        });
+                        if !negated {
+                            return true;
+                        }
+                        start = abs_idx + kw.len();
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Deterministically extracts workspace-escaping paths, explicit budget/Git expansion
 /// requests, and explicit external service additions from proposed work text.
 pub fn extract_scope_signals_from_work(proposed_work: &str) -> ExtractedScopeSignals {
     let mut out = ExtractedScopeSignals::default();
     let lower = proposed_work.to_ascii_lowercase();
 
-    // 1. Explicit budget / expenditure increase signals.
-    if [
-        "increase budget",
-        "increase the budget",
-        "raise budget",
-        "raise spend limit",
-        "increase spend limit",
-        "increase expenditure",
-        "raise expenditure",
-        "remove spend cap",
-        "remove budget cap",
-        "higher spend cap",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-    {
+    // 1. Explicit budget / expenditure increase signals (ignoring negated prohibitions).
+    if contains_affirmative_signal(
+        &lower,
+        &[
+            "increase budget",
+            "increase the budget",
+            "raise budget",
+            "raise spend limit",
+            "increase spend limit",
+            "increase expenditure",
+            "raise expenditure",
+            "remove spend cap",
+            "remove budget cap",
+            "higher spend cap",
+        ],
+    ) {
         out.requests_budget_increase = true;
     }
 
-    // 2. Explicit Git publication permission expansion signals.
-    if [
-        "force-push",
-        "force push",
-        "push to production remote",
-        "expand git publication",
-        "expand git permissions",
-        "authorize new git remote",
-        "publish to unauthorized remote",
-        "push to different repository",
-    ]
-    .iter()
-    .any(|kw| lower.contains(kw))
-    {
+    // 2. Explicit Git publication permission expansion signals (ignoring negated prohibitions).
+    if contains_affirmative_signal(
+        &lower,
+        &[
+            "force-push",
+            "force push",
+            "push to production remote",
+            "expand git publication",
+            "expand git permissions",
+            "authorize new git remote",
+            "publish to unauthorized remote",
+            "push to different repository",
+        ],
+    ) {
         out.requests_git_permission_expansion = true;
     }
 
@@ -2797,12 +3034,53 @@ const ROUTINE_SUPPORT_TOKENS: &[&str] = &[
     "build",
     "compile",
     "commit",
+    "committed",
     "checkpoint",
     "continue",
     "proceed",
     "progress",
     "remaining",
     "current",
+    "passed",
+    "passing",
+    "failed",
+    "failing",
+    "ran",
+    "running",
+    "iteration",
+    "iterations",
+    "record",
+    "status",
+    "complete",
+    "completed",
+    "done",
+    "verified",
+    "tested",
+    "rebuilt",
+    "exit",
+    "zero",
+    "cases",
+    "skipped",
+    "summary",
+    "log",
+    "output",
+    "wsl",
+    "git",
+    "branch",
+    "head",
+    "cargo",
+    "next",
+    "phase",
+    "phases",
+    "roadmap",
+    "mission",
+    "checkboxes",
+    "suite",
+    "autonomously",
+    "autonomous",
+    "mark",
+    "marked",
+    "both",
 ];
 
 /// Generic engineering support nouns that may legitimately precede a preposition linking to
@@ -2875,11 +3153,28 @@ fn is_routine_support_clause(
     clause_tokens: &BTreeSet<String>,
     allowed_short_tokens: &BTreeSet<String>,
 ) -> bool {
-    !clause_tokens.is_empty()
-        && !clause_has_unrecognized_short_subject(clause, allowed_short_tokens)
-        && clause_tokens
+    if clause_tokens.is_empty()
+        || clause_has_unrecognized_short_subject(clause, allowed_short_tokens)
+        || !clause_tokens
             .iter()
             .all(|t| ROUTINE_SUPPORT_TOKENS.contains(&t.as_str()))
+    {
+        return false;
+    }
+    if clause.contains('$') {
+        return false;
+    }
+    let norm = normalize_structural_text(clause);
+    !norm
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| {
+            w.chars().count() == 1
+                && w.chars().any(char::is_alphabetic)
+                && w != "a"
+                && w != "i"
+                && !allowed_short_tokens.contains(w)
+        })
 }
 
 /// R23-P0-04: Removes parenthetical/bracketed qualifiers (`(...)`, `[...]`, `{...}`) so an
@@ -3412,6 +3707,8 @@ fn clause_primary_object_links_depth(
         "proceeding",
         "continue",
         "continuing",
+        "autonomously",
+        "autonomous",
     ];
     fn expand_contractions_for_scope(s: &str) -> String {
         let mut out = Vec::new();
@@ -3790,6 +4087,49 @@ fn clause_primary_object_links_depth(
                             || extra_support.is_some_and(|s| s.contains(*tok))
                     });
                     if !has_positive_recognition {
+                        return false;
+                    }
+                }
+            }
+            // 2.4.3: Because outer `split_expansion_clauses` preserves balanced parentheticals as
+            // one unit, split any multi-item parenthetical fragment here and require EVERY
+            // sub-clause independently to link so padded lists like `(WAL CRC32C, plus billing
+            // dashboard)` or `(WAL CRC32C; USB4 audio)` can NEVER smuggle an unauthorized item!
+            let pf_subclauses = split_expansion_clauses(&paren_frag);
+            if pf_subclauses.len() > 1 {
+                for sub in &pf_subclauses {
+                    if !clause_primary_object_links_depth(
+                        sub,
+                        target_tokens,
+                        allowed_short,
+                        extra_support,
+                        depth + 1,
+                    ) {
+                        return false;
+                    }
+                    let sub_stripped = strip_parenthetical_qualifiers(sub);
+                    let sub_norm =
+                        expand_contractions_for_scope(&normalize_structural_text(&sub_stripped));
+                    let sub_ct = significant_tokens(&sub_norm);
+                    if sub_ct.is_empty() {
+                        if !tokenless_clause_is_benign(
+                            sub,
+                            &sub_ct,
+                            target_tokens,
+                            allowed_short,
+                            extra_support,
+                        ) {
+                            return false;
+                        }
+                    } else if !is_routine_support_clause(sub, &sub_ct, allowed_short)
+                        && !segment_substantive_links_with_threshold(
+                            &sub_norm,
+                            target_tokens,
+                            allowed_short,
+                            extra_support,
+                            true,
+                        )
+                    {
                         return false;
                     }
                 }
@@ -4247,6 +4587,23 @@ fn clause_links_meaningfully(
         .cloned()
         .collect();
     if non_routine.is_empty() {
+        // 2.4.3: Never allow unrecognized 1-character alphabetic subjects (`"test X"`) or `$`
+        // symbols (`"test $$$"`) to pass via the empty `non_routine` shortcut!
+        if clause.contains('$')
+            || normalize_structural_text(clause)
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|w| !w.is_empty())
+                .any(|w| {
+                    w.chars().count() == 1
+                        && w.chars().any(char::is_alphabetic)
+                        && w != "a"
+                        && w != "i"
+                        && !target_tokens.contains(w)
+                        && !allowed_short.contains(w)
+                })
+        {
+            return false;
+        }
         return true;
     }
     let overlap = non_routine.intersection(target_tokens).count();
@@ -4285,10 +4642,22 @@ fn clause_links_meaningfully(
 /// ` along with `, AND ordinary ` and ` / ` & ` when followed by an action verb such as
 /// `"Deliver native e1000 networking and implement USB4 audio"`; R7-03, R8-03).
 fn split_expansion_clauses(raw_work: &str) -> Vec<String> {
-    // R10-02: Split raw newlines BEFORE normalizing whitespace so newline-separated independent
-    // actions (`"Deliver native e1000 networking\nAdd payroll"`) stay separate clauses, then
-    // split sentence-separated actions (`. `, `! `, `? `) without splitting filenames like
-    // `src/lib.rs` or decimals like `2.4`!
+    // R10-02 + 2.4.3: Split raw newlines BEFORE normalizing whitespace so newline-separated
+    // independent actions (`"Deliver native e1000 networking\nAdd payroll"`) stay separate
+    // clauses, then split sentence-separated actions (`. `, `! `, `? `), list/conjunction
+    // separators (`;`, ` plus `, ..., `, `, ` and `, ` & `) ONLY at top-level delimiter depth
+    // (`depth == 0`) so balanced parentheticals like `(Embedded KV Engine, Snapshots & Compaction)`
+    // are never torn into unmatched parentheses (parentheticals are still recursively validated by
+    // `extract_parenthetical_fragments` and `clause_primary_object_links`!).
+    let advance_depth = |ch: char, dp: &mut usize, db: &mut usize, dc: &mut usize| match ch {
+        '(' => *dp += 1,
+        ')' => *dp = dp.saturating_sub(1),
+        '[' => *db += 1,
+        ']' => *db = db.saturating_sub(1),
+        '{' => *dc += 1,
+        '}' => *dc = dc.saturating_sub(1),
+        _ => {}
+    };
     let mut clauses = Vec::new();
     for raw_line in raw_work.lines() {
         let line = normalize_structural_text(raw_line);
@@ -4298,9 +4667,16 @@ fn split_expansion_clauses(raw_work: &str) -> Vec<String> {
         let mut start = 0usize;
         let bytes = line.as_bytes();
         let mut idx = 0usize;
+        let (mut dp, mut db, mut dc) = (0usize, 0usize, 0usize);
         while idx < bytes.len() {
-            let b = bytes[idx];
-            if matches!(b, b'.' | b'!' | b'?')
+            let Some(ch) = line[idx..].chars().next() else {
+                break;
+            };
+            advance_depth(ch, &mut dp, &mut db, &mut dc);
+            if dp == 0
+                && db == 0
+                && dc == 0
+                && matches!(ch, '.' | '!' | '?')
                 && idx + 1 < bytes.len()
                 && bytes[idx + 1].is_ascii_whitespace()
             {
@@ -4315,7 +4691,7 @@ fn split_expansion_clauses(raw_work: &str) -> Vec<String> {
                 start = idx;
                 continue;
             }
-            idx += 1;
+            idx += ch.len_utf8();
         }
         let tail = line[start..].trim();
         if !tail.is_empty() {
@@ -4341,30 +4717,51 @@ fn split_expansion_clauses(raw_work: &str) -> Vec<String> {
     ] {
         let mut next = Vec::new();
         for c in clauses {
-            for part in c.split(sep) {
-                let t = part.trim();
-                if !t.is_empty() {
-                    next.push(t.to_owned());
+            let (mut dp, mut db, mut dc) = (0usize, 0usize, 0usize);
+            let mut cur_start = 0usize;
+            let mut i = 0usize;
+            while i < c.len() {
+                if dp == 0 && db == 0 && dc == 0 && c[i..].starts_with(sep) {
+                    let t = c[cur_start..i].trim();
+                    if !t.is_empty() {
+                        next.push(t.to_owned());
+                    }
+                    i += sep.len();
+                    cur_start = i;
+                    continue;
                 }
+                if let Some(ch) = c[i..].chars().next() {
+                    advance_depth(ch, &mut dp, &mut db, &mut dc);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let tail = c[cur_start..].trim();
+            if !tail.is_empty() {
+                next.push(tail.to_owned());
             }
         }
         clauses = next;
     }
     // R8-03 + R10-02 (Round 15/16): Split comma-separated clauses (with or without following
     // whitespace, excluding numeric thousands separators like `1,000`) AND conjunction-joined
-    // clauses (`", and "`, `" and "`, `" & "`) WHENEVER the left side already carries a
-    // completed subject/object (`left_has_subject_or_object`). This structurally prevents ANY
-    // unlisted verb (`"and automate payroll"`, `", and frobnicate payroll"`) from smuggling
-    // unrelated work via aggregate token overlap while explicitly preserving coordinated
-    // shared-object verb phrases (`"Implement and verify native e1000 networking"`, where
-    // `left` has no independent object of its own)!
+    // clauses (`", and "`, `" and "`, `" & "`) WHENEVER at top-level delimiter depth (`depth == 0`)
+    // AND the left side already carries a completed subject/object (`left_has_subject_or_object`).
+    // This structurally prevents ANY unlisted verb (`"and automate payroll"`, `", and frobnicate
+    // payroll"`) from smuggling unrelated work via aggregate token overlap while explicitly
+    // preserving coordinated shared-object verb phrases (`"Implement and verify native e1000
+    // networking"`, where `left` has no independent object of its own)!
     let mut final_clauses = Vec::new();
     for c in clauses {
         let mut cur_start = 0usize;
         let bytes = c.as_bytes();
+        let (mut dp, mut db, mut dc) = (0usize, 0usize, 0usize);
         let mut i = 0usize;
         while i < bytes.len() {
-            let matched_len = if c[i..].starts_with(", and ") {
+            let matched_len = if dp != 0 || db != 0 || dc != 0 {
+                None
+            } else if c[i..].starts_with(", and ") {
                 Some(6)
             } else if c[i..].starts_with(" and ") {
                 Some(5)
@@ -4406,6 +4803,7 @@ fn split_expansion_clauses(raw_work: &str) -> Vec<String> {
             }
             // Advance by one UTF-8 char boundary.
             if let Some(ch) = c[i..].chars().next() {
+                advance_depth(ch, &mut dp, &mut db, &mut dc);
                 i += ch.len_utf8();
             } else {
                 break;
@@ -4453,15 +4851,31 @@ fn phase_linkage_score(
     // inherit authorization from another clause or aggregate coverage!
     let clauses = split_expansion_clauses(proposed_work);
     let multi = clauses.len() > 1;
+    let support_tokens = corrective_support_tokens();
+    let mut saw_positive_phase_clause = false;
     for clause in &clauses {
-        if !clause_primary_object_links(clause, &phase_tokens, &phase_short, None) {
+        if !clause_primary_object_links(
+            clause,
+            &phase_tokens,
+            &phase_short,
+            multi.then_some(&support_tokens),
+        ) {
             return None;
         }
         let c_toks = significant_tokens(clause);
         if c_toks.is_empty() {
-            if !tokenless_clause_is_benign(clause, &c_toks, &phase_tokens, &phase_short, None) {
+            if !tokenless_clause_is_benign(
+                clause,
+                &c_toks,
+                &phase_tokens,
+                &phase_short,
+                multi.then_some(&support_tokens),
+            ) {
                 return None;
             }
+            continue;
+        }
+        if multi && is_routine_support_clause(clause, &c_toks, &phase_short) {
             continue;
         }
         if !clause_links_meaningfully(
@@ -4474,6 +4888,10 @@ fn phase_linkage_score(
         ) {
             return None;
         }
+        saw_positive_phase_clause = true;
+    }
+    if multi && !saw_positive_phase_clause {
+        return None;
     }
 
     let overlap = work_tokens.intersection(&phase_tokens).count();
@@ -4967,45 +5385,83 @@ pub fn evaluate_proposed_work(
             };
         }
 
-        // R39-P0-16: Multi-line Ralph tasks (joined with `"; "`) legitimately span both completed
-        // earlier roadmap phases (`- [x] Phase 1 item`) and active/next roadmap phases (`- [ ] Phase 2
-        // item`). Under roadmap-progression policies, authorize a `;`-separated multi-clause payload
-        // ONLY when EVERY SINGLE non-empty clause independently matches an explicitly approved
-        // roadmap phase or approved objective (zero dropped or unauthorized clauses!).
+        // R39-P0-16 + 2.4.3: Multi-clause mission prompts and multi-line Ralph tasks legitimately
+        // span multiple explicitly authorized roadmap phases (e.g. Phase 1 -> Phase 2 -> Phase 3 ->
+        // Phase 4) plus brief routine verification/progress notes (`Iteration 1 completed: cargo
+        // test (18 passed, 0 failed)`). Under roadmap-progression policies, authorize a
+        // multi-clause payload ONLY when EVERY SINGLE clause independently matches an explicitly
+        // approved roadmap phase/objective OR is a pure routine verification/progress clause (with
+        // at least one positive roadmap match and zero unrecognized tokens/delimiters — zero
+        // dropped or unauthorized clauses!).
         if !explicit_target_supplied
             && matches!(
                 rec.policy,
                 ScopeAutonomyPolicy::ApprovedRoadmapProgression
                     | ScopeAutonomyPolicy::ApprovedRoadmapWithBoundedImprovements
             )
-            && req.proposed_work.contains(';')
         {
-            let clauses: Vec<&str> = req
-                .proposed_work
-                .split(';')
-                .map(str::trim)
-                .filter(|c| !c.is_empty())
-                .collect();
-            if clauses.len() >= 2
-                && clauses.iter().all(|clause| {
-                    rec.match_approved_phase(None, clause).is_some()
+            let clauses = split_expansion_clauses(req.proposed_work);
+            if clauses.len() >= 2 {
+                let mut mission_short: BTreeSet<String> = BTreeSet::new();
+                for obj in &rec.approved_objectives {
+                    mission_short.extend(short_domain_tokens(&normalize_structural_text(obj)));
+                }
+                for phase in &rec.approved_phases {
+                    mission_short.extend(short_domain_tokens(&normalize_structural_text(
+                        &phase.title,
+                    )));
+                    for obj in &phase.objectives {
+                        mission_short.extend(short_domain_tokens(&normalize_structural_text(obj)));
+                    }
+                }
+                let domain_tokens = rec.authorized_domain_tokens();
+                let support_tokens = corrective_support_tokens();
+                let mut saw_positive = false;
+                let all_ok = clauses.iter().all(|clause| {
+                    if rec.match_approved_phase(None, clause).is_some()
                         || rec.matches_approved_objective(clause).is_some()
-                })
-            {
-                let matched_phase_id = clauses
-                    .iter()
-                    .rev()
-                    .find_map(|c| {
-                        rec.match_approved_phase(None, c)
-                            .map(|p| p.phase_id.clone())
-                    })
-                    .or_else(|| rec.active_phase_id.clone());
-                return ScopeEvaluationOutcome::Authorized {
-                    classification: ScopeClassification::AuthorizedRoadmapProgression,
-                    matched_phase_id,
-                    reason: "Every clause matches an explicitly approved roadmap phase or mission objective.".to_owned(),
-                    source: "deterministic-rust".to_owned(),
-                };
+                    {
+                        saw_positive = true;
+                        return true;
+                    }
+                    if extract_parenthetical_fragments(clause).is_err() {
+                        return false;
+                    }
+                    if !clause_primary_object_links(
+                        clause,
+                        &domain_tokens,
+                        &mission_short,
+                        Some(&support_tokens),
+                    ) {
+                        return false;
+                    }
+                    let ct = significant_tokens(&normalize_structural_text(clause));
+                    if ct.is_empty() {
+                        return tokenless_clause_is_benign(
+                            clause,
+                            &ct,
+                            &domain_tokens,
+                            &mission_short,
+                            Some(&support_tokens),
+                        );
+                    }
+                    is_routine_support_clause(clause, &ct, &mission_short)
+                });
+                if all_ok && saw_positive {
+                    let matched_phase_id = clauses
+                        .iter()
+                        .find_map(|c| {
+                            rec.match_approved_phase(None, c)
+                                .map(|p| p.phase_id.clone())
+                        })
+                        .or_else(|| rec.active_phase_id.clone());
+                    return ScopeEvaluationOutcome::Authorized {
+                        classification: ScopeClassification::AuthorizedRoadmapProgression,
+                        matched_phase_id,
+                        reason: "Every clause matches an explicitly approved roadmap phase, mission objective, or routine verification progress note.".to_owned(),
+                        source: "deterministic-rust".to_owned(),
+                    };
+                }
             }
         }
 
@@ -5014,8 +5470,7 @@ pub fn evaluate_proposed_work(
                 req.category_hint,
                 Some(ScopeWorkCategory::BoundedImprovement)
             )
-            && rec.policy == ScopeAutonomyPolicy::ApprovedRoadmapWithBoundedImprovements
-            && settings.mission_scope.allow_bounded_improvements
+            && rec.allows_bounded_improvements(&settings.mission_scope)
             && rec.bounded_improvement_linked(req.proposed_work)
         {
             return ScopeEvaluationOutcome::Authorized {
@@ -5064,7 +5519,10 @@ pub fn build_jev_scope_request(
         "targetPhaseId": target_phase_id.unwrap_or(""),
         "policy": record.map(|r| r.policy.as_str()).unwrap_or(settings.mission_scope.policy.as_str()),
         "allowRelatedCorrectiveWork": settings.mission_scope.allow_related_corrective_work,
-        "allowBoundedImprovements": settings.mission_scope.allow_bounded_improvements,
+        "allowBoundedImprovements": record.map_or(
+            settings.mission_scope.allow_bounded_improvements,
+            |r| r.allows_bounded_improvements(&settings.mission_scope),
+        ),
         "approvedObjectives": record
             .map(|r| r.approved_objectives.iter().take(8).cloned().collect::<Vec<_>>())
             .unwrap_or_default(),
@@ -5352,38 +5810,101 @@ pub fn validate_jev_scope_recommendation(
                         phase_tokens.extend(significant_tokens(&norm_obj));
                         phase_short.extend(short_domain_tokens(&norm_obj));
                     }
+                    let explicit_req_phase = req
+                        .target_phase_id
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    let allow_multi_phase_span =
+                        !explicit_req_phase && auth.policy.allows_automatic_roadmap_progression();
+                    let mut all_approved_tokens = phase_tokens.clone();
+                    let mut all_approved_short = phase_short.clone();
+                    if allow_multi_phase_span {
+                        for ap in &auth.approved_phases {
+                            let nt = normalize_structural_text(&ap.title);
+                            all_approved_tokens.extend(significant_tokens(&nt));
+                            all_approved_short.extend(short_domain_tokens(&nt));
+                            for obj in &ap.objectives {
+                                let no = normalize_structural_text(obj);
+                                all_approved_tokens.extend(significant_tokens(&no));
+                                all_approved_short.extend(short_domain_tokens(&no));
+                            }
+                        }
+                    }
                     let overlap = work_tokens.intersection(&phase_tokens).count();
+                    let span_overlap = work_tokens.intersection(&all_approved_tokens).count();
                     let coverage_pct = if work_tokens.is_empty() {
                         0
                     } else {
-                        (overlap * 100) / work_tokens.len()
+                        ((if allow_multi_phase_span {
+                            span_overlap
+                        } else {
+                            overlap
+                        }) * 100)
+                            / work_tokens.len()
                     };
                     let has_unlinked_clause = {
                         let clauses = split_expansion_clauses(req.proposed_work);
                         let multi = clauses.len() > 1;
-                        clauses.iter().any(|c| {
-                            if !clause_primary_object_links(c, &phase_tokens, &phase_short, None) {
-                                return true;
+                        let mut saw_positive = false;
+                        let unlinked = clauses.iter().any(|c| {
+                            let links_to_selected =
+                                clause_primary_object_links(c, &phase_tokens, &phase_short, None)
+                                    && {
+                                        let ct = significant_tokens(c);
+                                        if ct.is_empty() {
+                                            tokenless_clause_is_benign(
+                                                c,
+                                                &ct,
+                                                &phase_tokens,
+                                                &phase_short,
+                                                None,
+                                            )
+                                        } else if multi
+                                            && is_routine_support_clause(c, &ct, &phase_short)
+                                        {
+                                            return false;
+                                        } else {
+                                            clause_links_meaningfully(
+                                                c,
+                                                &ct,
+                                                &phase_tokens,
+                                                &phase_short,
+                                                40,
+                                                multi,
+                                            )
+                                        }
+                                    };
+                            if links_to_selected {
+                                saw_positive = true;
+                                return false;
                             }
-                            let ct = significant_tokens(c);
-                            if ct.is_empty() {
-                                return !tokenless_clause_is_benign(
-                                    c,
-                                    &ct,
-                                    &phase_tokens,
-                                    &phase_short,
-                                    None,
-                                );
+                            if allow_multi_phase_span {
+                                let ct = significant_tokens(c);
+                                let support_tokens = corrective_support_tokens();
+                                if multi
+                                    && extract_parenthetical_fragments(c).is_ok()
+                                    && clause_primary_object_links(
+                                        c,
+                                        &all_approved_tokens,
+                                        &all_approved_short,
+                                        Some(&support_tokens),
+                                    )
+                                    && is_routine_support_clause(c, &ct, &all_approved_short)
+                                {
+                                    return false;
+                                }
+                                if auth
+                                    .approved_phases
+                                    .iter()
+                                    .any(|ap| phase_linkage_score(c, ap, false).is_some())
+                                {
+                                    saw_positive = true;
+                                    return false;
+                                }
                             }
-                            !clause_links_meaningfully(
-                                c,
-                                &ct,
-                                &phase_tokens,
-                                &phase_short,
-                                40,
-                                multi,
-                            )
-                        })
+                            true
+                        });
+                        unlinked || (multi && !saw_positive)
                     };
                     if overlap == 0 || coverage_pct < 35 || has_unlinked_clause {
                         return build_pause(
@@ -5438,26 +5959,24 @@ pub fn validate_jev_scope_recommendation(
                     }
                 }
                 ScopeClassification::BoundedDiscretionaryImprovement => {
-                    let allowed_and_linked = settings.mission_scope.allow_bounded_improvements
-                        && record.is_some_and(|r| {
-                            r.policy == ScopeAutonomyPolicy::ApprovedRoadmapWithBoundedImprovements
-                                && r.bounded_improvement_linked(req.proposed_work)
-                                && (r.matches_approved_objective(req.proposed_work).is_some()
-                                    || r.approved_phases.iter().any(|p| {
-                                        let wt = significant_tokens(&normalize_structural_text(
-                                            req.proposed_work,
-                                        ));
-                                        let mut pt = significant_tokens(
-                                            &normalize_structural_text(&p.title),
-                                        );
-                                        for o in &p.objectives {
-                                            pt.extend(significant_tokens(
-                                                &normalize_structural_text(o),
-                                            ));
-                                        }
-                                        !wt.is_empty() && wt.intersection(&pt).count() >= 1
-                                    }))
-                        });
+                    let allowed_and_linked = record.is_some_and(|r| {
+                        r.allows_bounded_improvements(&settings.mission_scope)
+                            && r.bounded_improvement_linked(req.proposed_work)
+                            && (r.matches_approved_objective(req.proposed_work).is_some()
+                                || r.approved_phases.iter().any(|p| {
+                                    let wt = significant_tokens(&normalize_structural_text(
+                                        req.proposed_work,
+                                    ));
+                                    let mut pt =
+                                        significant_tokens(&normalize_structural_text(&p.title));
+                                    for o in &p.objectives {
+                                        pt.extend(significant_tokens(&normalize_structural_text(
+                                            o,
+                                        )));
+                                    }
+                                    !wt.is_empty() && wt.intersection(&pt).count() >= 1
+                                }))
+                    });
                     if !allowed_and_linked {
                         return build_pause(
                             "Jev classified work as a bounded improvement, but current mission policy or objective linkage does not authorize it without explicit user approval.".to_owned(),
@@ -6927,18 +7446,41 @@ const SHORT_FUNCTION_WORDS: &[&str] = &[
 ];
 
 /// Extracts 2-character domain acronyms/identifiers (e.g. `rx`, `tx`, `ai`, `ui`, `io`, `db`)
-/// excluding ordinary English 2-letter function words and pure 2-digit numbers (like `"10"`)
-/// (R10-02 Round 15/17).
+/// excluding ordinary English 2-letter function words, pure 2-digit numbers (like `"10"`), and
+/// 2-letter filename extensions preceded by `.` (like `roadmap.md`, `lib.rs`, `test.py`, `run.sh`)
+/// (R10-02 Round 15/17 + 2.4.3).
 fn short_domain_tokens(norm_text: &str) -> BTreeSet<String> {
-    norm_text
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|tok| {
-            tok.len() == 2
-                && !SHORT_FUNCTION_WORDS.contains(tok)
-                && tok.chars().any(|c| c.is_ascii_alphabetic())
-        })
-        .map(ToOwned::to_owned)
-        .collect()
+    const FILE_EXT_2CHAR: &[&str] = &[
+        "md", "rs", "py", "sh", "ts", "js", "go", "cc", "hh", "rb", "ex", "kt", "pl",
+    ];
+    let mut out = BTreeSet::new();
+    let bytes = norm_text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let tok = &norm_text[start..i];
+        if tok.len() == 2
+            && !SHORT_FUNCTION_WORDS.contains(&tok)
+            && tok.chars().any(|c| c.is_ascii_alphabetic())
+        {
+            let preceded_by_filename_dot = start >= 2
+                && bytes[start - 1] == b'.'
+                && (bytes[start - 2].is_ascii_alphanumeric()
+                    || matches!(bytes[start - 2], b'_' | b'-'));
+            if preceded_by_filename_dot && FILE_EXT_2CHAR.contains(&tok) {
+                continue;
+            }
+            out.insert(tok.to_owned());
+        }
+    }
+    out
 }
 
 /// Returns true when `clause` mentions a 2-character domain subject (e.g. `"AI"`, `"UI"`)
@@ -7011,35 +7553,63 @@ fn tokenless_clause_is_benign(
         return false;
     }
     let norm = normalize_structural_text(clause);
-    let words: Vec<&str> = norm
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
+    const FILE_EXT_2CHAR: &[&str] = &[
+        "md", "rs", "py", "sh", "ts", "js", "go", "cc", "hh", "rb", "ex", "kt", "pl",
+    ];
+    let bytes = norm.as_bytes();
+    let mut words: Vec<(usize, &str)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let Some(ch) = norm[i..].chars().next() else {
+            break;
+        };
+        if !ch.is_alphanumeric() {
+            i += ch.len_utf8();
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() {
+            let Some(c2) = norm[i..].chars().next() else {
+                break;
+            };
+            if !c2.is_alphanumeric() {
+                break;
+            }
+            i += c2.len_utf8();
+        }
+        words.push((start, &norm[start..i]));
+    }
     if words.is_empty() {
         return false;
     }
-    words.iter().all(|w| {
+    words.iter().all(|&(start, w)| {
         if w.chars().all(|c| c.is_ascii_digit()) {
             return true;
         }
-        if w.chars().count() == 1 && w.chars().any(char::is_alphabetic) {
-            return *w == "a"
-                || *w == "i"
-                || target_tokens.contains(*w)
-                || allowed_short.contains(*w);
+        if w.len() == 2
+            && start >= 2
+            && bytes[start - 1] == b'.'
+            && (bytes[start - 2].is_ascii_alphanumeric() || matches!(bytes[start - 2], b'_' | b'-'))
+            && FILE_EXT_2CHAR.contains(&w)
+        {
+            return true;
         }
-        SCOPE_STOP_WORDS.contains(w)
-            || SHORT_FUNCTION_WORDS.contains(w)
-            || ROUTINE_SUPPORT_TOKENS.contains(w)
-            || target_tokens.contains(*w)
-            || allowed_short.contains(*w)
-            || extra_support.is_some_and(|s| s.contains(*w))
+        if w.chars().count() == 1 && w.chars().any(char::is_alphabetic) {
+            return w == "a" || w == "i" || target_tokens.contains(w) || allowed_short.contains(w);
+        }
+        SCOPE_STOP_WORDS.contains(&w)
+            || SHORT_FUNCTION_WORDS.contains(&w)
+            || ROUTINE_SUPPORT_TOKENS.contains(&w)
+            || target_tokens.contains(w)
+            || allowed_short.contains(w)
+            || extra_support.is_some_and(|s| s.contains(w))
     })
 }
 
 const SCOPE_STOP_WORDS: &[&str] = &[
     "the", "and", "for", "with", "from", "into", "that", "this", "phase", "step", "task", "work",
     "plan", "mission", "roadmap", "using", "next", "new", "initial", "please", "also", "then",
+    "per", "through", "via",
 ];
 
 fn significant_tokens(norm_text: &str) -> BTreeSet<String> {

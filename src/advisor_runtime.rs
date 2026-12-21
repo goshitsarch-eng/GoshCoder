@@ -1007,6 +1007,10 @@ struct State {
     /// by `AutoRuntime` so every advisor and arbitrator sees persistent mission scope
     /// across rotations, audits, hardening, failover, and restarts (2.4.0).
     mission_scope_brief: Option<String>,
+    /// Authoritative concise parent mission objective synced from `AutoRuntime` so
+    /// consultations inside internal continuation / rotated sessions never degrade to
+    /// `"The user's request in this session."` (2.4.3).
+    authoritative_objective: Option<String>,
     /// Optional workspace boundary guard enforced before file-mutating tool execution (R6-04).
     mission_boundary_guard: Option<MissionBoundaryGuard>,
     /// R10-04: Originating session log identifier restored into this advisor state.
@@ -1276,6 +1280,28 @@ thread_local! {
 pub struct AdvisorRuntime {
     core: Arc<Core>,
     subscription: Option<agent::Subscription>,
+    /// True only for the session-owning runtime; false for borrowed views upgraded from
+    /// [`WeakAdvisorHandle`] so dropping a borrowed view never tears down live session hooks,
+    /// budget gates, or mission boundary guards (2.4.3).
+    owns_lifecycle: bool,
+}
+
+/// Weak handle to an [`AdvisorRuntime`]'s shared core that avoids reference cycles
+/// in cross-runtime callbacks (e.g., Ralph blocked-triage hooks) (2.4.3).
+#[derive(Clone)]
+pub struct WeakAdvisorHandle {
+    core: std::sync::Weak<Core>,
+}
+
+impl WeakAdvisorHandle {
+    /// Upgrades to a borrowed, subscription-free [`AdvisorRuntime`] view if the session is still alive.
+    pub fn upgrade(&self) -> Option<AdvisorRuntime> {
+        self.core.upgrade().map(|core| AdvisorRuntime {
+            core,
+            subscription: None,
+            owns_lifecycle: false,
+        })
+    }
 }
 
 /// R35-P0-04 + R37-P0-06: Thread-local nestable RAII guard deferring synchronous Advisor
@@ -1322,6 +1348,9 @@ impl Drop for AdvisorPromptDeferGuard {
 
 impl Drop for AdvisorRuntime {
     fn drop(&mut self) {
+        if !self.owns_lifecycle {
+            return;
+        }
         self.subscription.take();
         self.core.cancel_active();
         // R25-P1-13 + R27-P2-04: Extract callbacks/hooks under lock and drop them strictly OUTSIDE mutexes!
@@ -1636,6 +1665,7 @@ impl AdvisorRuntime {
                     verified_implementation_digest: None,
                     active_review_evidence: None,
                     mission_scope_brief: None,
+                    authoritative_objective: None,
                     mission_boundary_guard: None,
                     accounting_log_id: String::new(),
                     session_generation: 0,
@@ -1672,6 +1702,7 @@ impl AdvisorRuntime {
                 before_prompt_publish_hook: Mutex::new(None),
             }),
             subscription: None,
+            owns_lifecycle: true,
         }
     }
 
@@ -1701,11 +1732,26 @@ impl AdvisorRuntime {
 
     /// Synchronizes the current Auto Mode [`LifecyclePhase`] so mandatory audit
     /// and hardening review pathways remain coordinated without double-consulting.
+    /// When returning from Audit/Hardening to Implementation, refreshes request
+    /// anchoring from `authoritative_objective` so stale hardening continuation
+    /// prompts never poison post-hardening advisor reviews (2.4.3).
     pub fn set_phase_context(&self, phase: crate::auto_lifecycle::LifecyclePhase) {
         let mut state = lock(&self.core.state);
-        if state.lifecycle_phase != phase {
+        let prev = state.lifecycle_phase;
+        if prev != phase {
             if phase == crate::auto_lifecycle::LifecyclePhase::Hardening {
                 state.last_hardening_proceed_id = None;
+                if prev.is_audit() {
+                    state.tracker.reset_checks_for_hardening_entry();
+                }
+            }
+            if phase == crate::auto_lifecycle::LifecyclePhase::Implementation
+                && (prev.is_audit() || prev == crate::auto_lifecycle::LifecyclePhase::Hardening)
+            {
+                state.digest.requests.clear();
+                if let Some(obj) = state.authoritative_objective.clone() {
+                    state.digest.request(&obj);
+                }
             }
             state.lifecycle_phase = phase;
         }
@@ -2997,10 +3043,36 @@ impl AdvisorRuntime {
         })
     }
 
+    /// Returns a weak handle to this advisor runtime's shared state without extending
+    /// its lifetime or creating cross-runtime ownership cycles (2.4.3).
+    pub fn weak_handle(&self) -> WeakAdvisorHandle {
+        WeakAdvisorHandle {
+            core: Arc::downgrade(&self.core),
+        }
+    }
+
     /// Updates the authoritative mission scope brief injected into advisor and arbitrator
     /// consultations (2.4.0).
     pub fn set_mission_scope_brief(&self, brief: Option<String>) {
         lock(&self.core.state).mission_scope_brief = brief.filter(|s| !s.trim().is_empty());
+    }
+
+    /// Updates the authoritative parent mission objective used whenever session digest
+    /// requests are absent (e.g., rotated or internal-continuation sessions) (2.4.3).
+    pub fn set_authoritative_objective(&self, objective: Option<String>) {
+        lock(&self.core.state).authoritative_objective = objective.filter(|s| !s.trim().is_empty());
+    }
+
+    /// Returns a thread-safe callback that updates `authoritative_objective` on this
+    /// `AdvisorRuntime` (using a weak reference to break ownership cycles).
+    pub fn authoritative_objective_sync_handle(&self) -> Arc<dyn Fn(Option<String>) + Send + Sync> {
+        let weak_core = Arc::downgrade(&self.core);
+        Arc::new(move |objective| {
+            if let Some(core) = weak_core.upgrade() {
+                lock(&core.state).authoritative_objective =
+                    objective.filter(|s| !s.trim().is_empty());
+            }
+        })
     }
 
     /// Returns a thread-safe callback that updates `mission_scope_brief` on this
@@ -4080,11 +4152,31 @@ impl AdvisorRuntime {
                 )
             })
             .collect();
+        let resolved_non_blocking_lines: Vec<String> = state
+            .audit_findings
+            .iter()
+            .filter(|f| !f.blocking && f.resolved)
+            .take(10)
+            .map(|f| {
+                format!(
+                    "- [{}] ({}, non-blocking, resolved=true) {}: {}",
+                    f.finding_id, f.severity, f.summary, f.evidence
+                )
+            })
+            .collect();
+        let non_blocking_section = if resolved_non_blocking_lines.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nAlso resolved non-blocking findings:\n{}",
+                resolved_non_blocking_lines.join("\n")
+            )
+        };
         let excerpt: String = latest_narrative.trim().chars().take(4_000).collect();
         let proposed = format!(
             "Hardening resolution summary for audit `{audit_id}` (cycle #{}):\n\
              Open blocking findings: {}\n\
-             Resolved blocking findings:\n{}\n\n\
+             Resolved blocking findings:\n{}{non_blocking_section}\n\n\
              Latest executor summary:\n{excerpt}",
             state.hardening_cycles_in_task.max(1),
             state.open_blocking_findings_count(),
@@ -4177,7 +4269,7 @@ impl AdvisorRuntime {
                             AuditAdvisorReviewOutcome::Revise {
                                 consultation_id: consulted.record.id,
                                 prompt: format!(
-                                    "Advisor gate: Hardening review (#{}) arbitrated with required corrective work:\n{summary}\n\nComplete the required fixes/verification and call `{}`.",
+                                    "Advisor gate: Hardening review (#{}) arbitrated with required corrective work:\n{summary}\n\nComplete the required fixes/verification and submit updated resolution via `{}` (or a fenced `goshcoder-hardening-resolution-v1` JSON block if that tool is not exposed).",
                                     consulted.record.id,
                                     crate::auto_lifecycle::HARDENING_RESOLUTION_TOOL_NAME
                                 ),
@@ -4249,7 +4341,7 @@ impl AdvisorRuntime {
                              === Complete Actionable Advisor Feedback (#{}) ===\n\
                              {}\n\
                              === End Advisor Feedback (#{}) ===\n\n\
-                             Address EVERY actionable item above, re-run verification checks, and record updated resolution via `{}`.",
+                             Address EVERY actionable item above, re-run verification checks, and record updated resolution via `{}` (or a fenced `goshcoder-hardening-resolution-v1` JSON block if that tool is not exposed).",
                             consulted.record.id,
                             consulted.record.target,
                             consulted.record.id,
@@ -6741,10 +6833,22 @@ impl Core {
     ) -> Settled {
         let (objective, phase) = {
             let st = lock(&self.state);
-            (
-                st.digest.requests.first().cloned().unwrap_or_default(),
-                st.lifecycle_phase,
-            )
+            let req_obj = st
+                .digest
+                .requests
+                .first()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    st.authoritative_objective
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default()
+                .to_owned();
+            (req_obj, st.lifecycle_phase)
         };
         let review = category == "final_verification";
         let hardening_note = if phase == crate::auto_lifecycle::LifecyclePhase::Hardening {
@@ -7049,12 +7153,23 @@ impl Core {
             }
             Decision::Block { .. } => {}
         }
-        let objective = lock(&self.state)
-            .digest
-            .requests
-            .first()
-            .cloned()
-            .unwrap_or_default();
+        let objective = {
+            let st = lock(&self.state);
+            st.digest
+                .requests
+                .first()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    st.authoritative_objective
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_default()
+                .to_owned()
+        };
         // The plan itself is read from its file for the brief. Naming its
         // text here makes a revised plan a new decision, not a repeat.
         let revision = std::fs::read_to_string(self.cwd.join(path))
@@ -7781,8 +7896,17 @@ impl Core {
                 });
             }
             let responses = &state.responses;
+            let effective_requests = if state.digest.requests.is_empty() {
+                state
+                    .authoritative_objective
+                    .clone()
+                    .into_iter()
+                    .collect::<Vec<_>>()
+            } else {
+                state.digest.requests.clone()
+            };
             let seed = SessionContext {
-                user_requests: state.digest.requests.clone(),
+                user_requests: effective_requests,
                 project_instructions: state.instructions.clone(),
                 activity: state.digest.activity.clone(),
                 conversation: state.digest.notes.clone(),

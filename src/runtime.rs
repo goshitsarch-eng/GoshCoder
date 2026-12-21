@@ -409,10 +409,10 @@ impl PreparedSession {
     /// Synchronizes advisor settings/tools, Auto Mode audit/hardening tools, and
     /// extensions after any Auto Mode profile or lifecycle phase transition.
     pub fn sync_auto_runtime(&self) {
-        self.advisor
-            .set_phase_context(self.auto.state_snapshot().phase);
         self.auto.sync_advisor_review_evidence(&self.advisor);
         self.auto.sync_advisor_mission_scope(&self.advisor);
+        self.advisor
+            .set_phase_context(self.auto.state_snapshot().phase);
         self.sync_advisor();
         self.sync_auto_tools();
         let _ = self.sync_extensions();
@@ -2051,6 +2051,7 @@ pub fn prepare_session_with_advisor(
     }
     auto.sync_advisor_review_evidence(&advisor);
     auto.set_advisor_mission_scope_sync(advisor.mission_scope_sync_handle());
+    auto.set_advisor_objective_sync(advisor.authoritative_objective_sync_handle());
     auto.sync_advisor_mission_scope(&advisor);
     // R23-P2-01: Strict read-only status sessions MUST NOT create journal directories or lock files!
     if !config.auto_read_only {
@@ -2111,6 +2112,21 @@ pub fn prepare_session_with_advisor(
             let cancel = crate::agent::CancellationToken::default();
             auto_dispatch
                 .authorize_final_ralph_dispatch_with_provenance(payload, auto_owned, &cancel)
+        })));
+        // 2.4.3: Append authoritative parent-mission, lifecycle restoration, delegated
+        // engineering authority, and Git policy context after every Ralph iteration footer.
+        let auto_ctx = auto.clone();
+        ralph_rt.set_prompt_context_provider(Some(Arc::new(move || {
+            auto_ctx.format_authoritative_mission_context_block()
+        })));
+        // 2.4.3: Intelligently triage `<promise>BLOCKED</promise>` before Full Auto suspends
+        // an active Ralph loop, distinguishing routine/authorized decisions from genuine
+        // human authorization boundaries.
+        let auto_blk = auto.clone();
+        let adv_weak = advisor.weak_handle();
+        ralph_rt.set_blocked_handler(Some(Arc::new(move |loop_state, assistant| {
+            let adv_view = adv_weak.upgrade();
+            auto_blk.handle_executor_ralph_blocked(loop_state, assistant, adv_view.as_ref())
         })));
     }
     if let Some(ref dispute) = auto.state_snapshot().pending_arbitration_dispute {
@@ -2218,13 +2234,29 @@ pub fn prepare_session_with_advisor(
                             None,
                         );
                     }
-                    // B01: Validate previously agent-owned paths BEFORE a subsequent
+                    // B01 + 2.4.3: Validate previously agent-owned paths BEFORE a subsequent
                     // editing tool executes so intervening human edits are permanently
-                    // detected and marked ambiguous!
+                    // detected and marked ambiguous. For external coding agents (muse-code,
+                    // claude-code, codex-cli) whose `ToolExecutionStart` JSON events arrive
+                    // asynchronously concurrently with or after the external agent writes to
+                    // disk, validate against the synchronous `AgentStart` pre-turn snapshot
+                    // instead of hashing the mid-write disk file against HEAD.
                     if auto_ref.settings().git.mode != crate::git_auto::GitAutomationMode::Manual {
-                        let cancel = agent_ref.run_cancellation();
-                        for p in extract_git_edit_paths(&event.tool_name, &event.arguments) {
-                            auto_ref.validate_git_pre_edit_cancellable(Path::new(&p), Some(&cancel));
+                        let (model, _, _, _) = agent_ref.model_and_streaming_meta();
+                        let is_external_agent = crate::agents::is_agent_provider(&model.provider);
+                        if is_external_agent {
+                            let before = git_turn_before
+                                .lock()
+                                .map(|g| g.clone())
+                                .unwrap_or_default();
+                            for p in extract_git_edit_paths(&event.tool_name, &event.arguments) {
+                                auto_ref.validate_git_pre_edit_external_turn(Path::new(&p), &before);
+                            }
+                        } else {
+                            let cancel = agent_ref.run_cancellation();
+                            for p in extract_git_edit_paths(&event.tool_name, &event.arguments) {
+                                auto_ref.validate_git_pre_edit_cancellable(Path::new(&p), Some(&cancel));
+                            }
                         }
                     }
                 }
@@ -2706,6 +2738,8 @@ impl Drop for PreparedSession {
         self.advisor.set_arbitrator_attempt_budget_gate(None);
         if let Some(ref ralph_rt) = self.ralph {
             ralph_rt.set_dispatch_guard(None);
+            ralph_rt.set_prompt_context_provider(None);
+            ralph_rt.set_blocked_handler(None);
         }
         self.auto.clear_live_snapshot();
         if let Some(desktop) = self.desktop.take() {

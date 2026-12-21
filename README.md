@@ -17,7 +17,7 @@ The second option keeps subscription credentials inside each vendor's own comman
 
 Optional features include an independent Advisor, a read-only Arbitrator for unresolved disagreements, two-stage audits, Ralph iteration loops, and Auto Mode. Auto Mode uses TypeSafe Jev for structured recommendations while Rust policy code enforces lifecycle, permission, budget, and billing constraints. The default operating mode is Manual, so these features do not act unless you enable them.
 
-Version 2.4.1 is the current release. See the [known limitations](docs/limitations/index.md) for behavior that is partial, unverified, or unsupported, and the [evidence index](docs/evidence/index.md) for the scope of recorded verification.
+Version 2.4.3 is the current release. See the [known limitations](docs/limitations/index.md) for behavior that is partial, unverified, or unsupported, and the [evidence index](docs/evidence/index.md) for the scope of recorded verification.
 
 ## Supported platforms
 
@@ -172,7 +172,7 @@ GoshCoder 2.4.x uses `auto.json` schema version 2. Existing version 1 configurat
 
 - Subscription-backed use requires the corresponding vendor CLI to be installed and signed in. GoshCoder cannot verify every third-party CLI version or every vendor's terms for external automation.
 - Provider and model availability depends on your account, region, gateway, and the installed agent version. A catalog entry does not prove that a model is available to you.
-- Screenshots in the handbook and this repository are release artifacts. They have not been recaptured for 2.4.1, so they document the 2.4.0 interface rather than a freshly verified 2.4.1 session.
+- Screenshots in the handbook and this repository are release artifacts. They have not been recaptured for 2.4.3, so they document the 2.4.0 interface rather than a freshly verified 2.4.3 session.
 - Auto Mode classification quality depends on the configured decision provider and rubric. Deterministic tests cover policy enforcement, not live model accuracy. Evaluate your own rubric before unattended use.
 - The documentation evidence records distinguish repository tests and historical release acceptance from production behavior. Passing tests do not establish security, reliability, accessibility, or production readiness.
 

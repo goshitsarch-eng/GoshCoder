@@ -4481,8 +4481,74 @@ pub fn format_status(session: &PreparedSession) -> String {
             "Audit recovery warning: {warn} (run `/auto audit recover` or `/auto audit submit <file.json>`)"
         ));
     }
+    if let Some(ref parent) = ov.parent_mission_summary {
+        lines.push(format!("Parent mission: {parent}"));
+    }
+    if let Some(ref temp) = ov.temporary_objective {
+        lines.push(format!(
+            "Active temporary objective: {} ({})",
+            temp.title,
+            temp.kind.title()
+        ));
+    } else if let Some(ref closed) = ov.last_completed_temporary_objective {
+        lines.push(format!(
+            "Active temporary objective: none (restored to parent mission; last completed: {} — {})",
+            closed.title, closed.outcome_summary
+        ));
+    }
+    if let Some(ref ms) = ov.mission_scope {
+        let phase_suffix = ms
+            .active_phase_id
+            .as_deref()
+            .and_then(|aid| ms.approved_phases.iter().find(|p| p.phase_id == aid))
+            .map(|p| format!(" · active phase: {} ({})", p.title, p.phase_id))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Mission scope: AUTHORIZED — {}{phase_suffix}",
+            ms.compact_sidebar_badge()
+        ));
+    } else {
+        lines.push(format!(
+            "Mission scope: NOT AUTHORIZED (unconfigured default policy: {}; run `goshcoder scope authorize --roadmap ROADMAP.md`)",
+            ov.settings.mission_scope.policy.as_str()
+        ));
+    }
+    lines.push(format!(
+        "Git automation: {} (checkpoint={} · published={})",
+        ov.settings.git.mode.as_str(),
+        ov.git_state
+            .last_checkpoint
+            .as_ref()
+            .map(|c| c.short_sha.as_str())
+            .unwrap_or("none"),
+        ov.git_state
+            .last_published
+            .as_ref()
+            .map(|p| p.short_sha.as_str())
+            .unwrap_or("none")
+    ));
+    for warn in &ov.limit_warnings {
+        lines.push(format!("LIMIT WARNING: {warn}"));
+    }
     if let Some(ref reason) = ov.pause_reason {
         lines.push(format!("Pause reason: {reason}"));
+    }
+    if let Some(ref diag) = ov.pause_diagnosis {
+        lines.push(format!(
+            "Pause diagnosis: [{}] human_intervention_required={} | reason: {}",
+            diag.category.title(),
+            diag.human_intervention_required,
+            diag.reason
+        ));
+        if !diag.authority_checked.is_empty() {
+            lines.push(format!(
+                "  Authority checked: {} (advisor/arbitrator attempted: {})",
+                diag.authority_checked, diag.advisor_or_arbitrator_attempted
+            ));
+        }
+        if !diag.next_action.is_empty() {
+            lines.push(format!("  Next action: {}", diag.next_action));
+        }
     }
     if let Some(ref last) = ov.last_decision {
         let conf_str = last.format_confidence();
@@ -4766,6 +4832,33 @@ pub fn format_external_status(
         if let Some(ref reason) = snap.pause_reason {
             lines.push(format!("Pause reason: {reason}"));
         }
+        if let Some(ref diag) = snap.pause_diagnosis {
+            lines.push(format!(
+                "Pause diagnosis: [{}] human_intervention_required={} | reason: {}",
+                diag.category.title(),
+                diag.human_intervention_required,
+                diag.reason
+            ));
+            if !diag.authority_checked.is_empty() {
+                lines.push(format!(
+                    "  Authority checked: {} (advisor/arbitrator attempted: {})",
+                    diag.authority_checked, diag.advisor_or_arbitrator_attempted
+                ));
+            }
+            if !diag.next_action.is_empty() {
+                lines.push(format!("  Next action: {}", diag.next_action));
+            }
+        }
+        if let Some(ref parent) = snap.parent_mission_summary {
+            lines.push(format!("Parent mission: {parent}"));
+        }
+        if let Some(ref temp) = snap.temporary_objective_summary {
+            lines.push(format!("Active temporary objective: {temp}"));
+        } else if let Some(ref closed) = snap.last_completed_temporary_objective_summary {
+            lines.push(format!(
+                "Active temporary objective: none (restored to parent mission; last completed: {closed})"
+            ));
+        }
         if let Some(ref af) = snap.active_failover {
             let status_word = if af.awaiting_user_approval {
                 "AWAITING APPROVAL"
@@ -4781,10 +4874,6 @@ pub fn format_external_status(
                 af.reason
             ));
         }
-        if !snap.git_mode.is_empty() && snap.git_mode != "manual"
-            || snap.git_last_checkpoint.is_some()
-            || snap.git_pending_publication.is_some()
-            || snap.git_last_failure.is_some()
         {
             let cp = snap.git_last_checkpoint.as_deref().unwrap_or("none");
             let pub_c = snap.git_last_published.as_deref().unwrap_or("none");
@@ -4819,7 +4908,20 @@ pub fn format_external_status(
                 .as_deref()
                 .map(|p| format!(" · active phase: {p}"))
                 .unwrap_or_default();
-            lines.push(format!("Mission scope: {ms_sum}{phase_suffix}"));
+            lines.push(format!(
+                "Mission scope: AUTHORIZED — {ms_sum}{phase_suffix}"
+            ));
+        } else {
+            let def_pol = snap
+                .mission_scope_policy
+                .as_deref()
+                .unwrap_or("approved-roadmap-progression");
+            lines.push(format!(
+                "Mission scope: NOT AUTHORIZED (unconfigured default policy: {def_pol}; run `goshcoder scope authorize --roadmap ROADMAP.md`)"
+            ));
+        }
+        for warn in &snap.limit_warnings {
+            lines.push(format!("LIMIT WARNING: {warn}"));
         }
         if let Some(ref pend_scope) = snap.pending_scope_clarification {
             lines.push(format!(
@@ -5107,8 +5209,74 @@ pub fn format_external_status(
             "Audit recovery warning: {warn} (run `/auto audit recover` or `/auto audit submit <file.json>`)"
         ));
     }
+    if let Some(ref parent) = ov.parent_mission_summary {
+        lines.push(format!("Parent mission: {parent}"));
+    }
+    if let Some(ref temp) = ov.temporary_objective {
+        lines.push(format!(
+            "Active temporary objective: {} ({})",
+            temp.title,
+            temp.kind.title()
+        ));
+    } else if let Some(ref closed) = ov.last_completed_temporary_objective {
+        lines.push(format!(
+            "Active temporary objective: none (restored to parent mission; last completed: {} — {})",
+            closed.title, closed.outcome_summary
+        ));
+    }
+    if let Some(ref ms) = ov.mission_scope {
+        let phase_suffix = ms
+            .active_phase_id
+            .as_deref()
+            .and_then(|aid| ms.approved_phases.iter().find(|p| p.phase_id == aid))
+            .map(|p| format!(" · active phase: {} ({})", p.title, p.phase_id))
+            .unwrap_or_default();
+        lines.push(format!(
+            "Mission scope: AUTHORIZED — {}{phase_suffix}",
+            ms.compact_sidebar_badge()
+        ));
+    } else {
+        lines.push(format!(
+            "Mission scope: NOT AUTHORIZED (unconfigured default policy: {}; run `goshcoder scope authorize --roadmap ROADMAP.md`)",
+            ov.settings.mission_scope.policy.as_str()
+        ));
+    }
+    lines.push(format!(
+        "Git automation: {} (checkpoint={} · published={})",
+        ov.settings.git.mode.as_str(),
+        ov.git_state
+            .last_checkpoint
+            .as_ref()
+            .map(|c| c.short_sha.as_str())
+            .unwrap_or("none"),
+        ov.git_state
+            .last_published
+            .as_ref()
+            .map(|p| p.short_sha.as_str())
+            .unwrap_or("none")
+    ));
+    for warn in &ov.limit_warnings {
+        lines.push(format!("LIMIT WARNING: {warn}"));
+    }
     if let Some(ref reason) = ov.pause_reason {
         lines.push(format!("Pause reason: {reason}"));
+    }
+    if let Some(ref diag) = ov.pause_diagnosis {
+        lines.push(format!(
+            "Pause diagnosis: [{}] human_intervention_required={} | reason: {}",
+            diag.category.title(),
+            diag.human_intervention_required,
+            diag.reason
+        ));
+        if !diag.authority_checked.is_empty() {
+            lines.push(format!(
+                "  Authority checked: {} (advisor/arbitrator attempted: {})",
+                diag.authority_checked, diag.advisor_or_arbitrator_attempted
+            ));
+        }
+        if !diag.next_action.is_empty() {
+            lines.push(format!("  Next action: {}", diag.next_action));
+        }
     }
     if let Some(ref last) = ov.last_decision {
         lines.push(format!(
@@ -5499,6 +5667,11 @@ mod tests {
             provider_availability: crate::failover::ProviderAvailabilityTracker::default(),
             pending_config_activation: None,
             mission_scope: None,
+            parent_mission_summary: None,
+            temporary_objective: None,
+            last_completed_temporary_objective: None,
+            pause_diagnosis: None,
+            limit_warnings: Vec::new(),
         };
         assert!(
             sidebar_lines(&ov).is_empty(),

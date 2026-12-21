@@ -608,6 +608,9 @@ impl GitProvenanceTracker {
         let Some(rel) = relative_git_path(repo_root, path) else {
             return;
         };
+        if is_internal_ralph_rel_path(&rel) {
+            return;
+        }
         let current_fp = file_fingerprint(repo_root, Some(repo_root), &rel);
         if self.agent_owned_paths.contains(&rel) {
             let matches_last_agent = self
@@ -717,6 +720,53 @@ impl GitProvenanceTracker {
         }
     }
 
+    /// Validates pre-edit provenance for an **external coding agent** (`muse-code`, `claude-code`,
+    /// `codex-cli`, etc.) whose `ToolExecutionStart` JSON events arrive asynchronously over stdio
+    /// concurrently with or after the external agent writes to disk (2.4.3).
+    ///
+    /// Uses the synchronous `AgentStart` pre-turn snapshot (`turn_before`) captured strictly BEFORE
+    /// the external agent began its turn:
+    /// - Untracked internal `.ralph/*` loop state is ignored (never staged, never blocks commits).
+    /// - Any path dirty in `baseline_dirty` or `turn_before` (pre-existing human edit) is STILL
+    ///   permanently marked ambiguous.
+    /// - Any previously agent-owned path whose pre-turn fingerprint diverged from its last recorded
+    ///   agent fingerprint (intervening human edit between turns) is STILL permanently marked
+    ///   ambiguous.
+    /// - Paths verified clean at `AgentStart` are NOT falsely flagged ambiguous solely because the
+    ///   external agent wrote them before its stdio `ToolExecutionStart` event was parsed.
+    pub fn validate_pre_edit_external_turn(
+        &mut self,
+        repo_root: &Path,
+        path: &Path,
+        turn_before: &BTreeMap<String, String>,
+    ) {
+        let Some(rel) = relative_git_path(repo_root, path) else {
+            return;
+        };
+        if is_internal_ralph_rel_path(&rel) {
+            return;
+        }
+        if self.baseline_dirty.contains_key(&rel) {
+            self.ambiguous_paths.insert(rel);
+            return;
+        }
+        if self.agent_owned_paths.contains(&rel) {
+            if let Some(before_fp) = turn_before.get(&rel)
+                && self
+                    .agent_expected_fingerprints
+                    .get(&rel)
+                    .is_some_and(|exp| exp != before_fp)
+            {
+                self.ambiguous_paths.insert(rel);
+            }
+            return;
+        }
+        if turn_before.contains_key(&rel) {
+            // Dirty or untracked before the external agent's turn started: pre-existing human edit!
+            self.ambiguous_paths.insert(rel);
+        }
+    }
+
     /// Validates the EXACT preimage consumed by a mutator (`pre_fp`) and records the
     /// EXACT result written by that mutator (`post_fp`) without re-reading disk after
     /// the write, closing both pre-read and post-write external edit race windows (R6-10).
@@ -750,6 +800,9 @@ impl GitProvenanceTracker {
         let Some(rel) = relative_git_path(repo_root, path) else {
             return;
         };
+        if is_internal_ralph_rel_path(&rel) {
+            return;
+        }
         let cached_clean_fp = self.pre_edit_clean_fingerprints.remove(&rel);
         if self.ambiguous_paths.contains(&rel) {
             return;
@@ -823,6 +876,9 @@ impl GitProvenanceTracker {
         cancel: Option<&CancellationToken>,
     ) {
         if let Some(rel) = relative_git_path(repo_root, path) {
+            if is_internal_ralph_rel_path(&rel) {
+                return;
+            }
             if self.ambiguous_paths.contains(&rel) {
                 // B01: Preserve ambiguity detected before this edit — never absorb human edits!
                 return;
@@ -1498,6 +1554,19 @@ pub fn plan_checkpoint_staging(
         let is_agent_owned = tracker.agent_owned_paths.contains(&entry.path);
         if entry.has_staged_change() && !is_agent_owned {
             unrelated_staged.push(entry.path.clone());
+            continue;
+        }
+        // 2.4.3: Untracked, unstaged `.ralph/` files are GoshCoder's own internal Ralph
+        // loop state — NEVER stage/commit them, and NEVER treat them as ambiguous human
+        // edits that block verified local checkpoints in repositories without `/.ralph/`
+        // in `.gitignore`! Checked before `ambiguous_paths` and `is_agent_owned` so agent
+        // checklist updates to `.ralph/<loop>.md` can neither leak into commits nor block
+        // checkpoints (explicitly staged or tracked `.ralph/` files still fail safely above).
+        let is_internal_ralph_untracked = entry.untracked
+            && !entry.has_staged_change()
+            && is_internal_ralph_rel_path(&entry.path);
+        if is_internal_ralph_untracked {
+            preserved_user_paths.push(entry.path.clone());
             continue;
         }
         // B01: Any worktree path explicitly marked ambiguous (e.g. human edit prior
@@ -4546,6 +4615,11 @@ pub fn normalize_git_rel_path(path: &str) -> String {
         s = rest.to_owned();
     }
     s.trim_start_matches('/').to_owned()
+}
+
+fn is_internal_ralph_rel_path(rel: &str) -> bool {
+    let norm = normalize_git_rel_path(rel);
+    norm == ".ralph" || norm.starts_with(".ralph/")
 }
 
 pub fn relative_git_path(repo_root: &Path, path: &Path) -> Option<String> {

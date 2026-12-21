@@ -62,6 +62,34 @@ pub type Checkpoint =
 pub type DispatchGuard =
     Arc<dyn Fn(&str, bool) -> std::result::Result<(), String> + Send + Sync + 'static>;
 
+/// Optional provider of authoritative mission/lifecycle/Git context prepended to
+/// every queued Ralph continuation prompt so restored parent mission context,
+/// active roadmap authorization, and Git automation policy persist across all
+/// iterations, compactions, restarts, and profile transitions (2.4.3).
+pub type PromptContextProvider = Arc<dyn Fn() -> Option<String> + Send + Sync + 'static>;
+
+/// Outcome of intelligent `<promise>BLOCKED</promise>` triage when a driven coding
+/// agent emits a blocked marker during an active Ralph loop (2.4.3).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BlockedAction {
+    /// Pause the Ralph loop with a concise, actionable explanation of the genuine
+    /// human decision or configuration boundary required.
+    Pause { notice: String },
+    /// Resolve the blocker within existing persisted authorization (or advance to
+    /// an independent authorized roadmap objective) and continue without pausing.
+    Continue {
+        follow_up_prompt: String,
+        notice: Option<String>,
+        advance_iteration: bool,
+    },
+}
+
+/// Optional callback invoked when a driven coding agent emits `<promise>BLOCKED</promise>`
+/// during an active Ralph loop, allowing Full Auto to distinguish routine/authorized
+/// engineering decisions from genuine human authorization boundaries before suspending.
+pub type BlockedHandler =
+    Arc<dyn Fn(&ralph::LoopState, &llm::AssistantMessage) -> BlockedAction + Send + Sync + 'static>;
+
 /// Turns in a row in which a coding agent did nothing before its loop is
 /// paused: asking it again is not getting the task anywhere.
 const IDLE_TURNS_BEFORE_PAUSE: u32 = 2;
@@ -130,6 +158,8 @@ pub struct RalphRuntime {
     system_prompt_sync: VersionedSystemPromptSync,
     problems: ProblemReporter,
     dispatch_guard: Arc<Mutex<Option<DispatchGuard>>>,
+    prompt_context_provider: Arc<Mutex<Option<PromptContextProvider>>>,
+    blocked_handler: Arc<Mutex<Option<BlockedHandler>>>,
     #[cfg(test)]
     before_prompt_sync_hook: BeforePromptSyncHookSlot,
     _subscription: agent::Subscription,
@@ -167,6 +197,8 @@ impl RalphRuntime {
         let init_gen = runtime.agent().current_prompt_generation();
         let base_system_prompt = Arc::new(Mutex::new((init_gen, base_system_prompt)));
         let dispatch_guard = Arc::new(Mutex::new(None));
+        let prompt_context_provider = Arc::new(Mutex::new(None));
+        let blocked_handler = Arc::new(Mutex::new(None));
         #[cfg(test)]
         let before_prompt_sync_hook = Arc::new(Mutex::new(None));
         let subscription = ralph_subscription(
@@ -178,6 +210,8 @@ impl RalphRuntime {
             problems.clone(),
             checkpoint,
             Arc::clone(&dispatch_guard),
+            Arc::clone(&prompt_context_provider),
+            Arc::clone(&blocked_handler),
             #[cfg(test)]
             Arc::clone(&before_prompt_sync_hook),
         );
@@ -187,6 +221,8 @@ impl RalphRuntime {
             system_prompt_sync,
             problems,
             dispatch_guard,
+            prompt_context_provider,
+            blocked_handler,
             #[cfg(test)]
             before_prompt_sync_hook,
             _subscription: subscription,
@@ -236,7 +272,22 @@ impl RalphRuntime {
     /// Installs (or clears) the final dispatch authorization guard checked on
     /// exact immutable Ralph iteration payloads before queueing follow-ups (R7-01).
     pub fn set_dispatch_guard(&self, guard: Option<DispatchGuard>) {
-        *lock(&self.dispatch_guard) = guard;
+        let prev = std::mem::replace(&mut *lock(&self.dispatch_guard), guard);
+        drop(prev);
+    }
+
+    /// Installs (or clears) the authoritative mission/lifecycle context provider
+    /// prepended to every queued Ralph iteration prompt (2.4.3).
+    pub fn set_prompt_context_provider(&self, provider: Option<PromptContextProvider>) {
+        let prev = std::mem::replace(&mut *lock(&self.prompt_context_provider), provider);
+        drop(prev);
+    }
+
+    /// Installs (or clears) the intelligent `<promise>BLOCKED</promise>` handler
+    /// evaluated before Full Auto suspends an active Ralph loop (2.4.3).
+    pub fn set_blocked_handler(&self, handler: Option<BlockedHandler>) {
+        let prev = std::mem::replace(&mut *lock(&self.blocked_handler), handler);
+        drop(prev);
     }
 
     /// Returns the active loop owned by this live session without mutating `.ralph/` or claiming
@@ -512,6 +563,8 @@ fn ralph_subscription(
     problems: ProblemReporter,
     checkpoint: Option<Checkpoint>,
     dispatch_guard: Arc<Mutex<Option<DispatchGuard>>>,
+    prompt_context_provider: Arc<Mutex<Option<PromptContextProvider>>>,
+    blocked_handler: Arc<Mutex<Option<BlockedHandler>>>,
     #[cfg(test)] before_prompt_sync_hook: BeforePromptSyncHookSlot,
 ) -> agent::Subscription {
     let queue = agent.weak_follow_up_queue();
@@ -538,6 +591,8 @@ fn ralph_subscription(
 
         let (mut base_gen, mut base_prompt) = lock(&base_system_prompt).clone();
         let active_guard = lock(&dispatch_guard).clone();
+        let active_ctx_provider = lock(&prompt_context_provider).clone();
+        let active_blocked_handler = lock(&blocked_handler).clone();
         let mut local_progress = lock(&progress).clone();
         let step_opt = turn_end_step(
             &store,
@@ -545,6 +600,8 @@ fn ralph_subscription(
             assistant,
             &checkpoint,
             active_guard.as_ref(),
+            active_ctx_provider.as_ref(),
+            active_blocked_handler.as_ref(),
             &mut local_progress,
         );
         if let Some(step) = step_opt {
@@ -656,12 +713,15 @@ struct Step {
 /// or paused. `None` leaves the turn to the ordinary path
 /// ([`ralph::Store::prepare_next_turn`]), which closes a loop at its marker
 /// and otherwise keeps the prompt in step.
+#[allow(clippy::too_many_arguments)]
 fn turn_end_step(
     store: &ralph::Store,
     queue: &agent::WeakFollowUpQueue,
     assistant: &llm::AssistantMessage,
     checkpoint: &Option<Checkpoint>,
     dispatch_guard: Option<&DispatchGuard>,
+    prompt_context_provider: Option<&PromptContextProvider>,
+    blocked_handler: Option<&BlockedHandler>,
     progress: &mut Progress,
 ) -> Option<ralph::Result<Step>> {
     let mut state = match store.current_owned_readonly() {
@@ -721,10 +781,68 @@ fn turn_end_step(
         .model()
         .is_some_and(|model| crate::agents::is_agent_api(&model.api));
     // If a coding agent explicitly reports it is blocked (even after an
-    // earlier held completion claim), pause rather than completing the loop.
+    // earlier held completion claim), consult any installed intelligent
+    // Full Auto blocker handler before suspending the loop (2.4.3).
     if driven && ralph::has_blocked_marker(assistant) {
-        *progress = Progress::default();
         state.claimed_iteration = None;
+        let _ = store.set_claimed_iteration(&mut state, None);
+        if let Some(handler) = blocked_handler {
+            match handler(&state, assistant) {
+                BlockedAction::Continue {
+                    follow_up_prompt,
+                    notice,
+                    advance_iteration,
+                } => {
+                    let auto_owned = state.is_auto_owned();
+                    if let Some(guard) = dispatch_guard
+                        && let Err(reason) = guard(&follow_up_prompt, auto_owned)
+                    {
+                        *progress = Progress::default();
+                        return Some(store.pause_checked(&mut state).map(|()| Step {
+                            notice: Some(format!(
+                                "paused {} at iteration {}: {reason}",
+                                state.name, state.iteration
+                            )),
+                            prompt: None,
+                        }));
+                    }
+                    if advance_iteration {
+                        match store.advance(&mut state) {
+                            Ok(adv) if adv.done => {
+                                *progress = Progress::default();
+                                return Some(Ok(Step {
+                                    notice: Some(format!(
+                                        "loop {:?} stopped: max iterations ({}) reached",
+                                        state.name, state.max_iterations
+                                    )),
+                                    prompt: None,
+                                }));
+                            }
+                            Ok(_) => {}
+                            Err(err) => return Some(Err(err)),
+                        }
+                    }
+                    progress.idle = 0;
+                    progress.held_said = false;
+                    let mut user_msg =
+                        llm::UserMessage::text(follow_up_prompt, crate::advisor::now_millis())
+                            .with_internal_ralph_dispatch();
+                    if auto_owned {
+                        user_msg = user_msg.with_internal_auto_continuation();
+                    }
+                    queue.follow_up(llm::Message::User(user_msg));
+                    return keep(state, notice);
+                }
+                BlockedAction::Pause { notice } => {
+                    *progress = Progress::default();
+                    return Some(store.pause_checked(&mut state).map(|()| Step {
+                        notice: Some(notice),
+                        prompt: None,
+                    }));
+                }
+            }
+        }
+        *progress = Progress::default();
         return Some(store.pause_checked(&mut state).map(|()| Step {
             notice: Some(format!(
                 "paused {} at iteration {}: the agent says it cannot go on without you. /ralph resume {} continues it.",
@@ -810,7 +928,13 @@ fn turn_end_step(
             prompt: None,
         }));
     }
-    Some(next_iteration(store, queue, state, dispatch_guard))
+    Some(next_iteration(
+        store,
+        queue,
+        state,
+        dispatch_guard,
+        prompt_context_provider,
+    ))
 }
 
 /// Starts the next iteration for a coding agent, as `ralph_done` does for a
@@ -821,6 +945,7 @@ fn next_iteration(
     queue: &agent::WeakFollowUpQueue,
     mut state: ralph::LoopState,
     dispatch_guard: Option<&DispatchGuard>,
+    prompt_context_provider: Option<&PromptContextProvider>,
 ) -> ralph::Result<Step> {
     // R7-01: Read the task ONCE before advancing and run the shared final
     // authorization checkpoint against the EXACT immutable prompt payload so
@@ -848,7 +973,22 @@ fn next_iteration(
     let preview_reflection = preview_state.reflect_every > 0
         && preview_state.iteration > 1
         && (preview_state.iteration - 1).is_multiple_of(preview_state.reflect_every as u64);
-    let candidate_prompt = ralph::build_prompt_for(&preview_state, &task, preview_reflection, true);
+    let context_prefix = prompt_context_provider
+        .and_then(|p| p())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let compose_prompt = |base_prompt: String| -> String {
+        match &context_prefix {
+            Some(ctx) => format!("{base_prompt}\n\n{ctx}"),
+            None => base_prompt,
+        }
+    };
+    let candidate_prompt = compose_prompt(ralph::build_prompt_for(
+        &preview_state,
+        &task,
+        preview_reflection,
+        true,
+    ));
     let auto_owned = state.is_auto_owned();
     if let Some(guard) = dispatch_guard
         && let Err(reason) = guard(&candidate_prompt, auto_owned)
@@ -876,7 +1016,12 @@ fn next_iteration(
     let final_prompt = if advance.reflection == preview_reflection && state.iteration == next_num {
         candidate_prompt
     } else {
-        ralph::build_prompt_for(&state, &task, advance.reflection, true)
+        compose_prompt(ralph::build_prompt_for(
+            &state,
+            &task,
+            advance.reflection,
+            true,
+        ))
     };
     let mut user_msg = llm::UserMessage::text(final_prompt, crate::advisor::now_millis())
         .with_internal_ralph_dispatch();
@@ -1169,7 +1314,16 @@ mod tests {
         aborted.stop_reason = crate::stream::STOP_ABORTED.to_owned();
         let go: Option<Checkpoint> = Some(Arc::new(|_, _| Clearance::Go));
         let stop: Option<Checkpoint> = Some(Arc::new(|_, _| Clearance::Stop));
-        let _ = turn_end_step(&store, &queue, &aborted, &go, None, &mut progress);
+        let _ = turn_end_step(
+            &store,
+            &queue,
+            &aborted,
+            &go,
+            None,
+            None,
+            None,
+            &mut progress,
+        );
         assert!(
             progress.claimed.is_none(),
             "aborted turn must not latch completion claim for subsequent turns"
@@ -1183,6 +1337,8 @@ mod tests {
             &queue,
             &assistant_text(ralph::COMPLETE_MARKER),
             &stop,
+            None,
+            None,
             None,
             &mut progress,
         );
@@ -1205,6 +1361,8 @@ mod tests {
             &assistant_text("Finished step 1 of loop-b, continuing."),
             &go,
             None,
+            None,
+            None,
             &mut progress,
         );
         let state_b = store
@@ -1226,6 +1384,8 @@ mod tests {
             &assistant_text(ralph::COMPLETE_MARKER),
             &stop,
             None,
+            None,
+            None,
             &mut progress,
         );
         let _ = turn_end_step(
@@ -1233,6 +1393,8 @@ mod tests {
             &queue,
             &assistant_text(&format!("Need credentials. {}", ralph::BLOCKED_MARKER)),
             &go,
+            None,
+            None,
             None,
             &mut progress,
         );
