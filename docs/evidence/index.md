@@ -22,7 +22,7 @@ A state applies to the exact claim in its record, not to the whole product. For 
 
 | Record | Claim scope |
 | --- | --- |
-| [cargo-tests.evidence.yaml](cargo-tests.evidence.yaml) | Linux test results for the release candidate: the full run at the Phase 2 tree, the targeted checks after the final code commit, and the complete rerun that is still outstanding |
+| [cargo-tests.evidence.yaml](cargo-tests.evidence.yaml) | Linux test results for the release candidate: the complete ordinary and hermetic runs at the final code commit, and the earlier runs |
 | [cli-surface.evidence.yaml](cli-surface.evidence.yaml) | The 3.0 command surface against the help output of the cross-built Windows binary |
 | [migration-acceptance.evidence.yaml](migration-acceptance.evidence.yaml) | Migration of a sanitized copy of the GoshDOS 2.4.x production state on Linux and native Windows |
 | [live-acceptance.evidence.yaml](live-acceptance.evidence.yaml) | The live three-model mission on native Windows with the installed coding agents, and the unattended run |

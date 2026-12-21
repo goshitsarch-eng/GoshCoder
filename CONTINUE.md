@@ -74,16 +74,10 @@ Acceptance at handover (details in the engineering report and
 `docs/evidence/`): migration of the sanitized GoshDOS state passed on Linux
 and native Windows; the live three-agent mission completed two phases with
 verification, review and checkpoints before the host stopped it for memory
-pressure; the eight-hour run was not performed; the complete suite was last
-run in full at the Phase 2 tree.
+pressure; the eight-hour run was not performed; the complete suite passes,
+ordinary and hermetic, at `4b328ef`.
 
-Open in the WSL working tree, not committed: the phase-claim fix in
-`src/orchestrator.rs` (a Coder's `<phase-complete>` marker reaches the
-roadmap only when its assignment finishes) with its test; clippy passes,
-`cargo test --bin goshcoder -- orchestrator::tests::` and the mission_e2e
-suite were not run. Finish it with the chain in the report (fmt, clippy,
-those tests, commit, push, `cargo zigbuild --release --locked --target
-x86_64-pc-windows-gnu`). Then resume the live mission in the acceptance
+Next: resume the live mission in the acceptance
 workspace with `goshcoder mission run --max-minutes 510`; the record resumes
 at the phase-3 review.
 

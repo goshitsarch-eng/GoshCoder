@@ -57,7 +57,6 @@ The following claims do not have current, independently reproduced acceptance ev
 - The mission sidebar screenshot for 3.0, and behavior of every supported external coding-agent version.
 - Sustained unattended operation: the eight-hour run planned for the release candidate was not performed; the live mission ran for 28 minutes (two roadmap phases) before the acceptance host stopped it for memory pressure.
 - The Engineering Lead with a live model; no dispute arose in the live run and none was fabricated.
-- A complete rerun of the test suite after the last code commits of the release candidate (the suite was run in full at the Phase 2 tree, then targeted).
 - Live MCP interoperability with every client and agent.
 - The macOS and Windows results of the ordinary test suite for this release candidate; the suite was run on Linux (WSL) during development, and the cross-platform CI run requires the branch to be pushed, which the release-candidate policy defers to the operator.
 

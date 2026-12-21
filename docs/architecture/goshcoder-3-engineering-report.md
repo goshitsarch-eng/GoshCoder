@@ -91,11 +91,11 @@ All on Linux (WSL 2, Rust 1.100.1); records in `docs/evidence/`.
 | Check | Result |
 | --- | --- |
 | `cargo test --locked --all-targets` at the Phase 2 tree | 1,241 unit tests passed, 2 failed (a version-format test and a lock-count bound; both fixed in `a0c8b23` and passing alone); integration suites 30 + 25 + 2 + 3 passed |
-| `cargo clippy --locked --all-targets -- -D warnings` | clean at `a0c8b23`, `7d26de3`, `81331fb` and on the uncommitted phase-claim fix |
+| `cargo clippy --locked --all-targets -- -D warnings` | clean at `a0c8b23`, `7d26de3`, `81331fb` and `4b328ef` |
 | `cargo fmt --all -- --check`, `cargo audit` | clean; audit reports no vulnerabilities and three allowed yanked-crate warnings inherited from 2.4.3 |
 | After `81331fb` | 37 unit tests of the changed modules and the mission_e2e suite passed |
-| Complete rerun of the whole suite after the last code commits | **not done**: the run was stopped by the host for memory pressure and, per its instruction, not restarted without the operator |
-| Hermetic rerun (AWS probe variables set) | **not done** for the same reason |
+| All suites at `4b328ef`, ordinary and hermetic | 1,247 unit tests passed in each pass; integration suites 30 + 25 + 2 + 3 passed in each pass |
+| Known sensitivity | two timing-dependent tests failed when four suites ran at once and passed 5 of 5 alone; see `docs/evidence/artifacts/cargo-test-linux-4b328ef.txt` |
 
 `tests/mission_e2e.rs` runs the real binary against the stand-in agents in
 `tests/agents/programs/` and exercises: Coder completion claim, Advisor
@@ -220,18 +220,12 @@ compared.
   `mission status` counting a roadmap phase complete as soon as the Coder
   emitted `<phase-complete>`, before verification and review. The fix
   (record the marker on the assignment; move the roadmap when that
-  assignment finishes) with its controller test is applied in the working
-  tree and passes clippy; its test run and commit were in the chain the
-  host stopped, so it is **uncommitted** at the time of this report.
+  assignment finishes) is committed in `4b328ef` with a controller test.
 
 ## 6. Not verified, and why
 
 - The eight-hour unattended run and its metrics (section 4.4).
-- The complete test suite after the last code commits, and the hermetic
-  rerun (section 4.1).
 - The Engineering Lead with a live model (section 4.3).
-- The phase-claim fix: applied and clippy-clean, tests not run, not
-  committed (section 5).
 - The mission sidebar screenshot: the fullscreen session was not opened on
   the live mission after the stop, so the README and user guide still show
   the 2.4.0 sidebar image; the nine-step wizard screenshots are recaptured

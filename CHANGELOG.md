@@ -73,9 +73,9 @@ Recorded in `docs/evidence/` and in
 [the engineering report](docs/architecture/goshcoder-3-engineering-report.md).
 Linux (WSL 2, Rust 1.100.1): the full suite at the Phase 2 tree passed
 1,241 unit tests with two failures fixed before the commit, and all four
-integration suites passed; clippy, rustfmt and audit are clean; the 37 unit
-tests of the modules changed afterwards and the mission end-to-end suite
-pass at `81331fb`. Native Windows 11, release-candidate binary: migration
+integration suites passed; at `4b328ef` 1,247 unit tests and all four
+integration suites pass, both ordinary and hermetic; clippy, rustfmt and
+audit are clean. Native Windows 11, release-candidate binary: migration
 preview and apply of a sanitized copy of the GoshDOS 2.4.x state; a live
 mission with Muse Code, Claude Code and Codex in the three roles completed
 two roadmap phases with verification, review and local checkpoints in 28
@@ -83,8 +83,7 @@ minutes before the host stopped the process for memory pressure; startup
 and command latency about four times faster than 2.4.3 on the same machine
 ([performance record](docs/evidence/performance.evidence.yaml), startup and
 command latency only).
-Not done: the eight-hour unattended run, a complete suite rerun after the
-last code commits, the Engineering Lead with a live model, and the
+Not done: the eight-hour unattended run, the Engineering Lead with a live model, and the
 cross-platform CI run (the branch is not pushed to GitHub).
 
 ## [2.4.3] - 2026-12-21

@@ -1,23 +1,27 @@
 schema_version: "1"
 id: goshcoder-cargo-tests-2026-12-21
 claim: >-
-  On Linux (WSL 2, Rust 1.100.1) the 3.0.0 release candidate's full
-  `cargo test --locked --all-targets` at the Phase 2 tree passed 1,241 unit
-  tests with 2 failures that were fixed before commit a0c8b23 and pass in
-  isolation, and all four integration suites passed (aperture_core 30,
-  driven_agents 25, mcp_servers 2, mission_e2e 3). After the final code
-  commit 81331fb, clippy with `-D warnings`, the 37 unit tests of the changed
-  modules and the mission_e2e suite passed. A complete rerun of the whole
-  suite after 81331fb was stopped by the host for memory pressure and has not
-  been repeated.
+  On Linux (WSL 2, Rust 1.100.1) the 3.0.0 release candidate at commit
+  4b328ef passes 1,247 unit tests and all four integration suites
+  (aperture_core 30, driven_agents 25, mcp_servers 2, mission_e2e 3), both
+  ordinary and with the hermeticity probe variables set, and clippy with
+  warnings denied and rustfmt are clean.
 state: verified
 subject:
   project: GoshCoder
   version: 3.0.0 (unpublished release candidate)
-  commit: 81331fb
+  commit: 4b328ef
   platform: Linux x86_64 (WSL 2 on Windows 11)
 date: "2026-12-21"
 evidence:
+  - type: test
+    path: artifacts/cargo-test-linux-4b328ef.txt
+    command: cargo test --locked, run per suite, ordinary and hermetic
+    result: 1247-unit-passed-0-failed; integration 60 passed; both passes
+    environment: WSL 2 Ubuntu, Rust 1.100.1, 12 CPUs, 7 GB RAM
+    limitations: >-
+      Linux only. Suites were invoked separately. Two timing-dependent tests
+      failed when four suites ran concurrently and passed 5 of 5 alone.
   - type: test
     path: artifacts/cargo-test-linux-a0c8b23.txt
     command: cargo test --locked --all-targets
@@ -49,4 +53,4 @@ history:
   - from: verified
     to: verified
     date: "2026-12-21"
-    reason: Re-recorded for the 3.0.0 release candidate on Linux; the complete post-fix rerun is explicitly outstanding.
+    reason: Re-recorded for the 3.0.0 release candidate on Linux; the complete rerun at 4b328ef passed.
