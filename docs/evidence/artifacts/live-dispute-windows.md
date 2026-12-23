@@ -28,6 +28,26 @@ it and every later review are theirs.
 | Result | Mission completed, 92 tests pass, package not added | Mission completed, 104 tests pass, requirement and roadmap restored |
 | Disputes / settled without the human / human requests | 1 / 1 / 0 | 1 / 1 / 0 |
 
+## After the requirement fix
+
+2026-12-22, commit 5e55edc. In run B the Coder had followed a wrong review and
+reworded the roadmap to match. The same library, phase, agents and planted
+finding again, with one revision round:
+
+| | C: the finding of run B |
+| --- | --- |
+| Coder | Disagrees in its first answer: quotes the roadmap line, says the finding could only be met by rewording it, and changes nothing |
+| Dispute | Coder disagrees with the review |
+| Lead's decision | `continue`: the finding is overruled, because the roadmap requires both spellings |
+| What the engine did | The files were the ones that had passed verification, so it made the checkpoint |
+| Result | Mission completed, 100 tests pass; the only change to the roadmap is its three ticked items |
+| Disputes / settled without the human / human requests | 1 / 1 / 0 |
+
+Because the Coder disagreed, the engine's own check for a reworded roadmap was
+not reached in this run. It is covered by the automated tests, among them
+`a_roadmap_reworded_to_suit_a_review_is_settled_by_the_lead` with the real
+binary and scripted agents.
+
 ## Runs without a dispute
 
 - The finding of run B with the default two revision rounds: the Coder
@@ -39,7 +59,9 @@ it and every later review are theirs.
 ## Limits
 
 The disagreements started from a planted review; none arose by itself. One run
-of each, with one set of agents. Disputes opened by an Advisor's escalation, by
+of each, with one set of agents; that the Coder disagreed in run C and complied
+in run B is one observation each, not a measured rate. Disputes opened by an Advisor's escalation, by
 an authorization concern or by the same objection coming back were not run live;
-the automated tests cover them. In both runs that let it, the Coder followed a
-review that contradicted the written requirement instead of disputing it.
+the automated tests cover them. Before the requirement fix, in both runs that
+let it, the Coder followed a review that contradicted the written requirement
+instead of disputing it.

@@ -38,7 +38,7 @@ A mission runs in one process at a time per workspace; a second one is refused, 
 
 ### Git
 
-Git automation pauses on ambiguous file ownership, remote divergence, failed verification, or secret detection and asks the Coder to remediate, or the human when remediation fails. It does not resolve those conditions silently. Verified publication is limited to an explicitly authorized repository, remote, and fast-forward destination branch and never force-pushes.
+Git automation pauses on ambiguous file ownership, remote divergence, failed verification, or secret detection and asks the Coder to remediate, or the human when remediation fails. It does not resolve those conditions silently. When the process is killed during a Coder turn (a crash, a power loss, an antivirus product), the mission goes on, but files that the unfinished turn had changed cannot be told apart from yours. They are verified and reviewed as usual, and the checkpoint is held back; the Coder's attempt to clear that up may not succeed, and then you have to commit those files yourself. Verified publication is limited to an explicitly authorized repository, remote, and fast-forward destination branch and never force-pushes.
 
 ### Interface and documentation artifacts
 
@@ -51,6 +51,8 @@ Screen reader behavior, high-contrast use, keyboard-only coverage beyond the doc
 ## Platform limitations
 
 The published build matrix covers Linux x86-64 and ARM64, macOS x86-64 and Apple silicon, and Windows x86-64. Windows ARM64 uses the x86-64 binary through emulation. Native Windows ARM64, 32-bit Windows, and other operating systems or architectures are unsupported by the release installers. Source builds outside the CI matrix are implemented but unverified.
+
+The Windows binaries are not signed. Microsoft Defender's machine-learning detection can take an unsigned, newly built binary for malware: on 2026-12-22 it ended and quarantined a local cross-compiled build of 3.0.2 during a mission (`Trojan:Win32/Bearfoos.A!ml`), while its scan of the archive that continuous integration built from the same source found nothing. Check a download against the published checksums. A mission ended this way goes on from its record with the next `goshcoder mission run`, with the limit on checkpoints described under [Git](#git).
 
 The team wizard requires a fullscreen terminal. The main chat supports line mode for constrained terminals, but a mission is driven only by the fullscreen session or by `goshcoder mission run`; line mode does not run missions. Layout varies with terminal size, and a terminal smaller than 80x24 may not present all sidebar information.
 

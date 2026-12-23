@@ -1,0 +1,41 @@
+GoshCoder 3.0.2 (unreleased), source and tests of commit 5e55edc, 2026-12-22
+WSL 2 Ubuntu, rustc 1.100.1, 12 CPUs. Test profile without debug information.
+The ordinary and the hermetic pass ran side by side, so under twice the usual load.
+
+ordinary: == aperture_core
+ordinary: test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+ordinary: == driven_agents
+ordinary: test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 87.06s
+ordinary: == goshcoder
+ordinary: test result: FAILED. 1319 passed; 1 failed; 3 ignored; 0 measured; 0 filtered out; finished in 11.62s
+ordinary: == mcp_servers
+ordinary: test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.47s
+ordinary: == mission_e2e
+ordinary: test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.67s
+
+hermetic: == aperture_core
+hermetic: test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.13s
+hermetic: == driven_agents
+hermetic: test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 86.47s
+hermetic: == goshcoder
+hermetic: test result: ok. 1320 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 11.93s
+hermetic: == mcp_servers
+hermetic: test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.19s
+hermetic: == mission_e2e
+hermetic: test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.54s
+
+The one failure: mcp_manager::tests::applying_a_configuration_starts_ends_and_restarts_what_it_must,
+which waits for a server process to start and is unchanged since 3.0.1. It passed alone, and so did
+the complete unit binary, ordinary, three times by itself:
+
+alone: test result: ok. 1320 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 6.96s
+alone: test result: ok. 1320 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 6.84s
+alone: test result: ok. 1320 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 6.44s
+
+The two new scenarios of mission_e2e, against the source of 04d24c4 (before the fixes):
+test a_roadmap_reworded_to_suit_a_review_is_settled_by_the_lead ... FAILED
+test files_that_change_after_their_tests_are_tested_again_before_the_commit ... FAILED
+
+cargo fmt --all -- --check: clean
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings: clean
+cargo zigbuild --release --locked --target x86_64-pc-windows-gnu: builds, 3 compiler warnings in files unchanged since 3.0.1

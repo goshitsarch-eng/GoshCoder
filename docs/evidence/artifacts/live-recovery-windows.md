@@ -43,9 +43,42 @@ the human. Asked again by the corrected build, the live Lead chose
 `advisor-review`, and the controller dispatched the diagnostic review with no
 Coder turn. That copy was stopped there.
 
+## Repeated after the evidence and requirement fixes
+
+2026-12-22, on fresh copies of the same record and workspace, with the Windows
+archive that continuous integration built from commit bb10446 (source of
+5e55edc). The same agents; no metered spending. The live workspace, its record
+and the installed binary had the same checksums before and after.
+
+First copy:
+
+| Step | Result |
+| --- | --- |
+| `mission decide 85 approve` | Dispatches the diagnostic review, no Coder turn |
+| Diagnostic review | Sets the probe aside; one blocking finding |
+| The Coder's revision, interrupted twice | Microsoft Defender quarantined the first, locally built binary while it ran, and the process was ended again when the host was short of memory. The same dispatch resumed both times |
+| Two failed verifications with the same single reason on unchanged files | To the live Lead at once, which chooses `advisor-review`; dispatched with no Coder turn; the review sets the obsolete check aside |
+| Verification and completion review | Passed, `proceed`, on the same digest |
+| Checkpoint | **Not made.** The interrupted turns had changed files, and what an unfinished turn changed cannot be told apart from the owner's edits. One clean-up assignment reduced the flagged files from four to two but did not clear them. This ownership rule is older than 3.0.2 |
+
+Second copy:
+
+| Step | Result |
+| --- | --- |
+| Diagnostic review | Sets the probe aside; no blocking finding this time |
+| The Coder's verification turn, interrupted once before it changed a file (short of memory) | The same dispatch resumed |
+| Verification and completion review | Passed, `proceed`, on the same digest |
+| Checkpoint | Refused by Git: the copy had no author identity, an omission in the set-up. Work preserved, next roadmap assignment dispatched. The identity was then added |
+| Next roadmap assignment | One Coder turn, verified, approved in round 1 |
+| Checkpoint | One local commit with the files of both assignments |
+
+No pass was withdrawn as outdated and no roadmap change was referred in either
+copy, as nothing of the kind happened: the new checks did not get in the way of
+ordinary work.
+
 ## Limits
 
-One mission, one machine, one run. What the models write is not reproducible.
+One mission, one machine, a few runs. What the models write is not reproducible.
 The corrected binary was rebuilt during the work; the later builds differ in
 how disputes about a diagnosis are bounded and in when a check counts as not
 started. The final build ran the parent mission's correction, its approval and

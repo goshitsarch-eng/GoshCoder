@@ -5,18 +5,20 @@ claim: >-
   the live Engineering Lead and its ruling is carried out without the human:
   once overruling the review (the verified work is completed as it is), once
   directing work (the Coder carries it out, it is verified, and the Advisor
-  checks it). Both missions completed with a local checkpoint.
+  checks it). Both missions completed with a local checkpoint. With the
+  requirement fix, the Coder disputes a review that contradicts the roadmap
+  instead of rewording the roadmap, and the Lead upholds the requirement.
 state: verified
 subject:
   project: GoshCoder
   version: 3.0.2 (unreleased)
-  commit: working tree based on adebe06
+  commit: 1d91374 (runs A and B), 5e55edc (run C)
   platform: Windows 11 Pro 10.0.26300 (binary cross-compiled with cargo zigbuild)
 date: "2026-12-21"
 evidence:
   - type: log
     path: artifacts/live-dispute-windows.md
-    result: two-disputes-settled-by-the-live-lead; one-overruled; one-directed-work; no-human-request
+    result: three-disputes-settled-by-the-live-lead; two-overruled; one-directed-work; no-human-request
     environment: native Windows 11; GOSHCODER_AGENT_DIR under %TEMP%; agents signed in on this computer; no metered spending
     limitations: >-
       The first review of each run was planted to cause the disagreement; all

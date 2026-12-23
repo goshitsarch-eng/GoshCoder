@@ -12,7 +12,7 @@ state: verified
 subject:
   project: GoshCoder
   version: 3.0.2 (unreleased)
-  commit: working tree based on adebe06
+  commit: 1d91374 (2026-12-21), bb10446 (2026-12-22)
   platform: Windows 11 Pro 10.0.26300 (binary cross-compiled with cargo zigbuild)
 date: "2026-12-21"
 evidence:
@@ -21,7 +21,10 @@ evidence:
     result: reproduced-with-3.0.1; recovered-with-corrected-build; live-lead-decision-carried-out
     environment: native Windows 11; GOSHCODER_AGENT_DIR under %TEMP%; agents signed in on this computer; no metered spending
     limitations: >-
-      One mission, one machine, one run; model behavior is not reproducible.
+      One mission, one machine, a few runs; model behavior is not
+      reproducible. All runs of 2026-12-22 were interrupted at least once from
+      outside; in the copy interrupted while files were being changed, no
+      checkpoint was made.
       The production mission itself was not modified or recovered.
 notes: >-
   The mission belongs to another project; the artifact leaves its contents
