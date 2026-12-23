@@ -44,6 +44,9 @@ independent review seven times and got a Coder turn each time.
 - **Repeated recovery:** the same recovery step on the same files and evidence is not taken again. The next step not yet taken is: independent review, fresh verification, a fresh session, and then you. Verification that fails twice for the same reasons on unchanged files, and four turns in a row that change nothing, go to the Lead at once.
 - **Human requests about unavailable infrastructure or credentials:** approving one goes on with what could not be done, the interrupted dispatch or the missing review, instead of starting the Coder.
 - **Findings an assignment was opened to resolve** stay open until it is verified and approved. A Lead decision, or a review that does not mention them, no longer closes them.
+- **Evidence about files that have changed since:** verification, and an approval, count only for the files they were about. Files that change after they were verified, while a review runs, before the Lead upholds the work or before the checkpoint, are verified again, and reviewed again unless they are the ones approved. Nothing is approved, completed or committed before that. It holds without configured verification commands too, and for changes no tool call mentions, such as those a script or a job left running makes. A verification run whose files change under it is not a pass; it is run once more. Files that keep changing go to the Lead.
+- **Reviews that contradict the roadmap:** the authorized documents outrank a review. A Coder that rewords one of them in answer to a review no longer gets the new wording approved: the change goes to the Lead with the authorized and the new text, and the authorized text stays in force until the Lead or you rule on it. The Lead can accept a wording that means the same; changing a requirement is yours to authorize. Progress marks are not a change, and neither are edits you make between turns. The Coder is told to disagree and the Advisor to escalate instead.
+- A Coder's disagreement with an audit finding reaches the Lead; before the assignment's first review it was dropped.
 - **Restarts:** a check that failed before a restart is still known after it.
 - The Coder is told that reviews, verification after a claim, sessions and checkpoints are started by GoshCoder and never by it.
 
@@ -51,7 +54,7 @@ independent review seven times and got a Coder turn each time.
 
 A mission of 3.0.0 or 3.0.1 goes on as it is; nothing is migrated or restarted. For a failed verification recorded by those versions, the reasons are read from the reports it kept. [Recover a stuck mission](docs/mission-guide.md#recover-a-stuck-mission) has the exact steps.
 
-Copy `~/.goshcoder/agent/missions` before upgrading. 3.0.1 cannot read a record once 3.0.2 has dispatched a diagnostic review: it warns that the record is unreadable and reports no mission. The copy brings the mission back as it was.
+Copy `~/.goshcoder/agent/missions` before upgrading. 3.0.1 cannot read a record once 3.0.2 has dispatched a diagnostic review or referred a reworded roadmap to the Lead: it warns that the record is unreadable and reports no mission. The copy brings the mission back as it was.
 
 ## [3.0.1] - 2026-12-21
 

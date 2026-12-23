@@ -179,13 +179,19 @@ parent mission, the current assignment and their relationship.
    review.
 4. `Revise` returns the complete feedback to the Coder; the Coder revises; the
    Advisor reviews again. Identical blocking findings after a revision, an
-   explicit `Escalate`, or an explicit Coder disagreement open a dispute.
+   explicit `Escalate`, or an explicit Coder disagreement open a dispute. So
+   does rewording an authorized document in answer to a review (3.0.2): the
+   controller compares the documents, without their progress marks, around
+   every Coder turn, and only the Lead (same meaning) or the human (a changed
+   requirement) can put another text in force.
 5. Disputes go to the Engineering Lead with both positions and the evidence.
    Its decision is binding within authorization; the Coder acts on it, and the
    Advisor verifies where the decision requires it.
 6. Mandatory verification runs under GoshCoder's own monitoring (or reliable
    foreground evidence from the Coder's turn), bound to the implementation
-   digest so later edits invalidate it.
+   digest so later edits invalidate it. The digest is taken again when a
+   review, a Lead decision or a verification run returns and before a
+   checkpoint (3.0.2); where it differs, the work goes back to verification.
 7. Progress is recorded; an authorized local Git checkpoint is created when
    configured; the next assignment starts.
 

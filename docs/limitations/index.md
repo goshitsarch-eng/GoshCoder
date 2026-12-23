@@ -24,7 +24,13 @@ The mission engine makes scheduling, review ordering, dispute escalation, verifi
 
 Verification is only as strong as `verification.commands`. Without configured commands, the Coder's own reliable foreground runs are the evidence, which a careless Coder can fail to produce. The managed commands run as the user, inside the workspace, and are not sandboxed beyond what the operating system provides.
 
-Without configured commands, checks are recognized from the command lines the Coder runs. A throwaway probe that fails can be taken for a check and holds the assignment up until it passes or a diagnostic review sets it aside; `goshcoder mission status` names it. If files change between a verification made of the Coder's own runs and the review after it, the assignment is not verified again before it finishes; with configured commands it is.
+Without configured commands, checks are recognized from the command lines the Coder runs. A throwaway probe that fails can be taken for a check and holds the assignment up until it passes or a diagnostic review sets it aside; `goshcoder mission status` names it.
+
+Whether files changed after they were verified or approved is told from Git. In a workspace that is not a Git repository, only edits that GoshCoder sees the Coder make withdraw a pass. Files that Git ignores are never compared. A change that lands in the moment between the last comparison and the commit is caught only by the commit's own checks.
+
+Rewording of requirements is noticed in the authorized roadmap documents, not in other specifications they refer to, and by comparing text: whether a new wording means the same is the Lead's judgment. A rewording made before any review is shown to the Advisor and does not go to the Lead by itself.
+
+The points listed under one minor finding are recorded as findings of their own, and a later review that mentions them again adds them again. The list of open non-blocking findings can therefore hold duplicates and grows during a long assignment. They hold nothing up; removing them is deferred to a later release.
 
 Roadmap progression follows headings and checklists in the authorized documents. Documents that do not use headings or checklist items for phases yield a single-phase mission. Scope judgments beyond the recorded exclusions and boundaries are made by the Advisor and Lead, not by deterministic code.
 

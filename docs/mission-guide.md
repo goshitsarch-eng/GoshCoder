@@ -86,8 +86,9 @@ A mission is in exactly one phase:
 
 Transitions are deterministic. Verification precedes review. A review that
 returns revise sends the Coder back with the blocking findings. The same
-blocking finding repeated, exhausted revision rounds, an Advisor escalation, or
-a Coder disagreement opens a dispute, and the Lead settles it. The Lead's
+blocking finding repeated, exhausted revision rounds, an Advisor escalation, a
+Coder disagreement, or a roadmap reworded to suit a review opens a dispute, and
+the Lead settles it. The Lead's
 decision is carried out as corrective work and then verified and reviewed
 again when the settings say so.
 
@@ -106,6 +107,24 @@ is asked rather than the loop spinning. When the mission has an authorized
 roadmap, finishing one phase moves to the next pending phase without asking
 anyone, within the scope policy.
 
+### Requirements and reviews
+
+The authorized roadmap documents are the requirements, and they outrank the
+Advisor's judgment. The Coder may mark progress in them. When it rewords one in
+answer to a review, the engine keeps the authorized text in force and asks the
+Lead, who sees both:
+
+- `resolve-dispute`, or any decision that directs work: the requirement stands
+  and the Coder puts the text back.
+- `continue`: the new wording means the same and is accepted. Nothing else is
+  approved by it.
+- `request-human`: the requirement itself would change, which only you can
+  authorize.
+
+Until then the assignment cannot finish. A rewording made before any review is
+listed for the Advisor. Edits you make to the documents between Coder turns are
+yours and are taken as the new text.
+
 ### Verification
 
 Set `verification.commands` to the commands GoshCoder should run itself (for
@@ -115,6 +134,15 @@ A job that was running when the process stopped is rerun under fresh
 monitoring; nothing is assumed to have passed. Without configured commands,
 the Coder's own foreground runs are the evidence, and `verification.required`
 still demands that evidence before an assignment completes.
+
+Evidence is about the files it was made on. When they change afterwards,
+during a review, while the mission is paused or right before the checkpoint,
+the pass no longer counts: the files as they are now are verified again, and
+reviewed again unless they are the ones the Advisor approved. Notes under
+`.ralph/`, files Git ignores, and committing do not count as changes. If the
+files keep changing, the Lead is asked what is writing to them. The workspace
+has to be a Git repository for this; see the
+[limitations](limitations/index.md#missions).
 
 ### Git
 

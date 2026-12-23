@@ -48,6 +48,13 @@ verification is explained; see **3.0.2** in `CHANGELOG.md`. Where it lives:
   and `diagnosis_returned`, `resume_what_was_unavailable`.
 - `mission.rs`: `VerificationBlocker` (the exact reasons), `SettledFailure`,
   `standing_failures`, which also reads the reports of older records.
+- `orchestrator.rs`: `finish_approved`, `verify_afresh` and
+  `reopen_for_fresh_evidence` (evidence counts for the files it was about);
+  `requirements_before_turn`, `requirements_after_turn` and `refer_reworded`
+  (a review does not outrank the authorized documents). Every role result
+  carries `current_digest`, the files when it answered.
+- `advisor_runtime.rs`: `note_unseen_changes` compares the worktree with the
+  state at the last passing check, through `git_auto::files_changed_between`.
 - `advisor_policy.rs`: `verification_blockers` derives the reasons from the
   tracker, `names_a_program` decides what is followed as a check at all.
 

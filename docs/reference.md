@@ -3300,7 +3300,7 @@ full texts), `legacy-state` and `migration` (a migrated record's origin), and
 | `working` | an assignment is dispatched to the Coder | the Coder claims completion or blockage, or a bound is reached |
 | `verifying` | a completion claim arrives and verification commands exist | the monitored jobs end |
 | `reviewing` | verification passed (or is not required) and review is on; or an audit is due | the Advisor answers |
-| `resolving-dispute` | a blocking finding repeats, revision rounds are exhausted, the Advisor escalates, or the Coder disagrees | the Lead answers |
+| `resolving-dispute` | a blocking finding repeats, revision rounds are exhausted, the Advisor escalates, the Coder disagrees, or it rewords a roadmap document in answer to a review | the Lead answers |
 | `recovering` | a provider or process failure needs more than a retry | the recovery is dispatched |
 | `awaiting-human` | a genuine authorization boundary is reached | `/mission decide` |
 | `completed`, `failed`, `abandoned` | terminal | — |
@@ -3319,8 +3319,14 @@ checkpoint remediation) returns to the parent it interrupted; `gather-evidence`
 from the Lead is bounded to one round before the Lead is treated as
 unavailable; a dispatch interrupted by a restart is re-dispatched at most
 three times; identical recovery attempts are bounded; budget checks run
-before every dispatch; a passing verification is bound to the implementation
-digest it verified, and a checkpoint commits only that digest; after eight
+before every dispatch; a passing verification and an approval are each bound to
+the implementation digest they were about, an assignment finishes only while
+both are the digest of the files at that moment, and a checkpoint commits only
+that digest, so a change in between withdraws the pass (`outdatedAtMs`) and is
+verified again, by the configured commands or, without them, by the Coder's
+runs; a third such change on one assignment goes to the Lead; a roadmap
+document reworded in answer to a review opens a `requirement-change` dispute,
+and the authorized text stays in force until the Lead or the human rules; after eight
 Lead decisions on one assignment the human is asked instead; nothing is
 dispatched while the mission is paused, and a verification that a pause
 stopped runs again on resume.
