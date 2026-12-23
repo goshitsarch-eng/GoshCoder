@@ -287,7 +287,7 @@ Back up `~/.goshcoder/agent/` before a major upgrade or migration. Include proje
 
 Every rewrite of `team.json` or `advisor.json` keeps the previous version beside it as `<name>.json.bak-<timestamp>`; restore one by copying it back. The mission record is written atomically with a previous-version fallback (`mission.json.prev`), and its journal is append-only with a checksum per line. A torn journal line is quarantined on load rather than losing the record.
 
-To recover an interrupted mission, start GoshCoder again in the workspace or run `goshcoder mission run`. The engine re-dispatches the work that was in flight, reruns verification that was running, and never counts transcript messages twice. Inspect `goshcoder mission status` and `goshcoder mission log` before deleting anything by hand, and do not delete mission files while the runtime is active.
+To recover an interrupted mission, start GoshCoder again in the workspace or run `goshcoder mission run`. The engine re-dispatches the work that was in flight, reruns verification that was running, and never counts transcript messages twice. If the mission waits for you or verification keeps failing, `mission status` names the exact reasons; see [Recover a stuck mission](mission-guide.md#recover-a-stuck-mission). Inspect `goshcoder mission status` and `goshcoder mission log` before deleting anything by hand, and do not delete mission files while the runtime is active.
 
 ## Import and export
 

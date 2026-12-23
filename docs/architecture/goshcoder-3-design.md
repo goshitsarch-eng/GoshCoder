@@ -202,8 +202,12 @@ Advisor: `proceed`, `revise`, `escalate` (technical disagreement),
 assignment. The complete text is preserved and forwarded.
 
 Engineering Lead: `continue`, `alternative`, `corrective-work`,
-`gather-evidence`, `repeat-verification`, `resolve-dispute`, `recover`,
-`request-human`, `stop`, each with rationale and directives. The engine
+`gather-evidence`, `advisor-review`, `repeat-verification`, `resolve-dispute`,
+`recover`, `request-human`, `stop`, each with rationale and directives. Each
+is an action the controller carries out by itself; directives are only
+instructions to whoever carries it out and are never searched for further
+actions. `advisor-review` (3.0.2) dispatches a review with the purpose
+`diagnostic`, which cannot approve, complete or commit. The engine
 validates the result, treats an unparseable reply as `unavailable` (one retry
 with a format reminder, then the role's fallback), and never lets a result
 widen scope, raise a budget or waive mandatory verification.

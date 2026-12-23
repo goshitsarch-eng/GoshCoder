@@ -1,0 +1,27 @@
+schema_version: "1"
+id: goshcoder-live-dispute-2026-12-21
+claim: >-
+  With the real coding agents on native Windows, a technical dispute goes to
+  the live Engineering Lead and its ruling is carried out without the human:
+  once overruling the review (the verified work is completed as it is), once
+  directing work (the Coder carries it out, it is verified, and the Advisor
+  checks it). Both missions completed with a local checkpoint.
+state: verified
+subject:
+  project: GoshCoder
+  version: 3.0.2 (unreleased)
+  commit: working tree based on adebe06
+  platform: Windows 11 Pro 10.0.26300 (binary cross-compiled with cargo zigbuild)
+date: "2026-12-21"
+evidence:
+  - type: log
+    path: artifacts/live-dispute-windows.md
+    result: two-disputes-settled-by-the-live-lead; one-overruled; one-directed-work; no-human-request
+    environment: native Windows 11; GOSHCODER_AGENT_DIR under %TEMP%; agents signed in on this computer; no metered spending
+    limitations: >-
+      The first review of each run was planted to cause the disagreement; all
+      later turns are the live agents'. One run of each ruling. Escalations,
+      authorization concerns and repeated objections were not run live.
+notes: >-
+  Two further live runs that could have led to a dispute did not; the
+  artifact lists them.

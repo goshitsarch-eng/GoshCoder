@@ -29,6 +29,30 @@ was not executed for 2.4.3 because the GoshDocs CLI is not installed on the
 release workstation; documentation updates were verified manually against the
 GoshDocs editorial and release rules.
 
+## [3.0.2] - Unreleased
+
+A maintenance release for the first production failure of the 3.x engine: an
+assignment that was done but not verified, whose Engineering Lead asked for an
+independent review seven times and got a Coder turn each time.
+
+### Fixed
+
+- **Engineering Lead decisions:** the Lead had no action that dispatches a review, so every such decision became `recover`, which restarts the Coder. `advisor-review` now has the Advisor review the candidate as it is, with no Coder turn first, even when verification has failed or is incomplete. It is a diagnosis: it finds defects, and it approves, completes and commits nothing.
+- **Verification that failed for no visible reason:** the check report kept the 16 newest checks, so one older failure could hold an assignment up without being named. Every verification now records each reason it did not pass (failing now, failed before the last changes, could not be started, not run, still running, no trustworthy result, no current pass). The Lead, the Advisor and the Coder are given all of them, and `mission status` lists them.
+- **Failures that say nothing about the work:** a diagnostic review can set aside a failure from before the last file changes, or a command line the shell could not run, by naming it with a reason. A check that fails on the current files, and a configured verification command, always has to pass.
+- **Things that are not checks:** words that PowerShell listings print, such as `$($_.name)` and `===`, are no longer followed as checks that pass or fail.
+- **Repeated recovery:** the same recovery step on the same files and evidence is not taken again. The next step not yet taken is: independent review, fresh verification, a fresh session, and then you. Verification that fails twice for the same reasons on unchanged files, and four turns in a row that change nothing, go to the Lead at once.
+- **Human requests about unavailable infrastructure or credentials:** approving one goes on with what could not be done, the interrupted dispatch or the missing review, instead of starting the Coder.
+- **Findings an assignment was opened to resolve** stay open until it is verified and approved. A Lead decision, or a review that does not mention them, no longer closes them.
+- **Restarts:** a check that failed before a restart is still known after it.
+- The Coder is told that reviews, verification after a claim, sessions and checkpoints are started by GoshCoder and never by it.
+
+### Upgrading a mission that is stuck
+
+A mission of 3.0.0 or 3.0.1 goes on as it is; nothing is migrated or restarted. For a failed verification recorded by those versions, the reasons are read from the reports it kept. [Recover a stuck mission](docs/mission-guide.md#recover-a-stuck-mission) has the exact steps.
+
+Copy `~/.goshcoder/agent/missions` before upgrading. 3.0.1 cannot read a record once 3.0.2 has dispatched a diagnostic review: it warns that the record is unreadable and reports no mission. The copy brings the mission back as it was.
+
 ## [3.0.1] - 2026-12-21
 
 First published 3.x release: everything in 3.0.0 below, and the defects found

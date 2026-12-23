@@ -38,7 +38,24 @@ and [evidence index](docs/evidence/index.md) separate implementation checks,
 release-time records, and unverified claims. `.goshdocs-baseline.json` preserves
 historical findings; new documentation debt must not be added to it silently.
 
-## Current state: 3.0.1 (2026-12-21)
+## Current state: 3.0.2 (unreleased)
+
+3.0.2 corrects how Engineering Lead decisions are carried out and how failed
+verification is explained; see **3.0.2** in `CHANGELOG.md`. Where it lives:
+
+- `orchestrator.rs`: `Step`, `distinct_step` and `evidence_state` (a recovery
+  step is taken once per state of the evidence), `dispatch_diagnostic_review`
+  and `diagnosis_returned`, `resume_what_was_unavailable`.
+- `mission.rs`: `VerificationBlocker` (the exact reasons), `SettledFailure`,
+  `standing_failures`, which also reads the reports of older records.
+- `advisor_policy.rs`: `verification_blockers` derives the reasons from the
+  tracker, `names_a_program` decides what is followed as a check at all.
+
+A new Lead action needs a `LeadVerdict`, an arm in `lead_returned`, a `Step` if
+it can be repeated in vain, and a line in `LEAD_FORMAT`; a test checks that
+every action is offered to the Lead.
+
+## 3.0.1 (2026-12-21)
 
 See **3.0.1** and **3.0.0** in `CHANGELOG.md`; 3.0.0 was a candidate and was
 never tagged. The 2.4.x engine (`auto_config`, `auto_lifecycle`,

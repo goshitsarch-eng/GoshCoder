@@ -26,8 +26,8 @@ boundaries, and known gaps. Where a statement applies only to an earlier
 release, the release is named.
 
 The current configuration schema is `team.json` version 3. The current
-application version is 3.0.1, the first published 3.x release. It replaces the
-2.3.x and 2.4.x Auto Mode engine (decision engine, summarizer, profiles,
+application version is 3.0.2; 3.0.1 was the first published 3.x release. The
+3.x line replaces the 2.3.x and 2.4.x Auto Mode engine (decision engine, summarizer, profiles,
 specialist and auditor roles, probabilistic lifecycle) with a deterministic
 mission engine around exactly three AI roles: the Coder, the Advisor, and the
 Engineering Lead. The [architecture document](architecture/goshcoder-3-design.md)
@@ -3211,7 +3211,7 @@ why it is built this way.
 | --- | --- | --- |
 | Coder | the ordinary agent loop (a coding agent or an API model) with tools | its work, plus the markers below |
 | Advisor | `advisor::Service::ask`, read-only, no tools | `proceed`, `revise`, `escalate`, `authorization-concern`, or `unavailable`, with findings (severity, blocking) and a summary |
-| Engineering Lead | `advisor::Service::ask`, read-only, no tools | `continue`, `alternative`, `corrective-work`, `gather-evidence`, `repeat-verification`, `resolve-dispute`, `recover`, `request-human`, or `stop`, with rationale and directives |
+| Engineering Lead | `advisor::Service::ask`, read-only, no tools | `continue`, `alternative`, `corrective-work`, `gather-evidence`, `advisor-review`, `repeat-verification`, `resolve-dispute`, `recover`, `request-human`, or `stop`, with rationale and directives |
 
 The Advisor and the Lead must be different models from the Coder;
 `team.json` validation refuses otherwise. The Lead is the dispute-resolution
@@ -3307,6 +3307,13 @@ full texts), `legacy-state` and `migration` (a migrated record's origin), and
 
 Rules the controller enforces: verification precedes review; a review that
 returns `revise` re-dispatches the Coder with the blocking findings; a
+diagnostic review (`advisor-review`) runs whatever verification says and can
+neither approve, complete nor commit; every verification that did not pass
+records each reason as a typed blocker; a recovery step already taken on the
+same implementation digest and the same blockers is replaced by the next one
+not yet taken (`carriedOutAs` in the decision), and by a human request when
+none is left; two failed verifications with the same digest and blockers, or
+four turns that change neither files nor evidence, go to the Lead; a
 temporary assignment (an audit's corrective work, Lead-directed work,
 checkpoint remediation) returns to the parent it interrupted; `gather-evidence`
 from the Lead is bounded to one round before the Lead is treated as

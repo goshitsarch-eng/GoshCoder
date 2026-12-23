@@ -24,10 +24,12 @@ The test record is for 3.0.1. The others were made with the 3.0.0 release candid
 
 | Record | Claim scope |
 | --- | --- |
-| [cargo-tests.evidence.yaml](cargo-tests.evidence.yaml) | Linux test results: the complete ordinary and hermetic runs for 3.0.1, and the earlier runs of the candidate |
+| [cargo-tests.evidence.yaml](cargo-tests.evidence.yaml) | Linux test results: the complete ordinary and hermetic runs for 3.0.2 before its release, and the earlier runs |
 | [cli-surface.evidence.yaml](cli-surface.evidence.yaml) | The 3.0 command surface against the help output of the cross-built Windows binary |
 | [migration-acceptance.evidence.yaml](migration-acceptance.evidence.yaml) | Migration of a sanitized copy of the GoshDOS 2.4.x production state on Linux and native Windows |
 | [live-acceptance.evidence.yaml](live-acceptance.evidence.yaml) | The live three-model mission on native Windows with the installed coding agents, and the unattended run |
+| [live-recovery.evidence.yaml](live-recovery.evidence.yaml) | 3.0.2: the first production failure of 3.x, reproduced with 3.0.1 and recovered on an isolated copy with the installed coding agents |
+| [live-dispute.evidence.yaml](live-dispute.evidence.yaml) | 3.0.2: two technical disputes settled by the live Engineering Lead, one overruling the review and one directing work |
 | [performance.evidence.yaml](performance.evidence.yaml) | Startup, command latency, idle memory and state size against the installed 2.4.3 |
 | [screenshots.evidence.yaml](screenshots.evidence.yaml) | Which screenshots were recaptured from the release candidate and which remain historical |
 | [documentation-validation.evidence.yaml](documentation-validation.evidence.yaml) | Documentation structure and reference checks for the recorded checkout |

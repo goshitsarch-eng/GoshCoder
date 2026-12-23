@@ -31,7 +31,7 @@ This runs `cargo test --workspace --all-targets --locked`. The suite includes un
 | --- | --- |
 | `src/orchestrator.rs` unit tests | The deterministic controller: dispatch, verification before review, revision rounds, disputes, Lead decisions, temporary assignments returning to their parent, budgets, fallbacks, bounded restarts, human requests; each confirmed 2.4.x production failure has a reproduction |
 | `src/mission.rs`, `src/mission_store.rs`, `src/team.rs`, `src/briefs.rs`, `src/roadmap.rs`, `src/provider_failure.rs`, `src/migration.rs`, `src/file_lock.rs`, `src/setup_wizard.rs` unit tests | Record schema, atomic store and journal recovery, configuration validation and trust rules, reply parsing, roadmap parsing, failure classification, 2.x migration mapping, the edit lock, and the wizard's steps |
-| `tests/mission_e2e.rs` | The real binary running a mission end to end against the stand-in agents: objection, repeated objection, Lead decision, corrective work, verification under GoshCoder's monitoring, approval, checkpoint, completion, and a restart that keeps the mission's identity |
+| `tests/mission_e2e.rs` | The real binary running a mission end to end against the stand-in agents: objection, repeated objection, Lead decision, corrective work, verification under GoshCoder's monitoring, approval, checkpoint, completion, a restart that keeps the mission's identity, and a review of unchanged, unverified work that the Lead asks for |
 | `tests/driven_agents.rs` | External coding-agent protocols using stand-ins |
 | `tests/mcp_servers.rs` | MCP server discovery, configuration, and tool interaction |
 | `tests/aperture_core.rs` | Aperture gateway behavior |

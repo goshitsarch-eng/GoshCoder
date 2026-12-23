@@ -1,0 +1,30 @@
+schema_version: "1"
+id: goshcoder-live-recovery-2026-12-21
+claim: >-
+  On an isolated copy of the first production mission that failed under
+  3.0.1, the corrected build names why verification failed, has the Advisor
+  review the unchanged candidate with no Coder turn first, and brings the
+  mission through a corrected defect, a verified result, an independent
+  approval and a local checkpoint back to its parent work, with the real
+  coding agents on native Windows. Asked again in the state in which it had
+  turned to the human, the live Engineering Lead chooses the review itself.
+state: verified
+subject:
+  project: GoshCoder
+  version: 3.0.2 (unreleased)
+  commit: working tree based on adebe06
+  platform: Windows 11 Pro 10.0.26300 (binary cross-compiled with cargo zigbuild)
+date: "2026-12-21"
+evidence:
+  - type: log
+    path: artifacts/live-recovery-windows.md
+    result: reproduced-with-3.0.1; recovered-with-corrected-build; live-lead-decision-carried-out
+    environment: native Windows 11; GOSHCODER_AGENT_DIR under %TEMP%; agents signed in on this computer; no metered spending
+    limitations: >-
+      One mission, one machine, one run; model behavior is not reproducible.
+      The production mission itself was not modified or recovered.
+notes: >-
+  The mission belongs to another project; the artifact leaves its contents
+  out. The regression tests in src/orchestrator.rs, src/mission.rs,
+  src/briefs.rs, src/advisor_policy.rs and tests/mission_e2e.rs reproduce the
+  same shape with neutral data.

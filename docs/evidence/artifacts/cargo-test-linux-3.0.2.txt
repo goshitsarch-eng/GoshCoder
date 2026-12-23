@@ -1,0 +1,28 @@
+GoshCoder 3.0.2 (unreleased), working tree based on adebe06, 2026-12-21
+WSL 2 Ubuntu, rustc 1.100.1, 12 CPUs. Test profile without debug information; the ordinary pass ran first, the hermetic pass after it.
+
+ordinary: == aperture_core
+ordinary: test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+ordinary: == driven_agents
+ordinary: test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 74.47s
+ordinary: == goshcoder
+ordinary: test result: ok. 1303 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 8.12s
+ordinary: == mcp_servers
+ordinary: test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.92s
+ordinary: == mission_e2e
+ordinary: test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.47s
+
+hermetic: == aperture_core
+hermetic: test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.43s
+hermetic: == driven_agents
+hermetic: test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 86.99s
+hermetic: == goshcoder
+hermetic: test result: ok. 1303 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 7.35s
+hermetic: == mcp_servers
+hermetic: test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.47s
+hermetic: == mission_e2e
+hermetic: test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 11.15s
+
+cargo fmt --all -- --check: clean
+cargo clippy --workspace --all-targets --all-features --locked -- -D warnings: clean
+cargo zigbuild --target x86_64-pc-windows-gnu: builds, 3 compiler warnings in files unchanged since 3.0.1

@@ -2,7 +2,7 @@
 
 ## Scope
 
-This document covers GoshCoder 3.0.1 as represented by the current source tree. It distinguishes behavior that is implemented but unverified from behavior that is not supported. Release history is in [CHANGELOG.md](../../CHANGELOG.md); the scope and method of verification are in the [testing guide](../testing/index.md) and [evidence index](../evidence/index.md).
+This document covers GoshCoder 3.0.2 as represented by the current source tree. It distinguishes behavior that is implemented but unverified from behavior that is not supported. Release history is in [CHANGELOG.md](../../CHANGELOG.md); the scope and method of verification are in the [testing guide](../testing/index.md) and [evidence index](../evidence/index.md).
 
 ## Functional limitations
 
@@ -23,6 +23,8 @@ Claude Code background jobs started with its own `run_in_background` mechanism d
 The mission engine makes scheduling, review ordering, dispute escalation, verification, budgets, and recovery deterministic and bounded. It does not make a model's judgment correct: the quality of implementation, reviews, and Lead decisions depends on the configured models. A review that passes bad work passes it.
 
 Verification is only as strong as `verification.commands`. Without configured commands, the Coder's own reliable foreground runs are the evidence, which a careless Coder can fail to produce. The managed commands run as the user, inside the workspace, and are not sandboxed beyond what the operating system provides.
+
+Without configured commands, checks are recognized from the command lines the Coder runs. A throwaway probe that fails can be taken for a check and holds the assignment up until it passes or a diagnostic review sets it aside; `goshcoder mission status` names it. If files change between a verification made of the Coder's own runs and the review after it, the assignment is not verified again before it finishes; with configured commands it is.
 
 Roadmap progression follows headings and checklists in the authorized documents. Documents that do not use headings or checklist items for phases yield a single-phase mission. Scope judgments beyond the recorded exclusions and boundaries are made by the Advisor and Lead, not by deterministic code.
 
@@ -56,7 +58,7 @@ The following claims do not have current, independently reproduced acceptance ev
 - Production behavior in any specific deployment, including uptime, data integrity, security, accessibility, or fitness for a particular purpose.
 - The mission sidebar screenshot for 3.0, and behavior of every supported external coding-agent version.
 - Sustained unattended operation: the eight-hour run planned for the release candidate was not performed; the live mission ran for 28 minutes (two roadmap phases) before the acceptance host stopped it for memory pressure.
-- The Engineering Lead with a live model; no dispute arose in the live run and none was fabricated.
+- Disputes that arise by themselves between live models. Two disputes were settled by a live Engineering Lead, but each began with a planted review ([record](../evidence/live-dispute.evidence.yaml)). An Advisor's escalation, an authorization concern and an objection that comes back after a revision are covered by the automated tests only.
 - Live MCP interoperability with every client and agent.
 - The fixes made between the 3.0.0 candidate and 3.0.1 in a live mission. They are covered by the automated suite, which runs on Linux, macOS and Windows in CI; the live, migration and performance records are from the candidate.
 

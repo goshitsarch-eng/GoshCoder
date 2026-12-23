@@ -35,11 +35,26 @@ Advisor.
 
 The Advisor answers with one of: proceed, revise, escalate, authorization
 concern, or unavailable, plus findings with a severity and whether each one
-blocks. The Lead answers with one of: continue the current approach, adopt an
-alternative, perform corrective work, gather additional evidence, repeat
-verification, resolve the dispute, recover from an operational failure,
-request human authorization, or stop. The engine turns each answer into
-deterministic actions.
+blocks. The Lead answers with one action, and the engine carries it out:
+
+| Action | What happens next |
+| --- | --- |
+| `corrective-work`, `alternative`, `continue`, `resolve-dispute`, `gather-evidence` | The Coder works as directed |
+| `advisor-review` | The Advisor reviews the unchanged candidate, with no Coder turn first |
+| `repeat-verification` | The unchanged candidate is verified again |
+| `recover` | The Coder goes on in a fresh session |
+| `request-human` | You are asked, for something only you can authorize |
+| `stop` | The mission ends as failed |
+
+A review the Lead asks for is a diagnosis. It may look at work whose
+verification failed or never ran, and it can find defects. It approves and
+commits nothing: verification still has to pass, and the review after it still
+has to approve.
+
+Taking the same step on the same files and evidence gives the same result, so
+the engine does not repeat it. It takes the next step not yet taken
+(independent review, fresh verification, a fresh session) and asks you when
+none is left.
 
 ### Coder markers
 
@@ -140,6 +155,44 @@ beyond the budget, external or destructive actions, credentials, infrastructure
 the team cannot touch, and failures the engine cannot recover from. Each
 request says what the team already tried. Answer with `/mission decide`.
 Ordinary engineering decisions never reach the human.
+
+### Why verification did not pass
+
+`goshcoder mission status` lists every reason under the last verification:
+
+```text
+  Last verification: #41 failed
+    held up by `sh probe.sh`: FAILED on its last run, before the last 12 file change(s), and has not passed since
+```
+
+A check that failed and has not passed since holds the work up, even when
+every other check passes. It clears when it passes. When it failed before the
+last file changes, or the shell could not run its command line at all, a
+diagnostic review can also set it aside with a stated reason, which the status
+then shows. A check that fails on the files as they are now has to pass.
+
+### Recover a stuck mission
+
+For a mission that 3.0.0 or 3.0.1 left waiting for you, such as one whose Lead
+asked for a review it could not start. The mission, its uncommitted work and
+its history are kept; do not start it again and do not run `mission migrate`.
+
+1. End the GoshCoder session that has the mission open.
+2. Copy the directory `~/.goshcoder/agent/missions` somewhere safe.
+3. Install the new version, and check it with `goshcoder --version`.
+4. In the workspace, run `goshcoder mission status`. It names what holds
+   verification up and the request that waits for you.
+5. Answer the request, for example `goshcoder mission decide 85 approve`. For
+   a request about unavailable infrastructure or credentials this authorizes
+   nothing new: the review or dispatch that could not happen is what happens
+   next.
+6. Open `goshcoder` in the workspace, or use `goshcoder mission run`.
+
+To go back, end the session, install the earlier version, and restore the
+copied directory. Without the copy, 3.0.1 warns that the record is unreadable
+and reports no mission once a diagnostic review has been dispatched. The
+mission is not lost, so do not start another one over it: install 3.0.2 again
+or restore the copy.
 
 ## Configure the team
 
