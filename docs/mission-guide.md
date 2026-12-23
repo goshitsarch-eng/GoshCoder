@@ -207,7 +207,8 @@ its history are kept; do not start it again and do not run `mission migrate`.
 
 1. End the GoshCoder session that has the mission open.
 2. Copy the directory `~/.goshcoder/agent/missions` somewhere safe.
-3. Install the new version, and check it with `goshcoder --version`.
+3. [Install the new version](../README.md#prebuilt-installers), and check it
+   with `goshcoder --version`.
 4. In the workspace, run `goshcoder mission status`. It names what holds
    verification up and the request that waits for you.
 5. Answer the request, for example `goshcoder mission decide 85 approve`. For

@@ -1,0 +1,70 @@
+GoshCoder 3.0.2 before its release: continuous integration run 51228243905 of pull request 29
+at bb10446 (source of 5e55edc), 2026-12-23 UTC, Rust 1.100.1. Extracted from the logs of the
+build-and-test jobs, all of which succeeded. Each job runs the suites twice, the second time
+with the hermeticity probe. On Windows three of the integration suites hold no tests.
+
+== ubuntu-latest (job 158234927329)
+Running unittests src/main.rs
+test result: ok. 1320 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 14.62s
+Running tests/aperture_core.rs
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+Running tests/driven_agents.rs
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 54.42s
+Running tests/mcp_servers.rs
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.80s
+Running tests/mission_e2e.rs
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.03s
+Running unittests src/main.rs
+test result: ok. 1320 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 13.89s
+Running tests/aperture_core.rs
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+Running tests/driven_agents.rs
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 54.33s
+Running tests/mcp_servers.rs
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.78s
+Running tests/mission_e2e.rs
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.92s
+
+== macos-latest (job 158234927367)
+Running unittests src/main.rs
+test result: ok. 1319 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 27.39s
+Running tests/aperture_core.rs
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+Running tests/driven_agents.rs
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 192.22s
+Running tests/mcp_servers.rs
+Running tests/mission_e2e.rs
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.69s
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 24.39s
+Running unittests src/main.rs
+Running tests/aperture_core.rs
+test result: ok. 1319 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 36.31s
+Running tests/driven_agents.rs
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 260.54s
+Running tests/mcp_servers.rs
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.26s
+Running tests/mission_e2e.rs
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 23.43s
+
+== windows-latest (job 158234927252)
+Running unittests src\main.rs
+test result: ok. 1282 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 48.16s
+Running tests\aperture_core.rs
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+Running tests\driven_agents.rs
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests\mcp_servers.rs
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests\mission_e2e.rs
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running unittests src\main.rs
+test result: ok. 1282 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 46.97s
+Running tests\aperture_core.rs
+test result: ok. 29 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+Running tests\driven_agents.rs
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests\mcp_servers.rs
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+Running tests\mission_e2e.rs
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s

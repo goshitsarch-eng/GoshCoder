@@ -38,7 +38,7 @@ and [evidence index](docs/evidence/index.md) separate implementation checks,
 release-time records, and unverified claims. `.goshdocs-baseline.json` preserves
 historical findings; new documentation debt must not be added to it silently.
 
-## Current state: 3.0.2 (unreleased)
+## Current state: 3.0.2 (2026-12-23)
 
 3.0.2 corrects how Engineering Lead decisions are carried out and how failed
 verification is explained; see **3.0.2** in `CHANGELOG.md`. Where it lives:
@@ -2071,12 +2071,12 @@ from it:
 
 ## Cutting a release
 
-`.github/workflows/release.yml` publishes a release:
+`.github/workflows/release.yml` drafts a release, and you publish it:
 
-1. Bump the version in all five places that carry it: `Cargo.toml` (and
-   `Cargo.lock`, which `cargo build` rewrites), the `x.y.z-dev+` fallback in
-   the `Makefile`, `install.sh` and `install.ps1`. Skipping this is how two
-   Go-era releases shipped from a tree that still claimed the previous version.
+1. Bump the version in `Cargo.toml` (and `Cargo.lock`, which `cargo build`
+   rewrites) and in the handbook (`docs/handbook/src`, then run its
+   `build.py`), and date the changelog entry. `scripts/check-docs.sh` compares
+   them. The `Makefile` and both installers read `Cargo.toml`.
 2. Merge to `main`, then push a `vX.Y.Z` tag (or run the workflow by hand
    from the Actions tab, naming the tag).
 3. The workflow validates the tag, runs `make check`, builds the archives
@@ -2084,10 +2084,15 @@ from it:
    cross-compiled with cargo-zigbuild) and macOS (both Apple targets,
    natively: reqwest's rustls backend links the Security framework, which
    needs the macOS SDK), writes one `checksums.txt` over all of them, and
-   publishes the GitHub release. A tag with a `-` suffix is published as a
+   creates a draft release. A tag with a `-` suffix is marked as a
    pre-release, because both installers follow `releases/latest`.
+4. The draft is not public. Download its archives (`gh release download
+   vX.Y.Z`), compare them with `checksums.txt`, and scan the Windows binary
+   with Microsoft Defender. Investigate a detection; do not work around it.
+5. Write the release notes and publish: `gh release edit vX.Y.Z
+   --draft=false --latest` (for a pre-release, without `--latest`).
 
-Only the publishing job can write to the repository; every other job reads
+Only the drafting job can write to the repository; every other job reads
 only, and checkouts do not keep the token (handbook finding F-45).
 
 The tag must match `v1.2.3` or `v1.2.3-rc.1`. The build stamps the version

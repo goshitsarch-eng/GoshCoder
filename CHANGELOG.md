@@ -29,7 +29,7 @@ was not executed for 2.4.3 because the GoshDocs CLI is not installed on the
 release workstation; documentation updates were verified manually against the
 GoshDocs editorial and release rules.
 
-## [3.0.2] - Unreleased
+## [3.0.2] - 2026-12-23
 
 A maintenance release for the first production failure of the 3.x engine: an
 assignment that was done but not verified, whose Engineering Lead asked for an

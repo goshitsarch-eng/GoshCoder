@@ -26,14 +26,15 @@ evidence:
       runs of the unit tests by themselves. Three unit tests that need an
       explicit opt-in are ignored.
   - type: test
-    path: https://github.com/goshitsarch-eng/GoshCoder/actions/runs/51228243905
+    path: artifacts/ci-tests-51228243905.txt
     command: the build-and-test jobs of .github/workflows/ci.yml, ordinary and hermetic
     result: >-
       ubuntu-latest 1320 unit and 64 integration tests, macos-latest 1319 and
       64, windows-latest 1282 and 29; 0 failed; both passes
     environment: GitHub-hosted runners, pull request 29 at bb10446
     limitations: >-
-      The logs expire with the run. driven_agents, mcp_servers and mission_e2e
+      Extracted from the logs, which expire with the run. driven_agents,
+      mcp_servers and mission_e2e
       are compiled for Unix only: on Windows they run no tests, and driven
       missions there are covered by the live records only.
   - type: test

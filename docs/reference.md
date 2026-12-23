@@ -290,8 +290,9 @@ cargo-zigbuild (`make tools`), a Linux `make dist` needs `zig`, `zip`,
 `python3` and the targets added with `rustup target add`.
 `scripts/release-roundtrip.sh` builds a Linux archive, serves it locally and
 runs the real `install.sh` against it, including a tampered copy it must
-refuse. CI runs it on every pull request, and `release.yml` publishes a
-release when a `v*` tag is pushed.
+refuse. CI runs it on every pull request, and `release.yml` drafts a
+release when a `v*` tag is pushed; it is published by hand once its archives
+are checked.
 
 **First run**
 

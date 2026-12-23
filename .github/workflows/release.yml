@@ -1,8 +1,10 @@
 name: Release
 
-# Publishes a GitHub release with archives for Linux (amd64, arm64), macOS
+# Drafts a GitHub release with archives for Linux (amd64, arm64), macOS
 # (amd64, arm64) and Windows (amd64), plus the checksums.txt both installers
-# verify against. Push a v* tag, or run it by hand and name the tag.
+# verify against. Push a v* tag, or run it by hand and name the tag. The draft
+# is not public and no installer sees it: check its archives, scan the Windows
+# binary, then publish it (CONTINUE.md, "Cutting a release").
 
 on:
   push:
@@ -104,7 +106,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: publish the release
+    name: draft the release
     needs: [tag, build]
     runs-on: ubuntu-latest
     # The only job that can write to the repository.
@@ -122,7 +124,7 @@ jobs:
           ls -la
           sha256sum *.tar.gz *.zip > checksums.txt
           cat checksums.txt
-      - name: Create the release
+      - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -134,4 +136,4 @@ jobs:
           # Both installers follow releases/latest, so a release candidate
           # must never become it.
           if [ "$PRERELEASE" = "true" ]; then flags="--prerelease"; fi
-          gh release create "$TAG" dist/* --title "GoshCoder $TAG" --generate-notes --target "$TARGET" $flags
+          gh release create "$TAG" dist/* --draft --title "GoshCoder $TAG" --generate-notes --target "$TARGET" $flags
