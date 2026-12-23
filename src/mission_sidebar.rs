@@ -421,6 +421,14 @@ fn lifecycle_card(
             metrics.verification_runs, metrics.verification_failures
         ),
     ));
+    if let Some(blocker) = m
+        .current()
+        .and_then(|a| m.last_verification(a.id))
+        .filter(|v| v.finished_at_ms.is_some())
+        .and_then(|v| m.blockers_of(v).first().map(|b| b.describe()))
+    {
+        details.push(("Held up by".to_owned(), first_line(&blocker)));
+    }
     if metrics.human_requests > 0 {
         details.push((
             "Human".to_owned(),
@@ -737,6 +745,7 @@ fn purpose_label(purpose: crate::mission::ReviewPurpose) -> &'static str {
         DecisionVerification => "decision verification",
         Audit => "audit",
         Consultation => "consultation",
+        Diagnostic => "diagnostic review",
     }
 }
 

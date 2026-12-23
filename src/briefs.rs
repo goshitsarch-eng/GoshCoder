@@ -17,9 +17,10 @@ use std::fmt::Write as _;
 use crate::mission::{
     AdvisorVerdict, Assignment, AssignmentKind, AssignmentOrigin, CompletionClaim, DecisionTrigger,
     DispatchKind, DisputeReason, FindingSeverity, FindingStatus, HumanDecision, HumanRequestKind,
-    LeadVerdict, Mission, ReviewPurpose, RoadmapPhaseStatus, TemporaryKind, clip,
+    LeadVerdict, Mission, ReviewPurpose, RoadmapPhaseStatus, TemporaryKind, VerificationOutcome,
+    VerificationRecord, clip,
 };
-use crate::orchestrator::Policy;
+use crate::orchestrator::{self, Policy};
 
 /// The Advisor's standing instructions.
 pub const ADVISOR_SYSTEM: &str = "You are the Advisor on a three-role AI engineering team: a Coder does the work, you review it independently, and an Engineering Lead settles technical disagreements and directs recovery. The human project owner set the mission and its boundaries and is not consulted for technical matters. You change nothing. If you have reading tools, use them to check evidence; if you have none, judge from the evidence given and say what you could not check. Be concrete and actionable: name files, commands and observed behavior. Classify every finding as blocking, non-blocking or optional, and reserve blocking for defects the assignment cannot complete with. Answer in the sections the message asks for.";
@@ -244,9 +245,16 @@ fn decisions_section(
         };
         let _ = writeln!(
             out,
-            "- Decision #{}: {}. {}",
+            "- Decision #{}: {}{}. {}",
             decision.id,
             decision.verdict.title(),
+            decision
+                .carried_out_as
+                .map(|verdict| format!(
+                    " (already done on the same evidence, so carried out as: {})",
+                    verdict.title()
+                ))
+                .unwrap_or_default(),
             clip(&decision.rationale, 600)
         );
         for directive in &decision.directives {
@@ -259,6 +267,50 @@ fn decisions_section(
             let _ = writeln!(out, "  {}", clip(text.trim(), 1_200).replace('\n', "\n  "));
         }
     }
+}
+
+/// A verification record in full: its outcome, every reason it did not pass
+/// and, within `limit` characters, the runs it was read from.
+pub fn verification_summary(
+    mission: &Mission,
+    record: &VerificationRecord,
+    limit: usize,
+) -> String {
+    let mut out = String::new();
+    out.push_str(match record.outcome {
+        VerificationOutcome::Passed => "passed",
+        VerificationOutcome::Failed => "FAILED",
+        VerificationOutcome::Unverifiable => "unverifiable (never counts as passed)",
+    });
+    if !record.commands.is_empty() {
+        let commands: Vec<String> = record.commands.iter().map(|c| format!("`{c}`")).collect();
+        let _ = write!(out, " for {}", commands.join(", "));
+    }
+    out.push('.');
+    if record.outcome != VerificationOutcome::Passed {
+        let blockers = mission.blockers_of(record);
+        if blockers.is_empty() {
+            out.push_str("\nThe exact reason was not recorded.");
+        } else {
+            out.push_str("\nExactly what stands in the way:");
+            for blocker in &blockers {
+                let _ = write!(out, "\n- {}", blocker.describe());
+            }
+        }
+    }
+    if let Some(assignment) = mission.assignment(record.assignment_id) {
+        for settled in &assignment.settled_failures {
+            let _ = write!(
+                out,
+                "\nSet aside by Advisor review #{}: the earlier failure of `{}`: {}",
+                settled.review_id, settled.check, settled.reason
+            );
+        }
+    }
+    if !record.detail.is_empty() {
+        let _ = write!(out, "\nObserved runs:\n{}", clip(&record.detail, limit));
+    }
+    out
 }
 
 fn verification_section(
@@ -298,19 +350,9 @@ fn verification_section(
     {
         let _ = writeln!(
             out,
-            "Last verification record #{}: {}{}",
+            "Last verification record #{}: {}",
             record.id,
-            match record.outcome {
-                crate::mission::VerificationOutcome::Passed => "passed",
-                crate::mission::VerificationOutcome::Failed => "FAILED",
-                crate::mission::VerificationOutcome::Unverifiable =>
-                    "unverifiable (never counts as passed)",
-            },
-            if record.detail.is_empty() {
-                String::new()
-            } else {
-                format!(". {}", clip(&record.detail, 800))
-            }
+            verification_summary(mission, record, 1_500)
         );
     }
 }
@@ -485,28 +527,44 @@ pub fn coder_brief(
             }
             let _ = writeln!(
                 out,
-                "\nThe decision is binding within the authorization boundaries. Implement it, verify, and claim completion."
+                "\nThe decision is binding within the authorization boundaries. Your part of it is the work on the files and the evidence; a review, a verification run or a new session it mentions is GoshCoder's to start, not yours. Do your part, verify, and claim completion."
             );
         }
         DispatchKind::CoderFixVerification {
             verification_id, ..
         } => {
-            let _ = writeln!(
-                out,
-                "\n## This turn: verification #{verification_id} did not pass"
-            );
-            if let Some(record) = mission.verification(*verification_id) {
-                let _ = writeln!(out, "Outcome: {:?}.", record.outcome);
-                for command in &record.commands {
-                    let _ = writeln!(out, "- `{command}`");
-                }
-                if !record.detail.is_empty() {
-                    let _ = writeln!(out, "\n{}", clip(&record.detail, 6_000));
-                }
+            let record = mission.verification(*verification_id);
+            let _ = match record {
+                Some(record) if record.outcome == VerificationOutcome::Passed => writeln!(
+                    out,
+                    "\n## This turn: verify the files as they are now\nVerification #{verification_id} passed, and the files have changed since."
+                ),
+                Some(record) => writeln!(
+                    out,
+                    "\n## This turn: verification #{verification_id} did not pass\nOutcome: {}",
+                    verification_summary(mission, record, 6_000)
+                ),
+                None => writeln!(out, "\n## This turn: verify the work"),
+            };
+            // A diagnosis newer than the record found nothing to rework.
+            if let Some(review) = assignment
+                .and_then(|a| a.reviews.last())
+                .and_then(|id| mission.review(*id))
+                .filter(|review| {
+                    review.purpose == ReviewPurpose::Diagnostic
+                        && record.is_none_or(|r| review.id > r.id)
+                })
+            {
+                let _ = writeln!(
+                    out,
+                    "\nThe Advisor has looked at this candidate since (diagnostic review #{}) and found no blocking defect: {}\nSo do not rework it. This turn is for evidence: run every check that applies to the files as they are.",
+                    review.id,
+                    clip(&review.summary, 1_200)
+                );
             }
             let _ = writeln!(
                 out,
-                "\nInvestigate and fix the cause. If the result was unverifiable, run the verification so its exit status is observable (foreground, unpiped, no `&`, no `| tee` without `set -o pipefail`). Then claim completion again."
+                "\nDeal with each reason above. A check that found a defect: fix it and run the check again. A check whose command line was wrong: run the corrected check. No passing check on the current files: run the project's tests and build after your last edit. Run them so the exit status is observable (foreground, unpiped, no `&`, no `| tee` without `set -o pipefail`). Then claim completion again. If an earlier failure says nothing about the work and cannot be run again, say so and why in your report; the Advisor can set it aside."
             );
         }
         DispatchKind::CoderHumanDirection { request_id, .. } => {
@@ -574,6 +632,10 @@ pub fn coder_brief(
     }
     let _ = writeln!(
         out,
+        "- GoshCoder alone starts Advisor reviews, the verification after your claim, new sessions, checkpoints and the return to the parent assignment. You have no way to start them and are never expected to: when your part is done, claim completion and they follow."
+    );
+    let _ = writeln!(
+        out,
         "- When the assignment is complete and verified, end your reply with `{COMPLETE_MARKER}` on its own line, after a short report of what changed and how it was verified."
     );
     let _ = writeln!(
@@ -597,6 +659,8 @@ pub fn coder_brief(
 // Advisor
 
 const ADVISOR_FORMAT: &str = "## Reply format (exactly these sections)\n\n## Verdict\nOne of: `proceed`, `revise`, `escalate`, `authorization-concern`.\n\n## Findings\nOne bullet per finding, each starting with its class: `- [blocking] ...`, `- [non-blocking] ...`, `- [optional] ...`. A blocking finding is a defect the assignment cannot complete with (incorrect behavior, failing or missing verification for the claimed change, a security or data-loss risk, a violation of the authorization boundaries). Preferences about style or architecture that the work does not require are optional, never blocking.\n\n## Summary\nThree to eight sentences for the record: what you examined, what you concluded, and why.\n\nUse `revise` only with at least one blocking finding. Use `escalate` when you and the Coder disagree on a technical matter you believe the Engineering Lead must settle. Use `authorization-concern` only when the work appears to cross a project-owner boundary. Do not restate a blocking finding the Coder has addressed; if the same defect truly remains after a revision, say so plainly: the engine will take the disagreement to the Engineering Lead rather than cycling it.";
+
+const DIAGNOSTIC_FORMAT: &str = "Because this is a diagnostic review, add one more section:\n\n## Superseded checks\nOne bullet per failed check listed above (C1, C2, …) that says nothing about the candidate as it is now, such as a throwaway probe, a mistyped command line, or a run that a later check has replaced: `- C1: why, and what covers the same ground instead`. Write `none` if there is none. A check you leave out keeps blocking verification until it passes, and one that fails on the files as they are now cannot be set aside.";
 
 /// The brief for a review or an audit.
 pub fn advisor_brief(
@@ -631,9 +695,20 @@ pub fn advisor_brief(
                         "The Coder revised the work after your previous findings.",
                     ReviewPurpose::DecisionVerification =>
                         "The Coder carried out an Engineering Lead decision; verify that the decision was implemented as directed and that the result is sound.",
+                    ReviewPurpose::Diagnostic =>
+                        "The candidate as it stands, unchanged, at the Engineering Lead's or the engine's request. Its verification has not passed, so this is a diagnosis and not the review that approves it. `proceed` means you found no blocking defect in the candidate: it then goes to a fresh verification and after that to a completion review. It approves, completes and commits nothing. Judge the candidate itself, and what its failed checks really say. That verification or approval is still missing is known and enforced by the engine; do not raise it as a finding. The Engineering Lead's directives, below, say what to look at.",
                     ReviewPurpose::Audit | ReviewPurpose::Consultation => "",
                 }
             );
+            if *purpose == ReviewPurpose::Diagnostic {
+                let standing = mission.standing_failures(*assignment_id);
+                if !standing.is_empty() {
+                    let _ = writeln!(out, "\n### Failed checks held against the candidate");
+                    for (index, failure) in standing.iter().enumerate() {
+                        let _ = writeln!(out, "- C{}: {}", index + 1, failure.describe());
+                    }
+                }
+            }
             if !evidence.coder_summary.is_empty() {
                 let _ = writeln!(
                     out,
@@ -737,13 +812,22 @@ pub fn advisor_brief(
     }
     authorization_section(mission, &mut out);
     let _ = writeln!(out, "\n{ADVISOR_FORMAT}");
+    if matches!(
+        kind,
+        DispatchKind::AdvisorReview {
+            purpose: ReviewPurpose::Diagnostic,
+            ..
+        }
+    ) {
+        let _ = writeln!(out, "\n{DIAGNOSTIC_FORMAT}");
+    }
     out
 }
 
 // ---------------------------------------------------------------------------
 // Engineering Lead
 
-const LEAD_FORMAT: &str = "## Reply format (exactly these sections)\n\n## Decision\nOne of: `continue` (the Coder's current approach stands), `alternative` (adopt the alternative you describe), `corrective-work` (specific corrections before the work can complete), `gather-evidence` (name the evidence; allowed once per dispute), `repeat-verification`, `resolve-dispute` (your own resolution of the disagreement, spelled out in the directives), `recover` (an operational recovery step), `request-human` (only for a decision that genuinely belongs to the project owner), `stop` (an unrecoverable condition after reasonable investigation).\n\n## Rationale\nThe technical reasoning, grounded in the evidence.\n\n## Directives\nOne bullet per concrete instruction to the Coder. Empty for `continue` unless something must change.\n\n## Advisor verifies\n`yes` or `no`: whether the Advisor must verify the outcome.\n\n## Human decision kind\nOnly with `request-human`: one of `scope-expansion`, `additional-expenditure`, `external-action`, `destructive-action`, `missing-credentials`, `unavailable-infrastructure`, `safety-or-authorization-concern`, `unrecoverable-condition`.\n\nYour decision is binding within the authorization boundaries. You cannot widen scope, raise a budget, authorize publication or waive mandatory verification; a request to do any of those is `request-human`. Routine architecture, implementation, sequencing and verification questions are yours to decide, not the project owner's.";
+const LEAD_FORMAT: &str = "## Reply format (exactly these sections)\n\n## Decision\nOne action, by its keyword alone. GoshCoder carries it out itself; nobody else can start a review, a verification run or a session, so do not direct the Coder to.\n\nThe Coder works:\n- `corrective-work`: the Coder makes the corrections you list.\n- `alternative`: the Coder adopts the alternative approach you describe.\n- `continue`: the Coder's current approach stands.\n- `resolve-dispute`: the Coder follows your own resolution of the disagreement, spelled out in the directives.\n- `gather-evidence`: the Coder collects the evidence you name (once per dispute).\n\nThe candidate is examined as it is:\n- `advisor-review`: the Advisor reviews the unchanged candidate next, with no Coder turn first, even when verification has failed or is incomplete. It diagnoses: it finds defects and can set aside earlier failed runs that say nothing about the work. It does not approve, complete or commit anything.\n- `repeat-verification`: the unchanged candidate is verified again.\n\nOperation:\n- `recover`: the Coder goes on in a fresh session. Only when the session itself is the problem; it starts no review and no verification.\n- `request-human`: only for a decision that genuinely belongs to the project owner.\n- `stop`: an unrecoverable condition after reasonable investigation.\n\nThe same action on unchanged files and evidence gives the same result; GoshCoder takes the next distinct step instead of repeating one.\n\n## Rationale\nThe technical reasoning, grounded in the evidence.\n\n## Directives\nOne bullet per concrete instruction to whoever carries the action out: the Coder, or for `advisor-review` the Advisor (what to examine). Directives never start anything by themselves; the action does. Empty for `continue` unless something must change.\n\n## Advisor verifies\n`yes` or `no`: whether the Advisor must check the outcome of work you direct, once that work has passed verification. It does not dispatch a review now; `advisor-review` does.\n\n## Human decision kind\nOnly with `request-human`: one of `scope-expansion`, `additional-expenditure`, `external-action`, `destructive-action`, `missing-credentials`, `unavailable-infrastructure`, `safety-or-authorization-concern`, `unrecoverable-condition`.\n\nYour decision is binding within the authorization boundaries. You cannot widen scope, raise a budget, authorize publication or waive mandatory verification; a request to do any of those is `request-human`. Routine architecture, implementation, sequencing and verification questions are yours to decide, not the project owner's.";
 
 /// The brief for an Engineering Lead decision.
 pub fn lead_brief(
@@ -832,7 +916,7 @@ pub fn lead_brief(
         DecisionTrigger::Stall { .. } => {
             let _ = writeln!(
                 out,
-                "The Coder is not making progress: either it ended turns without acting, or it has spent {} turns on this assignment since your last decision. Decide whether the approach should change, what the Coder should do next, or whether the assignment should be split or re-sequenced.",
+                "The Coder is not making progress: it ended turns without acting, or its last turns changed neither the files nor the evidence, or it has spent many turns on this assignment since your last decision ({} so far). Decide whether the approach should change, what the Coder should do next, or whether the assignment should be split or re-sequenced.",
                 assignment
                     .map(|a| a.coder_turns.saturating_sub(a.turns_at_last_decision))
                     .unwrap_or_default()
@@ -855,10 +939,14 @@ pub fn lead_brief(
             {
                 let _ = writeln!(
                     out,
-                    "- Verification #{}: {:?}. {}",
+                    "- Verification #{} of files `{}`: {}",
                     record.id,
-                    record.outcome,
-                    clip(&record.detail, 1_500)
+                    record
+                        .implementation_digest
+                        .chars()
+                        .take(12)
+                        .collect::<String>(),
+                    verification_summary(mission, record, 1_500)
                 );
             }
         }
@@ -888,6 +976,28 @@ pub fn lead_brief(
             );
         }
     }
+    if let Some(assignment) = assignment {
+        let tried = orchestrator::steps_tried(mission, assignment.id, policy);
+        if !tried.is_empty() {
+            let _ = writeln!(
+                out,
+                "\n## Already done on these very files and this evidence\nNothing below moved either of them."
+            );
+            for step in tried {
+                let _ = writeln!(
+                    out,
+                    "- {}: {} time(s){}",
+                    step.step,
+                    step.times,
+                    if step.exhausted {
+                        "; not available again until something changes"
+                    } else {
+                        ""
+                    }
+                );
+            }
+        }
+    }
     roadmap_section(mission, &mut out);
     findings_section(mission, assignment, &mut out);
     decisions_section(mission, assignment, texts, &mut out);
@@ -905,12 +1015,15 @@ pub struct ParsedAdvice {
     pub verdict: AdvisorVerdict,
     pub summary: String,
     pub findings: Vec<(FindingSeverity, String)>,
+    /// Failed checks a diagnostic review set aside: tag or name, and why.
+    pub superseded: Vec<(String, String)>,
 }
 
-const KNOWN_SECTIONS: [&str; 14] = [
+const KNOWN_SECTIONS: [&str; 15] = [
     "verdict",
     "findings",
     "summary",
+    "superseded checks",
     "decision",
     "rationale",
     "directives",
@@ -1124,6 +1237,45 @@ fn group_heading(line: &str) -> Option<Option<FindingSeverity>> {
     (marked || severity.is_some()).then_some(severity)
 }
 
+/// Reads `- C1: reason` or ``- `the check`: reason``, one per line. What
+/// names no check is not read as setting one aside.
+fn parse_superseded(body: &str) -> Vec<(String, String)> {
+    let mut items: Vec<(String, String)> = Vec::new();
+    for line in body.lines() {
+        let line = line.replace("**", "");
+        let trimmed = line.trim();
+        let item = trimmed.trim_start_matches(['-', '*', '•', ' ', '[', '(']);
+        let quoted = item.strip_prefix('`').unwrap_or(item);
+        let digits = quoted
+            .strip_prefix(['C', 'c'])
+            .map(|rest| rest.bytes().take_while(u8::is_ascii_digit).count())
+            .filter(|digits| *digits > 0);
+        let (name, rest) = if let Some(digits) = digits {
+            let (tag, rest) = quoted.split_at(1 + digits);
+            (tag, rest.strip_prefix('`').unwrap_or(rest))
+        } else if let Some((name, rest)) = item
+            .strip_prefix('`')
+            .and_then(|inner| inner.split_once('`'))
+        {
+            (name, rest)
+        } else {
+            // The rest of the reason before it.
+            if let Some((_, reason)) = items.last_mut()
+                && !trimmed.is_empty()
+            {
+                reason.push(' ');
+                reason.push_str(trimmed);
+            }
+            continue;
+        };
+        let reason = rest
+            .trim_start_matches(|c: char| c.is_whitespace() || "]):-–—".contains(c))
+            .trim();
+        items.push((name.trim().to_owned(), reason.to_owned()));
+    }
+    items
+}
+
 /// Reads an Advisor reply in the 3.0 format or the older six-section format.
 pub fn parse_advisor_reply(text: &str) -> ParsedAdvice {
     let secs = sections(text);
@@ -1197,6 +1349,9 @@ pub fn parse_advisor_reply(text: &str) -> ParsedAdvice {
         verdict,
         summary: clip(&summary, 2_000),
         findings,
+        superseded: section(&secs, &["superseded"])
+            .map(parse_superseded)
+            .unwrap_or_default(),
     }
 }
 
@@ -1404,6 +1559,107 @@ mod tests {
         assert!(parsed.findings[0].1.contains("Seen in"));
         assert_eq!(parsed.findings[2].0, FindingSeverity::Optional);
         assert_eq!(parsed.summary, "Looked at the parser and its tests.");
+    }
+
+    #[test]
+    fn superseded_checks_are_read_with_their_reasons() {
+        let parsed = parse_advisor_reply(
+            "## Verdict\nproceed\n\n## Findings\nnone\n\n## Summary\nFine.\n\n## Superseded checks\n- C1: `p.c` was a throwaway probe\n  that the suite covers\n- **[C2]** \u{2014} mistyped\n- `cc && ./probe`: replaced\n- C3\n",
+        );
+        assert_eq!(parsed.verdict, AdvisorVerdict::Proceed);
+        assert_eq!(parsed.summary, "Fine.");
+        let read: Vec<(&str, &str)> = parsed
+            .superseded
+            .iter()
+            .map(|(check, why)| (check.as_str(), why.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("C1", "`p.c` was a throwaway probe that the suite covers"),
+                ("C2", "mistyped"),
+                ("cc && ./probe", "replaced"),
+                ("C3", ""),
+            ]
+        );
+        for nothing in ["none", "None.", "- none", ""] {
+            assert!(parse_superseded(nothing).is_empty(), "{nothing}");
+        }
+    }
+
+    #[test]
+    fn briefs_name_every_reason_and_who_starts_what() {
+        use crate::mission::{BlockerKind, VerificationBlocker};
+        let mut mission = Mission::new("/w", "Build it.", 1);
+        let id = 24;
+        mission.assignments.push(Assignment {
+            id,
+            title: "Build it".into(),
+            ..Assignment::default()
+        });
+        mission.current_assignment = Some(id);
+        let probe = VerificationBlocker {
+            kind: BlockerKind::FailedEarlier,
+            check: "cc && ./probe".into(),
+            changes_since: 19,
+            last_run_at_ms: 3,
+            detail: String::new(),
+        };
+        mission.assignment_mut(id).unwrap().open_failures = Some(vec![probe.clone()]);
+        // More runs than any brief has room for, none of them the reason.
+        mission.verifications.push(VerificationRecord {
+            id: 41,
+            assignment_id: id,
+            outcome: VerificationOutcome::Failed,
+            detail: "`make test`: passed; current\n".repeat(400),
+            blockers: vec![probe],
+            finished_at_ms: Some(4),
+            ..VerificationRecord::default()
+        });
+        let policy = Policy::default();
+        let reason = "`cc && ./probe`: FAILED on its last run, before the last 19 file change(s)";
+        let lead = lead_brief(
+            &mission,
+            &DecisionTrigger::VerificationFailure { assignment_id: id },
+            &policy,
+            &no_texts,
+        );
+        assert!(lead.contains(reason), "{lead}");
+        for verdict in LeadVerdict::ALL {
+            assert!(
+                lead.contains(&format!("- `{}`:", verdict.as_str())),
+                "{verdict:?} is not offered"
+            );
+        }
+        let coder = coder_brief(
+            &mission,
+            &DispatchKind::CoderFixVerification {
+                assignment_id: id,
+                verification_id: 41,
+            },
+            &policy,
+            &CoderContext::default(),
+            &no_texts,
+        );
+        assert!(coder.contains(reason), "{coder}");
+        assert!(coder.contains("GoshCoder alone starts Advisor reviews"));
+        let review = |purpose| {
+            advisor_brief(
+                &mission,
+                &DispatchKind::AdvisorReview {
+                    assignment_id: id,
+                    round: 1,
+                    purpose,
+                },
+                &policy,
+                &ReviewEvidence::default(),
+                &no_texts,
+            )
+        };
+        let diagnostic = review(ReviewPurpose::Diagnostic);
+        assert!(diagnostic.contains("- C1: `cc && ./probe`"), "{diagnostic}");
+        assert!(diagnostic.contains("## Superseded checks"));
+        assert!(!review(ReviewPurpose::Completion).contains("## Superseded checks"));
     }
 
     #[test]

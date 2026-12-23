@@ -52,6 +52,7 @@ use crate::{
     agent,
     catalog::Catalog,
     llm,
+    mission::{SettledFailure, VerificationBlocker},
     session::{SessionCustomRecorder, SessionNoticeSender, SessionRuntime},
     stream,
     tools::Workspace,
@@ -2639,11 +2640,37 @@ impl AdvisorRuntime {
     pub fn has_fresh_passing_checks(&self) -> bool {
         let state = lock(&self.core.state);
         let snap = state.tracker.snapshot();
-        let (confirmed, _) = state.tracker.check_split();
-        !confirmed.is_empty()
+        state.tracker.has_fresh_passing_check()
             && !state.tracker.has_failed_checks()
             && !state.tracker.background_pending()
             && !snap.checks_stale
+    }
+
+    /// What the Coder's own runs come to for a mission: the checks that pass
+    /// on the files as they are now, every reason that is not enough, and the
+    /// check report.
+    pub fn verification_report(&self) -> (Vec<String>, Vec<VerificationBlocker>, Vec<String>) {
+        let state = lock(&self.core.state);
+        let (mut report, others) = state.tracker.check_split();
+        report.extend(others);
+        (
+            state.tracker.fresh_passes(),
+            state.tracker.verification_blockers(),
+            report,
+        )
+    }
+
+    /// Squares the checks seen by this process with the mission's record:
+    /// failures from before a restart still stand, and those a review has set
+    /// aside no longer do.
+    pub fn square_checks_with_record(
+        &self,
+        standing: &[VerificationBlocker],
+        settled: &[SettledFailure],
+    ) {
+        let mut state = lock(&self.core.state);
+        state.tracker.carry_failures(standing);
+        state.tracker.forget_failures(settled);
     }
 
     /// Whether the advisor tracker currently holds any unresolved failing check.

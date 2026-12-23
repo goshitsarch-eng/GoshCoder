@@ -339,6 +339,12 @@ def run_turn(session, turn, text):
                      open(notes).read() if os.path.exists(notes) else "", stream=False)
             # A consultation may come in two steps; what was said in the
             # first still counts in the second.
+            if "you are the engineering lead" in lower and "stale probe" in lower:
+                # Asks for a review of the unchanged work, by the action for it
+                # where the brief offers one and in words where it does not.
+                offered = "`advisor-review`" in lower
+                say(session, turn, "## Decision\n" + ("advisor-review" if offered else "recover") + "\n\n## Rationale\nThe work is unchanged and its tests pass; it needs an independent review, not another Coder turn.\n\n## Directives\n- Dispatch the Advisor to review the unchanged candidate. Do not change any file first.\n\n## Advisor verifies\nyes\n")
+                return finish(session, turn)
             if "you are the engineering lead" in lower:
                 say(session, turn, "## Decision\ncorrective-work\n\n## Rationale\nThe accent defect is real and small; fix it rather than argue.\n\n## Directives\n- Fold accents before slugging and add a test.\n\n## Advisor verifies\nyes\n")
                 return finish(session, turn)

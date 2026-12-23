@@ -48,6 +48,7 @@ use crate::advisor::{
     ArbitrationOutcome, ArbitrationVerdict, Category, GATE_PREFIX, RESPONSE_TOOL_NAME, Rules,
     Stance, Status, TOOL_NAME,
 };
+use crate::mission::{BlockerKind, SettledFailure, VerificationBlocker};
 
 /// Blocked calls in a row, with no consultation between them, before the run
 /// is paused for the user. A model that keeps retrying a gated call is not
@@ -573,6 +574,11 @@ struct Check {
     /// after it whatever it did: then all that is known of a run that did
     /// not fail is that nothing in its output said it had.
     reliable: bool,
+    /// When it last ran.
+    at_ms: i64,
+    /// It failed because the shell did not find a program, so nothing ran
+    /// that could say anything about the work.
+    not_started: bool,
 }
 
 /// What a consultation settled.
@@ -1557,8 +1563,14 @@ fn simple(segment: &Segment) -> Option<Simple<'_>> {
             _ => break,
         }
     }
+    // `$out=cargo test`: PowerShell's assignment with no spaces runs what is
+    // on its right.
+    let program = Some(words[0].as_str())
+        .filter(|word| word.starts_with('$') && !quoted.first().copied().unwrap_or(false))
+        .and_then(|word| word.split_once('='))
+        .map_or(words[0].as_str(), |(_, right)| right);
     Some(Simple {
-        program: basename(&words[0]).to_ascii_lowercase(),
+        program: basename(program).to_ascii_lowercase(),
         args: &words[1..],
         args_quoted: quoted.get(1..).unwrap_or(&[]),
         elevated,
@@ -1691,6 +1703,48 @@ const INTERPRETERS: &[&str] = &[
     "python", "python3", "node", "ruby", "perl", "bash", "sh", "zsh", "php", "lua", "tsx",
     "ts-node",
 ];
+
+/// Whether a word in a command's place can name a program at all, so that
+/// how it ended says something. PowerShell prints values and reads
+/// properties in that place (`$_.Line.Trim()`, `.Count`, `[Math]::Max(…)`,
+/// `"$($_.Name) …"`, `"==="`); none of those is a check, passed or failed.
+fn names_a_program(program: &str) -> bool {
+    let identifier = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    };
+    // A variable on its own may hold a program (`$CC`, `$env:PYTHON`); what
+    // is read from one, and the pipeline's own `$_`, does not.
+    if let Some(variable) = program.strip_prefix('$') {
+        let variable = variable.strip_prefix("env:").unwrap_or(variable);
+        let variable = variable
+            .strip_prefix('{')
+            .and_then(|inner| inner.strip_suffix('}'))
+            .unwrap_or(variable);
+        return variable != "_" && identifier(variable);
+    }
+    program
+        .chars()
+        .next()
+        .is_some_and(|first| first.is_alphanumeric() || first == '_')
+        && !program.contains("$(")
+        && !program.contains("$_")
+        && !program
+            .chars()
+            .any(|character| character.is_control() || "()[]{}<>:;,=?|*\"'`".contains(character))
+        && (!program.contains(' ') || has_program_extension(program))
+}
+
+fn has_program_extension(program: &str) -> bool {
+    program.rsplit_once('.').is_some_and(|(_, extension)| {
+        extension.eq_ignore_ascii_case("exe")
+            || SCRIPT_CHECK_EXTENSIONS
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(extension))
+    })
+}
 
 /// The label a command is followed by across runs.
 fn label(command: &Simple<'_>) -> String {
@@ -2727,7 +2781,7 @@ fn analyze_shell_at(command: &str, depth: usize) -> Shell {
             if shell.risk.is_none() {
                 shell.risk = risk_of(&command, previous.as_deref(), segment, &lowered);
             }
-            if !is_routine(&command) {
+            if !is_routine(&command) && names_a_program(&command.program) {
                 if detached {
                     behind.push(label(&command));
                 } else {
@@ -3165,7 +3219,7 @@ fn script_block(command: &Simple<'_>) -> Option<String> {
         word == "{" && !command.args_quoted.get(i).copied().unwrap_or(false)
     })?;
     let mut depth = 0_usize;
-    let mut body = Vec::new();
+    let mut body: Vec<String> = Vec::new();
     for (i, word) in command.args[open + 1..].iter().enumerate() {
         let quoted = command
             .args_quoted
@@ -3174,15 +3228,18 @@ fn script_block(command: &Simple<'_>) -> Option<String> {
             .unwrap_or(false);
         if !quoted && word == "{" {
             depth += 1;
-            body.push(word.as_str());
+            body.push(word.clone());
         } else if !quoted && word == "}" {
             if depth == 0 {
                 break;
             }
             depth -= 1;
-            body.push(word.as_str());
+            body.push(word.clone());
+        } else if quoted && word.contains(char::is_whitespace) && !word.contains(['"', '`']) {
+            // Read again below: a sentence in quotes stays one word.
+            body.push(format!("\"{word}\""));
         } else {
-            body.push(word.as_str());
+            body.push(word.clone());
         }
     }
     let joined = body.join(" ");
@@ -3271,6 +3328,25 @@ fn reports_exit(from: &[Segment], errexit: bool, pipefail: bool) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether the shell did not find the program a check is named after. A
+/// script that ran and missed a tool of its own is a check that failed.
+fn program_not_found(output: &str, signature: &str) -> bool {
+    let named = |program: &str| {
+        let program = basename(program.trim_matches(['\'', '"', '`'])).to_ascii_lowercase();
+        !program.is_empty() && signature.split_whitespace().any(|word| word == program)
+    };
+    output.lines().any(|line| {
+        if let Some((before, _)) = line.split_once(": command not found") {
+            return named(before.rsplit(": ").next().unwrap_or(before).trim());
+        }
+        // cmd: 'x' is not recognized …; PowerShell: The term 'x' is not
+        // recognized …
+        line.split_once("' is not recognized as")
+            .and_then(|(before, _)| before.rsplit_once('\''))
+            .is_some_and(|(_, program)| named(program))
+    })
 }
 
 /// Whether output carries one of the unmistakable failure lines of a common
@@ -5196,6 +5272,8 @@ impl Tracker {
                 order: self.task.check_runs,
                 verifies,
                 reliable: exit_reliable,
+                at_ms: crate::activity::now_ms(),
+                not_started: false,
             },
         );
         if failed {
@@ -5326,7 +5404,19 @@ impl Tracker {
                     .pending
                     .retain(|_, pending| pending.signature != signature);
                 let verifies = !shell.mutating;
-                self.record_check(signature, failed, shell.exit_reliable, epoch, verifies);
+                self.record_check(
+                    signature.clone(),
+                    failed,
+                    shell.exit_reliable,
+                    epoch,
+                    verifies,
+                );
+                if failed
+                    && program_not_found(output, &signature)
+                    && let Some(check) = self.task.checks.get_mut(&signature)
+                {
+                    check.not_started = true;
+                }
                 verifies && !failed && shell.exit_reliable
             }
             _ => false,
@@ -5702,7 +5792,14 @@ impl Tracker {
         checks.sort_by_key(|(_, check)| std::cmp::Reverse(check.order));
         let mut confirmed = Vec::new();
         let mut failed_or_pending = Vec::new();
-        for (command, check) in checks.into_iter().take(16) {
+        // The newest 16, and every failure however old: what holds the work
+        // up is never left out of the report that says why.
+        let shown = checks
+            .into_iter()
+            .enumerate()
+            .filter(|(rank, (_, check))| *rank < 16 || (check.verifies && !check.passed))
+            .map(|(_, entry)| entry);
+        for (command, check) in shown {
             let behind = self.task.epoch.saturating_sub(check.epoch);
             if check.verifies && check.passed && check.reliable && behind == 0 {
                 confirmed.push(format!("`{command}`: passed on its last run; current"));
@@ -5771,6 +5868,129 @@ impl Tracker {
             parts.push("No verifying test or build command has been observed yet.".to_owned());
         }
         parts.join("\n")
+    }
+
+    /// Every reason the checks seen so far do not add up to verified work.
+    /// Empty exactly when a check has reliably passed on the files as they
+    /// are now and nothing is failing, unfinished or newer and out of date.
+    pub fn verification_blockers(&self) -> Vec<VerificationBlocker> {
+        let blocker = |kind: BlockerKind, name: &str, check: &Check| VerificationBlocker {
+            kind,
+            check: name.to_owned(),
+            changes_since: self.task.epoch.saturating_sub(check.epoch),
+            last_run_at_ms: check.at_ms,
+            detail: String::new(),
+        };
+        let failure = |(name, check): (&String, &Check)| {
+            let kind = if check.not_started {
+                BlockerKind::NotStarted
+            } else if self.task.epoch > check.epoch {
+                BlockerKind::FailedEarlier
+            } else {
+                BlockerKind::Failed
+            };
+            blocker(kind, name, check)
+        };
+        let mut blockers: Vec<VerificationBlocker> = self
+            .task
+            .checks
+            .iter()
+            .filter(|(_, check)| check.verifies && !check.passed)
+            .map(failure)
+            .collect();
+        if blockers.is_empty() && self.task.last_check_failed {
+            // The last command followed was a formatter or a fixer.
+            blockers.extend(
+                self.task
+                    .checks
+                    .iter()
+                    .filter(|(_, check)| !check.passed)
+                    .max_by_key(|(_, check)| check.order)
+                    .map(failure),
+            );
+        }
+        blockers.extend(
+            self.task
+                .pending
+                .values()
+                .map(|pending| VerificationBlocker {
+                    kind: BlockerKind::Pending,
+                    check: pending.signature.clone(),
+                    ..VerificationBlocker::default()
+                }),
+        );
+        let out_of_date = self
+            .evidence_problem()
+            .filter(|problem| !problem.running)
+            .map(|problem| problem.reason);
+        if out_of_date.is_some() || !self.has_fresh_passing_check() {
+            blockers.push(VerificationBlocker {
+                kind: BlockerKind::NoFreshPass,
+                detail: out_of_date.unwrap_or_default(),
+                ..VerificationBlocker::default()
+            });
+        }
+        blockers
+    }
+
+    /// The checks that reliably passed on the files as they are now.
+    pub fn fresh_passes(&self) -> Vec<String> {
+        self.task
+            .checks
+            .iter()
+            .filter(|(_, check)| {
+                check.verifies && check.passed && check.reliable && self.task.epoch == check.epoch
+            })
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    /// Takes over failures a record holds from before this process, so that
+    /// restarting is not a way past them. Only into a tracker that has seen
+    /// nothing yet: what it has seen itself is newer.
+    pub fn carry_failures(&mut self, failures: &[VerificationBlocker]) {
+        if self.task.check_runs > 0 {
+            return;
+        }
+        let behind = |failure: &VerificationBlocker| match failure.kind {
+            BlockerKind::FailedEarlier => failure.changes_since.max(1),
+            _ => failure.changes_since,
+        };
+        let oldest = failures.iter().map(behind).max().unwrap_or(0);
+        self.task.epoch = self.task.epoch.max(oldest);
+        for failure in failures.iter().filter(|failure| failure.is_failure()) {
+            self.task.check_runs += 1;
+            self.task.checks.insert(
+                failure.check.clone(),
+                Check {
+                    passed: false,
+                    streak: 1,
+                    epoch: self.task.epoch - behind(failure),
+                    order: self.task.check_runs,
+                    verifies: true,
+                    reliable: false,
+                    at_ms: failure.last_run_at_ms,
+                    not_started: failure.kind == BlockerKind::NotStarted,
+                },
+            );
+        }
+    }
+
+    /// Lets go of failures a review has set aside.
+    pub fn forget_failures(&mut self, settled: &[SettledFailure]) {
+        for settled in settled {
+            let newest = self.task.check_runs;
+            if let Some(check) = self.task.checks.get(&settled.check)
+                && !check.passed
+                && check.at_ms == settled.last_run_at_ms
+            {
+                if check.order == newest {
+                    self.task.last_check_failed = false;
+                }
+                self.task.checks.remove(&settled.check);
+                self.task.failures.remove(&settled.check);
+            }
+        }
     }
 
     /// Whether any observed verifying check is currently failing.
@@ -9738,6 +9958,159 @@ mod tests {
                 .is_ok(),
             "independent arbitrator must be allowed to arbitrate primary-only dispute"
         );
+    }
+
+    fn fresh_tracker() -> Tracker {
+        let mut tracker = Tracker::new(
+            crate::advisor::Settings::default().rules(),
+            Limits::default(),
+        );
+        tracker.user_spoke();
+        tracker
+    }
+
+    fn ran(tracker: &mut Tracker, command: &str, failed: bool, output: &str) {
+        tracker.observe_call(
+            "bash",
+            &BTreeMap::from([("command".to_owned(), json!(command))]),
+            failed,
+            output,
+        );
+    }
+
+    fn edited(tracker: &mut Tracker) {
+        tracker.observe_call(
+            "edit",
+            &BTreeMap::from([("path".to_owned(), json!("src/reset.c"))]),
+            false,
+            "ok",
+        );
+    }
+
+    #[test]
+    fn what_a_listing_prints_is_not_a_check() {
+        // PowerShell that only looks around was followed as checks named
+        // `$($_.name)`, `===` and `$v.detail`, one of them as a failure.
+        for command in [
+            r#"Get-ChildItem | ForEach-Object { "$($_.Name) $($_.Length)" }"#,
+            r#"foreach ($v in $list) { "=== $($v.id)"; $v.detail }"#,
+        ] {
+            assert_eq!(analyze_shell(command).signature, None, "{command}");
+        }
+        // What runs a program still is, however it is reached.
+        for (command, name) in [
+            ("$out = cargo test 2>&1", "cargo test"),
+            ("$out=cargo test", "cargo test"),
+            ("& $env:PYTHON -m unittest", "$env:python"),
+            ("./scripts/regress.sh", "regress"),
+        ] {
+            let signature = analyze_shell(command).signature.unwrap_or_default();
+            assert!(signature.contains(name), "{command}: {signature:?}");
+        }
+    }
+
+    #[test]
+    fn every_failure_is_reported_however_many_checks_ran_since() {
+        let mut tracker = fresh_tracker();
+        ran(&mut tracker, "./probe.sh", true, "probe: wrong answer");
+        edited(&mut tracker);
+        for n in 0..30 {
+            ran(&mut tracker, &format!("./suite{n}.sh"), false, "ok");
+        }
+        assert!(tracker.has_failed_checks());
+        let (_, others) = tracker.check_split();
+        assert!(
+            others.iter().any(|line| line.contains("probe.sh")),
+            "{others:?}"
+        );
+        let blockers = tracker.verification_blockers();
+        assert_eq!(blockers.len(), 1, "{blockers:?}");
+        assert_eq!(blockers[0].kind, BlockerKind::FailedEarlier);
+        assert_eq!(blockers[0].changes_since, 1);
+        assert_eq!(tracker.fresh_passes().len(), 30);
+
+        ran(&mut tracker, "./probe.sh", false, "ok");
+        assert!(tracker.verification_blockers().is_empty());
+    }
+
+    #[test]
+    fn each_kind_of_missing_evidence_has_its_own_reason() {
+        let kinds = |tracker: &Tracker| -> Vec<BlockerKind> {
+            tracker
+                .verification_blockers()
+                .iter()
+                .map(|blocker| blocker.kind)
+                .collect()
+        };
+        let mut tracker = fresh_tracker();
+        assert_eq!(kinds(&tracker), [BlockerKind::NoFreshPass], "nothing ran");
+        ran(&mut tracker, "make test", false, "ok");
+        assert!(kinds(&tracker).is_empty());
+        edited(&mut tracker);
+        assert_eq!(kinds(&tracker), [BlockerKind::NoFreshPass], "out of date");
+        ran(&mut tracker, "make test", true, "2 failed");
+        assert!(kinds(&tracker).contains(&BlockerKind::Failed));
+        ran(&mut tracker, "make test", false, "ok");
+        ran(
+            &mut tracker,
+            "./no-such-tool --check",
+            true,
+            "bash: line 1: ./no-such-tool: command not found",
+        );
+        assert!(kinds(&tracker).contains(&BlockerKind::NotStarted));
+        for (output, signature, missing) in [
+            ("/bin/sh: 1: pyton: command not found", "pyton", true),
+            (
+                "'nmake' is not recognized as an internal or external command",
+                "nmake test",
+                true,
+            ),
+            (
+                "The term 'C:\\t\\Probe.exe' is not recognized as a name of a cmdlet",
+                "gcc && probe",
+                true,
+            ),
+            // It ran, and failed for want of something else.
+            ("sh: 3: qemu: command not found\nFAIL", "make test", false),
+            ("2 failed", "make test", false),
+        ] {
+            assert_eq!(program_not_found(output, signature), missing, "{output}");
+        }
+    }
+
+    #[test]
+    fn a_restart_does_not_lose_a_failure_and_a_review_can_set_it_aside() {
+        let mut before = fresh_tracker();
+        ran(&mut before, "./probe.sh", true, "probe: wrong answer");
+        edited(&mut before);
+        let standing: Vec<_> = before
+            .verification_blockers()
+            .into_iter()
+            .filter(VerificationBlocker::is_failure)
+            .collect();
+        assert_eq!(standing.len(), 1);
+
+        let mut after = fresh_tracker();
+        after.carry_failures(&standing);
+        ran(&mut after, "make test", false, "ok");
+        assert_eq!(after.verification_blockers(), standing);
+        // What this process has seen itself is newer than any record.
+        after.carry_failures(&[VerificationBlocker {
+            check: "other".into(),
+            ..standing[0].clone()
+        }]);
+        assert_eq!(after.verification_blockers(), standing);
+
+        let mut settled = SettledFailure {
+            check: standing[0].check.clone(),
+            last_run_at_ms: standing[0].last_run_at_ms - 1,
+            ..SettledFailure::default()
+        };
+        after.forget_failures(std::slice::from_ref(&settled));
+        assert!(after.has_failed_checks(), "another run of it");
+        settled.last_run_at_ms += 1;
+        after.forget_failures(&[settled]);
+        assert!(after.verification_blockers().is_empty());
     }
 
     #[test]

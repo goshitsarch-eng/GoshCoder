@@ -251,6 +251,65 @@ fn mission_runs_through_dispute_verification_checkpoint_and_completion() {
     assert!(status.contains("Phase: Completed"), "{status}");
 }
 
+/// The first production failure of 3.0: every check passes but for one probe
+/// that failed long ago, and the Lead asks for an independent review of the
+/// unchanged work. 3.0.1 sent the Coder instead, until it ran out of bounds.
+#[test]
+fn a_review_the_lead_asks_for_happens_and_gets_the_mission_moving() {
+    if !python_and_git_here() {
+        eprintln!("skipped: python3 or git missing");
+        return;
+    }
+    let sb = Sandbox::new("review");
+    sb.write_team(&[], "local-checkpoints");
+    let (ok, _, err) = sb.run(&[
+        "mission",
+        "start",
+        "--objective",
+        "Write hello.txt. Mind the stale probe.",
+    ]);
+    assert!(ok, "{err}");
+
+    // Claimed complete, not verified, and the exact reason is there to read.
+    let (ok, out, err) = sb.run(&["mission", "run", "--max-turns", "1"]);
+    assert!(ok, "{out}\n{err}");
+    let (_, status, _) = sb.run(&["mission", "status"]);
+    assert!(
+        status.contains("held up by `sh probe.sh`: FAILED on its last run, before the last"),
+        "{status}"
+    );
+
+    // Another process goes on: the failure is still known, the review is
+    // dispatched, and only verified and approved work is committed.
+    let (ok, out, err) = sb.run(&["mission", "run", "--max-turns", "12"]);
+    assert!(ok, "{out}\n{err}");
+    assert!(out.contains("ended: Completed"), "{out}\n{err}");
+    let record = sb.mission_record();
+    let list = |key: &str| record[key].as_array().unwrap().clone();
+    let decisions = list("decisions");
+    assert_eq!(decisions.len(), 1, "{decisions:?}");
+    assert_eq!(decisions[0]["verdict"], "advisor-review");
+    let reviews = list("reviews");
+    let purposes: Vec<_> = reviews.iter().map(|r| r["purpose"].clone()).collect();
+    assert_eq!(purposes, ["diagnostic", "completion"], "{reviews:?}");
+    let verifications = list("verifications");
+    let outcomes: Vec<_> = verifications.iter().map(|v| v["outcome"].clone()).collect();
+    assert_eq!(
+        outcomes,
+        ["failed", "failed", "passed"],
+        "a diagnosis is not a pass: {verifications:?}"
+    );
+    assert_eq!(verifications[1]["blockers"][0]["check"], "sh probe.sh");
+    assert_eq!(
+        record["assignments"][0]["settledFailures"][0]["check"],
+        "sh probe.sh"
+    );
+    assert_eq!(record["metrics"]["coderTurns"], 3, "{}", record["metrics"]);
+    assert_eq!(record["metrics"]["humanRequests"], 0);
+    assert_eq!(list("checkpoints").len(), 1);
+    assert_eq!(sb.git(&["log", "--oneline"]).lines().count(), 2);
+}
+
 #[test]
 fn restart_mid_mission_keeps_identity_and_finishes() {
     if !python_and_git_here() {

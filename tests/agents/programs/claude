@@ -267,7 +267,17 @@ def main():
                 message(tool={"id": call, "name": "Bash", "input": {"command": "sh guest-tests.sh"}})
                 tool_result(call, "guest tests: 3 passed")
 
-            if "carry out engineering lead decision" in lower:
+            if "stale probe" in lower:
+                # A throwaway probe fails before the work is done and is never
+                # run again; every later turn has nothing left to change.
+                if "begin the assignment" in lower:
+                    call = "toolu_" + uuid.uuid4().hex[:10]
+                    message(tool={"id": call, "name": "Bash", "input": {"command": "sh probe.sh"}})
+                    tool_result(call, "probe: wrong answer", True)
+                    mwrite("hello.txt", "hello\n")
+                mtests()
+                message("The tests pass on the finished work. <promise>COMPLETE</promise>")
+            elif "carry out engineering lead decision" in lower:
                 mwrite("accents.txt", "accents folded\n")
                 mtests()
                 message("Folded accents before slugging as the Engineering Lead directed. <promise>COMPLETE</promise>")

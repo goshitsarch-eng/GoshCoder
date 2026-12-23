@@ -504,9 +504,37 @@ pub struct Assignment {
     pub coder_disagreement: Option<String>,
     /// Roadmap phase ids the Coder reported complete while working on it.
     pub reported_phase_completions: Vec<String>,
+    /// Turns in a row that left the files and the evidence as they were and
+    /// ended without a claim, however busy they were.
+    pub unchanged_turns: u32,
+    /// Checks that had failed and not passed since when the Coder's last turn
+    /// ended, so a restart does not forget them. `None` in records from
+    /// before 3.0.2; [`Mission::standing_failures`] reads those from the
+    /// verification records instead.
+    pub open_failures: Option<Vec<VerificationBlocker>>,
+    /// Failures the Advisor set aside in a review, each with its reason.
+    pub settled_failures: Vec<SettledFailure>,
+    /// What the last turn's evidence came to, to tell whether anything moved.
+    pub last_evidence: String,
+    /// File-changing calls so far, for a workspace whose files have no digest.
+    pub last_changes: u32,
 }
 
 impl Assignment {
+    /// Whether a review has set aside this very failure.
+    pub fn has_set_aside(&self, failure: &VerificationBlocker) -> bool {
+        failure.can_be_set_aside()
+            && self.settled_failures.iter().any(|settled| {
+                settled.check == failure.check && settled.last_run_at_ms == failure.last_run_at_ms
+            })
+    }
+
+    /// Whether the assignment exists to resolve this finding, as opposed to
+    /// the finding being about work done on it.
+    pub fn was_opened_for(&self, finding: &Finding) -> bool {
+        !self.reviews.contains(&finding.review_id)
+    }
+
     pub fn kind(&self) -> AssignmentKind {
         self.kind.unwrap_or(AssignmentKind::Parent)
     }
@@ -631,6 +659,10 @@ pub enum ReviewPurpose {
     Audit,
     /// The Coder asked for judgment mid-work.
     Consultation,
+    /// The candidate as it stands, on the Engineering Lead's or the
+    /// controller's request and whatever its verification says. It diagnoses;
+    /// it never approves, completes or commits anything.
+    Diagnostic,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -760,6 +792,11 @@ pub enum LeadVerdict {
     RepeatVerification,
     #[serde(rename = "resolve-dispute")]
     ResolveTechnicalDispute,
+    /// Have the Advisor review the candidate as it is, with no Coder turn
+    /// first and whatever its verification says.
+    #[serde(rename = "advisor-review")]
+    RequestAdvisorReview,
+    /// Continue in a fresh Coder session.
     #[serde(rename = "recover")]
     RecoverOperationalFailure,
     #[serde(rename = "request-human")]
@@ -773,13 +810,14 @@ pub enum LeadVerdict {
 }
 
 impl LeadVerdict {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ContinueCurrentApproach,
         Self::AdoptAlternativeApproach,
         Self::PerformCorrectiveWork,
         Self::GatherAdditionalEvidence,
         Self::RepeatVerification,
         Self::ResolveTechnicalDispute,
+        Self::RequestAdvisorReview,
         Self::RecoverOperationalFailure,
         Self::RequestHumanAuthorization,
         Self::Stop,
@@ -793,6 +831,7 @@ impl LeadVerdict {
             Self::GatherAdditionalEvidence => "gather-evidence",
             Self::RepeatVerification => "repeat-verification",
             Self::ResolveTechnicalDispute => "resolve-dispute",
+            Self::RequestAdvisorReview => "advisor-review",
             Self::RecoverOperationalFailure => "recover",
             Self::RequestHumanAuthorization => "request-human",
             Self::Stop => "stop",
@@ -808,7 +847,8 @@ impl LeadVerdict {
             Self::GatherAdditionalEvidence => "Gather additional evidence",
             Self::RepeatVerification => "Repeat verification",
             Self::ResolveTechnicalDispute => "Resolve technical dispute",
-            Self::RecoverOperationalFailure => "Recover operational failure",
+            Self::RequestAdvisorReview => "Dispatch independent Advisor review",
+            Self::RecoverOperationalFailure => "Recover in a fresh Coder session",
             Self::RequestHumanAuthorization => "Request human authorization",
             Self::Stop => "Stop: unrecoverable condition",
             Self::Unavailable => "Unavailable",
@@ -828,22 +868,38 @@ impl LeadVerdict {
             "alternative" | "adopt-alternative" | "adopt-alternative-approach" => {
                 Some(Self::AdoptAlternativeApproach)
             }
-            "corrective-work" | "perform-corrective-work" | "corrective" | "uphold-advisor" => {
-                Some(Self::PerformCorrectiveWork)
-            }
+            "corrective-work"
+            | "perform-corrective-work"
+            | "corrective"
+            | "coder-correction"
+            | "uphold-advisor" => Some(Self::PerformCorrectiveWork),
             "gather-evidence"
             | "gather-additional-evidence"
             | "more-evidence"
             | "additional-evidence" => Some(Self::GatherAdditionalEvidence),
-            "repeat-verification" | "reverify" | "re-verify" | "verify-again" => {
-                Some(Self::RepeatVerification)
-            }
+            "repeat-verification"
+            | "fresh-verification"
+            | "request-verification"
+            | "reverify"
+            | "re-verify"
+            | "verify-again" => Some(Self::RepeatVerification),
             "resolve-dispute" | "resolve-technical-dispute" | "resolve" => {
                 Some(Self::ResolveTechnicalDispute)
             }
-            "recover" | "recover-operational-failure" | "recovery" => {
-                Some(Self::RecoverOperationalFailure)
-            }
+            "advisor-review"
+            | "request-advisor-review"
+            | "dispatch-advisor-review"
+            | "dispatch-advisor"
+            | "independent-review"
+            | "independent-advisor-review"
+            | "dispatch-independent-review"
+            | "request-independent-review"
+            | "diagnostic-review" => Some(Self::RequestAdvisorReview),
+            "recover"
+            | "recover-operational-failure"
+            | "recovery"
+            | "rotate-session"
+            | "rotate-coder-session" => Some(Self::RecoverOperationalFailure),
             "request-human" | "request-human-authorization" | "escalate-to-human" | "human" => {
                 Some(Self::RequestHumanAuthorization)
             }
@@ -873,10 +929,14 @@ pub struct LeadDecision {
     pub assignment_id: Option<u64>,
     pub verdict: LeadVerdict,
     pub rationale: String,
-    /// What the Coder is to do, one directive per entry.
+    /// What whoever carries it out is to do, one directive per entry: the
+    /// Coder, or for `advisor-review` the Advisor.
     pub directives: Vec<String>,
     /// Whether the Advisor must verify the outcome.
     pub advisor_verifies: bool,
+    /// What the controller did instead, when the same action had already been
+    /// carried out on the same evidence and changed nothing.
+    pub carried_out_as: Option<LeadVerdict>,
     pub lead_provider: String,
     pub lead_model: String,
     pub created_at_ms: i64,
@@ -907,6 +967,100 @@ pub enum EvidenceSource {
     AdvisorConfirmed { review_id: u64 },
 }
 
+/// Why verification did not come to a pass.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BlockerKind {
+    /// The check's last run failed, on the files as they are now.
+    Failed,
+    /// Its last run failed, files have changed since, and it has not passed.
+    FailedEarlier,
+    /// The shell could not run the command line at all.
+    NotStarted,
+    /// Required, and not run because one before it did not pass.
+    NotRun,
+    /// Started, with no result yet.
+    Pending,
+    /// It ran and nothing trustworthy says how it ended.
+    Unobservable,
+    /// No check has reliably passed on the files as they are now.
+    #[default]
+    NoFreshPass,
+}
+
+/// One exact reason verification did not pass.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct VerificationBlocker {
+    pub kind: BlockerKind,
+    /// The check, under the name its runs are followed by. Empty for
+    /// [`BlockerKind::NoFreshPass`].
+    pub check: String,
+    /// File-changing calls since its last run.
+    pub changes_since: u64,
+    /// When it last ran; with the name, what tells one failure from another.
+    pub last_run_at_ms: i64,
+    pub detail: String,
+}
+
+impl VerificationBlocker {
+    pub const fn is_failure(&self) -> bool {
+        matches!(
+            self.kind,
+            BlockerKind::Failed | BlockerKind::FailedEarlier | BlockerKind::NotStarted
+        )
+    }
+
+    /// Whether an independent review may set it aside. A check that fails on
+    /// the files as they are now has to pass; nobody can wave it through.
+    pub const fn can_be_set_aside(&self) -> bool {
+        matches!(
+            self.kind,
+            BlockerKind::FailedEarlier | BlockerKind::NotStarted
+        )
+    }
+
+    pub fn describe(&self) -> String {
+        let check = &self.check;
+        let mut text = match self.kind {
+            BlockerKind::Failed => {
+                format!("`{check}`: FAILED on its last run, on the files as they are now")
+            }
+            BlockerKind::FailedEarlier => format!(
+                "`{check}`: FAILED on its last run, before the last {} file change(s), and has not passed since",
+                self.changes_since.max(1)
+            ),
+            BlockerKind::NotStarted => format!(
+                "`{check}`: the shell could not run the command line (a program was not found), so the run tested nothing"
+            ),
+            BlockerKind::NotRun => {
+                format!("`{check}`: required, not run because an earlier command did not pass")
+            }
+            BlockerKind::Pending => format!("`{check}`: started and has no result yet"),
+            BlockerKind::Unobservable => format!("`{check}`: ended with no trustworthy result"),
+            BlockerKind::NoFreshPass => {
+                "no check has reliably passed on the files as they are now".to_owned()
+            }
+        };
+        if !self.detail.is_empty() {
+            text.push_str(": ");
+            text.push_str(&self.detail);
+        }
+        text
+    }
+}
+
+/// A failure an Advisor review set aside, and why.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SettledFailure {
+    pub check: String,
+    /// The run that failed. A later failure of the same check is a new one.
+    pub last_run_at_ms: i64,
+    pub review_id: u64,
+    pub reason: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct VerificationRecord {
@@ -919,6 +1073,8 @@ pub struct VerificationRecord {
     /// What the verified tree looked like, so edits afterwards are detected.
     pub implementation_digest: String,
     pub detail: String,
+    /// Every reason it did not pass, complete, whatever `detail` had room for.
+    pub blockers: Vec<VerificationBlocker>,
     pub started_at_ms: i64,
     pub finished_at_ms: Option<i64>,
 }
@@ -1397,6 +1553,91 @@ impl Mission {
             .find(|verification| verification.id == id)
     }
 
+    /// The newest verification record of an assignment.
+    pub fn last_verification(&self, assignment_id: u64) -> Option<&VerificationRecord> {
+        self.verifications
+            .iter()
+            .rev()
+            .find(|verification| verification.assignment_id == assignment_id)
+    }
+
+    /// Checks of an assignment that failed, have not passed since, and were
+    /// not set aside by a review. In this order they are `C1`, `C2`, … to the
+    /// Advisor.
+    pub fn standing_failures(&self, assignment_id: u64) -> Vec<VerificationBlocker> {
+        let Some(assignment) = self.assignment(assignment_id) else {
+            return Vec::new();
+        };
+        let failures = match &assignment.open_failures {
+            Some(open) => open.clone(),
+            None => self.failures_recorded_before_3_0_2(assignment_id),
+        };
+        failures
+            .into_iter()
+            .filter(|failure| failure.is_failure() && !assignment.has_set_aside(failure))
+            .collect()
+    }
+
+    /// Every reason a verification did not pass. A record from before 3.0.2
+    /// names none; for the newest one they are read from the reports.
+    pub fn blockers_of(&self, record: &VerificationRecord) -> Vec<VerificationBlocker> {
+        if !record.blockers.is_empty() || record.outcome == VerificationOutcome::Passed {
+            return record.blockers.clone();
+        }
+        if self
+            .last_verification(record.assignment_id)
+            .is_some_and(|last| last.id == record.id)
+        {
+            self.standing_failures(record.assignment_id)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// 3.0.0 and 3.0.1 kept only the text of the check report, and only its
+    /// first 16 lines: a failure that had scrolled off was held against the
+    /// work and named nowhere. The last time each check is mentioned says how
+    /// it stands.
+    fn failures_recorded_before_3_0_2(&self, assignment_id: u64) -> Vec<VerificationBlocker> {
+        let mut failed: BTreeMap<String, VerificationBlocker> = BTreeMap::new();
+        for record in self.verifications.iter().filter(|record| {
+            record.assignment_id == assignment_id
+                && record.source == Some(EvidenceSource::ForegroundTool)
+        }) {
+            for line in record.detail.lines() {
+                let Some((check, status)) = line
+                    .strip_prefix('`')
+                    .and_then(|rest| rest.rsplit_once("`: "))
+                else {
+                    continue;
+                };
+                if !status.starts_with("FAILED") {
+                    failed.remove(check);
+                    continue;
+                }
+                let changes_since = status
+                    .split_once("STALE (")
+                    .and_then(|(_, rest)| rest.split(' ').next()?.parse().ok())
+                    .unwrap_or_default();
+                failed.insert(
+                    check.to_owned(),
+                    VerificationBlocker {
+                        kind: if changes_since > 0 {
+                            BlockerKind::FailedEarlier
+                        } else {
+                            BlockerKind::Failed
+                        },
+                        check: check.to_owned(),
+                        changes_since,
+                        last_run_at_ms: record.finished_at_ms.unwrap_or(record.started_at_ms),
+                        detail: String::new(),
+                    },
+                );
+            }
+        }
+        failed.into_values().collect()
+    }
+
     pub fn finding(&self, id: u64) -> Option<&Finding> {
         self.findings.iter().find(|finding| finding.id == id)
     }
@@ -1506,6 +1747,58 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn failures_of_a_3_0_1_record_are_read_from_its_reports() {
+        // 3.0.1 wrote no list of failures, and its last report has no room
+        // for the one that holds the work up.
+        let record = |id: u64, detail: &str| {
+            serde_json::json!({
+                "id": id, "assignmentId": 24, "source": {"source": "foreground-tool"},
+                "outcome": "failed", "detail": detail,
+                "startedAtMs": id * 10, "finishedAtMs": id * 10
+            })
+        };
+        let mut json = serde_json::to_value(Mission::new("/w", "Build it.", 1)).unwrap();
+        json["assignments"] = serde_json::json!([{"id": 24, "title": "Fix the reset"}]);
+        json["verifications"] = serde_json::json!([
+            record(
+                30,
+                "`make test`: FAILED 1 in a row; current\n`cc && ./probe`: FAILED 1 in a row; STALE (2 file changes since it ran)"
+            ),
+            record(
+                41,
+                "`make test`: passed; current\n`make lint`: passed; current"
+            ),
+        ]);
+        let mission: Mission = serde_json::from_value(json).unwrap();
+        let standing = mission.standing_failures(24);
+        assert_eq!(standing.len(), 1, "{standing:?}");
+        assert_eq!(standing[0].check, "cc && ./probe");
+        assert_eq!(standing[0].kind, BlockerKind::FailedEarlier);
+        assert_eq!(standing[0].changes_since, 2);
+        assert_eq!(standing[0].last_run_at_ms, 300);
+        let last = mission.last_verification(24).unwrap();
+        assert_eq!(mission.blockers_of(last), standing, "named for the newest");
+        assert!(mission.blockers_of(&mission.verifications[0]).is_empty());
+    }
+
+    #[test]
+    fn every_action_the_lead_can_name_reads_back_as_itself() {
+        for verdict in LeadVerdict::ALL {
+            assert_eq!(LeadVerdict::parse(verdict.as_str()), Some(verdict));
+            let json = serde_json::to_value(verdict).unwrap();
+            assert_eq!(json, verdict.as_str());
+        }
+        for (name, verdict) in [
+            ("request advisor review", LeadVerdict::RequestAdvisorReview),
+            ("fresh-verification", LeadVerdict::RepeatVerification),
+            ("rotate-session", LeadVerdict::RecoverOperationalFailure),
+            ("coder-correction", LeadVerdict::PerformCorrectiveWork),
+        ] {
+            assert_eq!(LeadVerdict::parse(name), Some(verdict), "{name}");
+        }
+    }
 
     #[test]
     fn fingerprint_ignores_case_spacing_and_punctuation() {

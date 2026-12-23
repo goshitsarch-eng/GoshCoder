@@ -129,6 +129,9 @@ def run_turn(thread, turn, text):
             if "you are the engineering lead" in lower:
                 say(thread, turn, "## Decision\ncorrective-work\n\n## Rationale\nThe accent defect is real and small; fix it rather than argue.\n\n## Directives\n- Fold accents before slugging and add a test.\n\n## Advisor verifies\nyes\n")
                 return finish(thread, turn)
+            if "you are the advisor" in lower and "## superseded checks" in lower:
+                say(thread, turn, "## Verdict\nproceed\n\n## Findings\nnone\n\n## Summary\nThe work is sound; its one failed check says nothing about it.\n\n## Superseded checks\n- C1: a throwaway probe from before the work; the guest tests cover the same ground.\n")
+                return finish(thread, turn)
             if "you are the advisor" in lower:
                 say(thread, turn, (lambda objecting: "## Verdict\n" + ("revise" if objecting else "proceed") + "\n\n## Findings\n" + ("- [blocking] Accented letters are not handled.\n" if objecting else "- [optional] Consider a shorter greeting.\n") + "\n## Summary\nRead the workspace as a consultation; nothing was changed.\n")("strip hyphens" in lower and not os.path.exists(os.path.join(info["cwd"], "accents.txt"))))
                 return finish(thread, turn)

@@ -958,13 +958,24 @@ impl MissionRuntime {
             );
             return None;
         }
-        if let Some(advisor) = ctx.advisor
-            && matches!(
+        if let Some(advisor) = ctx.advisor {
+            if matches!(
                 pending.dispatch.kind,
                 DispatchKind::CoderWork { resumed: false, .. }
-            )
-        {
-            advisor.begin_assignment();
+            ) {
+                advisor.begin_assignment();
+            } else if let Some(mission) = lock(&self.inner.mission).as_ref()
+                && let Some(assignment) = pending
+                    .dispatch
+                    .kind
+                    .assignment_id()
+                    .and_then(|id| mission.assignment(id))
+            {
+                advisor.square_checks_with_record(
+                    &mission.standing_failures(assignment.id),
+                    &assignment.settled_failures,
+                );
+            }
         }
         *lock(&self.inner.active_turn) = Some(pending.dispatch.id.clone());
         Some(pending)
@@ -1066,13 +1077,12 @@ impl MissionRuntime {
         let evidence = ctx
             .advisor
             .map(|advisor| {
-                let (_, _, recorded, outstanding) = advisor.verification_signals();
-                let mut detail: Vec<String> = recorded.iter().map(|c| c.summary.clone()).collect();
-                detail.extend(outstanding);
+                let (passing, blockers, report) = advisor.verification_report();
                 TurnEvidence {
-                    fresh_passing: advisor.has_fresh_passing_checks(),
-                    failed: advisor.has_failed_checks(),
-                    detail: clip(&detail.join("\n"), 3_000),
+                    fresh_passing: blockers.is_empty(),
+                    detail: clip(&report.join("\n"), 3_000),
+                    passing,
+                    blockers,
                 }
             })
             .unwrap_or_default();
@@ -1897,6 +1907,10 @@ impl MissionRuntime {
             role.as_str(),
             match &dispatch.kind {
                 DispatchKind::AdvisorAudit => "independent audit".to_owned(),
+                DispatchKind::AdvisorReview {
+                    purpose: crate::mission::ReviewPurpose::Diagnostic,
+                    ..
+                } => "diagnostic review".to_owned(),
                 DispatchKind::AdvisorReview { round, .. } => format!("review round {round}"),
                 DispatchKind::LeadDecide { trigger } => format!("{trigger:?}").to_ascii_lowercase(),
                 _ => String::new(),
@@ -2036,6 +2050,7 @@ impl MissionRuntime {
                                         parsed.summary
                                     },
                                     findings: parsed.findings,
+                                    superseded: parsed.superseded,
                                     provider: target.provider.clone(),
                                     model: reply.model_name.clone(),
                                     digest,
@@ -2759,6 +2774,29 @@ impl MissionRuntime {
                 "  Coder turns on it: {}; review rounds: {}; verification failures: {}\n",
                 current.coder_turns, current.review_rounds, current.verification_failures
             ));
+            if let Some(record) = mission
+                .last_verification(current.id)
+                .filter(|v| v.finished_at_ms.is_some())
+            {
+                out.push_str(&format!(
+                    "  Last verification: #{} {}\n",
+                    record.id,
+                    match record.outcome {
+                        VerificationOutcome::Passed => "passed",
+                        VerificationOutcome::Failed => "failed",
+                        VerificationOutcome::Unverifiable => "unverifiable",
+                    }
+                ));
+                for blocker in mission.blockers_of(record) {
+                    out.push_str(&format!("    held up by {}\n", blocker.describe()));
+                }
+            }
+            for settled in &current.settled_failures {
+                out.push_str(&format!(
+                    "    set aside by review #{}: `{}`: {}\n",
+                    settled.review_id, settled.check, settled.reason
+                ));
+            }
         }
         if let Some(roadmap) = &mission.roadmap {
             out.push_str(&format!(
@@ -3083,28 +3121,7 @@ fn gather_review_evidence(
                     .find(|v| v.assignment_id == assignment.id)
             })
         {
-            evidence.verification_detail = format!(
-                "{:?}{}{}",
-                record.outcome,
-                if record.commands.is_empty() {
-                    String::new()
-                } else {
-                    format!(
-                        " for {}",
-                        record
-                            .commands
-                            .iter()
-                            .map(|c| format!("`{c}`"))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    )
-                },
-                if record.detail.is_empty() {
-                    String::new()
-                } else {
-                    format!(": {}", clip(&record.detail, 2_000))
-                }
-            );
+            evidence.verification_detail = briefs::verification_summary(mission, record, 2_000);
         }
     }
     let snapshot = git_auto::inspect_repository(workspace, GIT_TIMEOUT_SECS);
