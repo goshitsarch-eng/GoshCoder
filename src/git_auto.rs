@@ -1368,6 +1368,109 @@ pub fn snapshot_worktree_fingerprints(
     map
 }
 
+/// The files of a worktree as they were at one moment, as far as they differ
+/// from the commit it was on. Cheap enough to take after every check: one
+/// look at the repository, and the contents of the changed files.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorktreeState {
+    head: Option<String>,
+    files: BTreeMap<String, String>,
+    /// Stands in for `files` when there are too many to follow one by one.
+    digest: Option<String>,
+}
+
+/// `None` outside a repository, or when Git gave no answer.
+pub fn worktree_state(workspace: &Path, timeout_secs: u64) -> Option<WorktreeState> {
+    let snapshot = inspect_repository(workspace, timeout_secs);
+    if !snapshot.is_git_repo || snapshot.inspection_error.is_some() {
+        return None;
+    }
+    let digest = if snapshot.worktree_entries.len() > MAX_TRACKED_BASELINE_PATHS {
+        Some(compute_workspace_implementation_digest(
+            workspace,
+            timeout_secs,
+        )?)
+    } else {
+        None
+    };
+    Some(WorktreeState {
+        files: snapshot_worktree_fingerprints(workspace, &snapshot),
+        head: snapshot.head_sha,
+        digest,
+    })
+}
+
+/// The files that differ between two moments, whatever was committed in
+/// between: committing a file does not change it. `None` when Git cannot say.
+pub fn files_changed_between(
+    workspace: &Path,
+    before: &WorktreeState,
+    after: &WorktreeState,
+    timeout_secs: u64,
+) -> Option<Vec<String>> {
+    if before == after {
+        return Some(Vec::new());
+    }
+    if before.digest.is_some() || after.digest.is_some() {
+        return Some(if before.digest == after.digest {
+            Vec::new()
+        } else {
+            vec![".".to_owned()]
+        });
+    }
+    let snapshot = inspect_repository(workspace, timeout_secs);
+    let root = snapshot.repo_root.as_deref()?;
+    let mut candidates: BTreeSet<String> = before
+        .files
+        .keys()
+        .chain(after.files.keys())
+        .cloned()
+        .collect();
+    if before.head != after.head {
+        let (Some(from), Some(to)) = (before.head.as_deref(), after.head.as_deref()) else {
+            // The first commit: every file in it was untracked before.
+            return Some(
+                candidates
+                    .into_iter()
+                    .filter(|path| {
+                        before.files.get(path).is_none_or(|known| {
+                            *known != file_fingerprint(workspace, Some(root), path)
+                        })
+                    })
+                    .collect(),
+            );
+        };
+        let out = run_git_cancellable(
+            root,
+            &["diff", "--name-only", "--no-renames", "-z", from, to],
+            Duration::from_secs(timeout_secs.clamp(5, MAX_GIT_TIMEOUT_SECS)),
+            None,
+        )
+        .ok()
+        .filter(|out| out.success)?;
+        candidates.extend(
+            out.stdout_bytes
+                .split(|byte| *byte == 0)
+                .filter(|path| !path.is_empty())
+                .map(|path| normalize_git_rel_path(&String::from_utf8_lossy(path))),
+        );
+    }
+    Some(
+        candidates
+            .into_iter()
+            .filter(|path| {
+                let now = after
+                    .files
+                    .get(path)
+                    .cloned()
+                    .unwrap_or_else(|| file_fingerprint(workspace, Some(root), path));
+                // A file not listed before was as committed then.
+                before.files.get(path).is_none_or(|known| *known != now)
+            })
+            .collect(),
+    )
+}
+
 fn parse_porcelain_v2_z(raw: &[u8]) -> Vec<WorktreeEntry> {
     let mut entries = Vec::new();
     let tokens: Vec<&[u8]> = raw.split(|&b| b == 0).filter(|t| !t.is_empty()).collect();

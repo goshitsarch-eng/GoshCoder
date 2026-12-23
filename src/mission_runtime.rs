@@ -44,9 +44,9 @@ use crate::{
     catalog::Catalog,
     git_auto, llm,
     mission::{
-        AdvisorVerdict, Dispatch, DispatchKind, GitMode, HumanRequestKind, LeadVerdict, Mission,
-        Phase, Roadmap, RoadmapDocument, RoadmapPhase, RoadmapPhaseStatus, Role, ScopePolicy,
-        SessionRecord, VerificationOutcome, clip,
+        AdvisorVerdict, Dispatch, DispatchKind, DocumentText, GitMode, HumanRequestKind,
+        LeadVerdict, Mission, Phase, Roadmap, RoadmapDocument, RoadmapPhase, RoadmapPhaseStatus,
+        Role, ScopePolicy, SessionRecord, VerificationOutcome, clip,
     },
     mission_store::MissionStore,
     orchestrator::{
@@ -98,6 +98,8 @@ struct Verifying {
     remaining: Vec<String>,
     exit_codes: Vec<i32>,
     detail: String,
+    /// The files when the first command started.
+    digest_before: String,
 }
 
 /// What a session gives the runtime when it has one.
@@ -1074,9 +1076,17 @@ impl MissionRuntime {
         let markers = briefs::parse_coder_markers(&closing_text);
         let (input_tokens, output_tokens, cost, assistant_failed, last_text, _, model) =
             agent.assistant_usage_since(start);
+        // The files first, the evidence about them after: a change in between
+        // then shows as one.
+        let digest = git_auto::compute_workspace_implementation_digest(
+            &self.inner.workspace_root,
+            GIT_TIMEOUT_SECS,
+        )
+        .unwrap_or_default();
         let evidence = ctx
             .advisor
             .map(|advisor| {
+                advisor.note_unseen_changes();
                 let (passing, blockers, report) = advisor.verification_report();
                 TurnEvidence {
                     fresh_passing: blockers.is_empty(),
@@ -1095,11 +1105,23 @@ impl MissionRuntime {
         } else {
             0
         };
-        let digest = git_auto::compute_workspace_implementation_digest(
-            &self.inner.workspace_root,
-            GIT_TIMEOUT_SECS,
-        )
-        .unwrap_or_default();
+        let reworded = lock(&self.inner.mission)
+            .as_ref()
+            .map(|mission| {
+                let recorded = |path: &str| {
+                    mission
+                        .roadmap
+                        .iter()
+                        .flat_map(|roadmap| &roadmap.documents)
+                        .find(|document| document.path == path)
+                        .and_then(|document| document.requirements.clone())
+                };
+                roadmap_requirements(&self.inner.workspace_root, mission)
+                    .into_iter()
+                    .filter(|now| recorded(&now.path).as_ref() != Some(&now.requirements))
+                    .collect()
+            })
+            .unwrap_or_default();
         let jobs = self.inner.background.waitable_running_jobs();
         let running_jobs: Vec<String> = jobs.iter().map(|job| job.id.clone()).collect();
         // Recorded, so a restart can tell what became of them.
@@ -1190,6 +1212,7 @@ impl MissionRuntime {
             disagreement: markers.disagreement,
             phase_completions: markers.phase_completions,
             digest,
+            reworded,
             running_jobs,
             usage,
         };
@@ -1337,6 +1360,7 @@ impl MissionRuntime {
                 outcome,
                 exit_codes: verifying.exit_codes,
                 detail: verifying.detail,
+                digest_before: Some(verifying.digest_before),
                 digest,
                 source: Some(crate::mission::EvidenceSource::MonitoredJob {
                     job_id: verifying.job_id,
@@ -1527,6 +1551,11 @@ impl MissionRuntime {
                     return;
                 }
                 let first = remaining.remove(0);
+                let digest_before = git_auto::compute_workspace_implementation_digest(
+                    &self.inner.workspace_root,
+                    GIT_TIMEOUT_SECS,
+                )
+                .unwrap_or_default();
                 match self.spawn_verification_job(&first, verification_id) {
                     Ok(job_id) => {
                         if let Some(record) = self.inner.background.get(&job_id) {
@@ -1539,6 +1568,7 @@ impl MissionRuntime {
                             remaining,
                             exit_codes: Vec::new(),
                             detail: String::new(),
+                            digest_before,
                         });
                         self.inner.activity.set_role(
                             RoleId::BackgroundJobs,
@@ -1561,6 +1591,7 @@ impl MissionRuntime {
                                 detail: format!(
                                     "`{first}` cannot be run under GoshCoder monitoring: {reason}. Configure a plain command (no pipes, redirections or shell operators) in team.json verification.commands."
                                 ),
+                                digest_before: None,
                                 digest: String::new(),
                                 source: None,
                             }),
@@ -1699,6 +1730,8 @@ impl MissionRuntime {
                 return;
             }
         }
+        let documents = roadmap_requirements(&self.inner.workspace_root, mission);
+        orchestrator::requirements_before_turn(mission, &dispatch.id, &documents);
         let fresh = self.inner.coder_session_fresh.swap(false, Ordering::AcqRel);
         let (reflect, assignment_title) = dispatch
             .kind
@@ -1994,6 +2027,10 @@ impl MissionRuntime {
                 &progress,
             );
             let _ = catalog;
+            // What it says is acted on only for the files as they are now.
+            let current_digest =
+                git_auto::compute_workspace_implementation_digest(&workspace, GIT_TIMEOUT_SECS)
+                    .unwrap_or_default();
             let worker = match result {
                 Ok(reply) => {
                     let usage = UsageDelta {
@@ -2031,6 +2068,7 @@ impl MissionRuntime {
                                         .or(Some(HumanRequestKind::SafetyOrAuthorizationConcern)),
                                     provider: target.provider.clone(),
                                     model: reply.model_name.clone(),
+                                    current_digest,
                                     journal_seq: None,
                                     usage,
                                 }),
@@ -2054,6 +2092,7 @@ impl MissionRuntime {
                                     provider: target.provider.clone(),
                                     model: reply.model_name.clone(),
                                     digest,
+                                    current_digest,
                                     journal_seq: None,
                                     usage,
                                 }),
@@ -2152,6 +2191,35 @@ impl MissionRuntime {
         policy: &Policy,
         ctx: Ctx<'_>,
     ) {
+        // A pause, a restart or a slow review can lie between the end of the
+        // assignment and this commit. What was not verified is not committed.
+        let current = git_auto::compute_workspace_implementation_digest(
+            &self.inner.workspace_root,
+            GIT_TIMEOUT_SECS,
+        )
+        .unwrap_or_default();
+        if mission
+            .assignment(assignment_id)
+            .and_then(crate::mission::Assignment::finished_digest)
+            .is_some_and(|finished| finished != current)
+        {
+            self.checkpoint_result(
+                mission,
+                Input::CheckpointFinished {
+                    assignment_id,
+                    ok: false,
+                    commit_sha: String::new(),
+                    short_sha: String::new(),
+                    message: message.to_owned(),
+                    detail: "the files changed after they were verified".to_owned(),
+                    needs_remediation: false,
+                    changed_to: Some(current),
+                },
+                policy,
+                ctx,
+            );
+            return;
+        }
         let team = self.team();
         let settings = git_auto::GitAutomationSettings {
             mode: automation_mode(mission.authorization.git_mode),
@@ -2223,18 +2291,33 @@ impl MissionRuntime {
             }
             other => (false, String::new(), String::new(), other.summary(), false),
         };
+        self.checkpoint_result(
+            mission,
+            Input::CheckpointFinished {
+                assignment_id,
+                ok,
+                commit_sha: sha,
+                short_sha: short,
+                message: message.to_owned(),
+                detail,
+                needs_remediation,
+                changed_to: None,
+            },
+            policy,
+            ctx,
+        );
+    }
+
+    /// The result is an input like any other; applied inline since the record
+    /// is already locked by the caller.
+    fn checkpoint_result(
+        &self,
+        mission: &mut Mission,
+        input: Input,
+        policy: &Policy,
+        ctx: Ctx<'_>,
+    ) {
         let now = now_ms();
-        // The result is an input like any other; apply it inline since the
-        // record is already locked by the caller.
-        let input = Input::CheckpointFinished {
-            assignment_id,
-            ok,
-            commit_sha: sha,
-            short_sha: short,
-            message: message.to_owned(),
-            detail,
-            needs_remediation,
-        };
         if !self.inner.read_only {
             let _ = self.inner.store.append_event(
                 mission,
@@ -2461,7 +2544,18 @@ impl MissionRuntime {
             mode: automation_mode(mission.authorization.git_mode),
             ..team_settings
         };
-        let gate = Self::manual_gate(mission, !allow_unverified);
+        let mut gate = Self::manual_gate(mission, !allow_unverified);
+        // A pass counts for the files it was about. Others can be committed on
+        // the human's word, as what they are: unverified.
+        let current = git_auto::compute_workspace_implementation_digest(
+            &self.inner.workspace_root,
+            GIT_TIMEOUT_SECS,
+        );
+        if gate.verified_implementation_digest != current {
+            gate.verification_passed = false;
+            gate.verified_implementation_digest = None;
+            gate.approved_implementation_digest = None;
+        }
         let key = format!("manual-{}", now_ms());
         let outcome = git_auto::create_checkpoint_cancellable(
             &self.inner.workspace_root,
@@ -3019,6 +3113,28 @@ fn looks_like_context_exhaustion(detail: &str) -> bool {
         || lower.contains("input length")
 }
 
+/// What the mission's roadmap documents require as they are now, progress
+/// marks left out. One that cannot be read is left out; one that is gone
+/// requires nothing any more, which is a change like any other.
+fn roadmap_requirements(workspace: &Path, mission: &Mission) -> Vec<DocumentText> {
+    mission
+        .roadmap
+        .iter()
+        .flat_map(|roadmap| &roadmap.documents)
+        .filter_map(|document| {
+            let text = match fs::read_to_string(workspace.join(&document.path)) {
+                Ok(text) => text,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(_) => return None,
+            };
+            Some(DocumentText {
+                path: document.path.clone(),
+                requirements: crate::roadmap::canonicalize_roadmap_for_progress_only(&text),
+            })
+        })
+        .collect()
+}
+
 /// Reads and parses the roadmap documents. Ones the human named must be
 /// there; the default places are only looked in.
 fn load_roadmap(
@@ -3044,11 +3160,14 @@ fn load_roadmap(
         if parsed.phases.is_empty() {
             continue;
         }
-        let digest = Sha256::digest(content.as_bytes());
+        let requirements = crate::roadmap::canonicalize_roadmap_for_progress_only(&content);
         roadmap.documents.push(RoadmapDocument {
             path: rel.clone(),
-            sha256: digest.iter().map(|b| format!("{b:02x}")).collect(),
+            sha256: crate::mission::fingerprint_exact(&content),
             authorized_at_ms: now_ms,
+            authorized_requirements: crate::mission::fingerprint_exact(&requirements),
+            requirements: Some(requirements),
+            ..RoadmapDocument::default()
         });
         for phase in parsed.phases {
             if roadmap.phases.iter().any(|p| p.id == phase.phase_id) {

@@ -287,6 +287,11 @@ pub fn verification_summary(
         let _ = write!(out, " for {}", commands.join(", "));
     }
     out.push('.');
+    if record.outdated_at_ms.is_some() {
+        out.push_str(
+            " The files have changed since, so this pass says nothing about them as they are now and does not count.",
+        );
+    }
     if record.outcome != VerificationOutcome::Passed {
         let blockers = mission.blockers_of(record);
         if blockers.is_empty() {
@@ -497,7 +502,7 @@ pub fn coder_brief(
             }
             let _ = writeln!(
                 out,
-                "\nResolve every blocking finding, or, if you believe a blocking finding is technically wrong, say so inside `{DISAGREE_OPEN}...{DISAGREE_CLOSE}` with your reasons and evidence; the Engineering Lead will decide. Do not argue the same point to the Advisor twice."
+                "\nResolve every blocking finding, or, if you believe a blocking finding is technically wrong, say so inside `{DISAGREE_OPEN}...{DISAGREE_CLOSE}` with your reasons and evidence; the Engineering Lead will decide. Do not argue the same point to the Advisor twice.\n\nThe review does not outrank what the project owner authorized: the objective, the assignment's instructions and the roadmap. Check each finding against them before you act on it. If one asks for something they rule out, or could only be met by rewording or dropping a requirement (or a test that holds the work to it), do not do it and do not reword anything: quote the requirement and the finding inside `{DISAGREE_OPEN}...{DISAGREE_CLOSE}`. That holds even when the finding is marked blocking."
             );
         }
         DispatchKind::CoderDecision { decision_id, .. } => {
@@ -636,6 +641,10 @@ pub fn coder_brief(
     );
     let _ = writeln!(
         out,
+        "- Requirements are the project owner's: the objective, the instructions above and the roadmap documents. Mark progress in a roadmap as you go, but never reword, weaken or remove what it requires so that it fits the code or a review. If a review or an audit conflicts with a requirement, the requirement stands until the Engineering Lead has decided; say so inside `{DISAGREE_OPEN}...{DISAGREE_CLOSE}`, quoting both."
+    );
+    let _ = writeln!(
+        out,
         "- When the assignment is complete and verified, end your reply with `{COMPLETE_MARKER}` on its own line, after a short report of what changed and how it was verified."
     );
     let _ = writeln!(
@@ -658,7 +667,7 @@ pub fn coder_brief(
 // ---------------------------------------------------------------------------
 // Advisor
 
-const ADVISOR_FORMAT: &str = "## Reply format (exactly these sections)\n\n## Verdict\nOne of: `proceed`, `revise`, `escalate`, `authorization-concern`.\n\n## Findings\nOne bullet per finding, each starting with its class: `- [blocking] ...`, `- [non-blocking] ...`, `- [optional] ...`. A blocking finding is a defect the assignment cannot complete with (incorrect behavior, failing or missing verification for the claimed change, a security or data-loss risk, a violation of the authorization boundaries). Preferences about style or architecture that the work does not require are optional, never blocking.\n\n## Summary\nThree to eight sentences for the record: what you examined, what you concluded, and why.\n\nUse `revise` only with at least one blocking finding. Use `escalate` when you and the Coder disagree on a technical matter you believe the Engineering Lead must settle. Use `authorization-concern` only when the work appears to cross a project-owner boundary. Do not restate a blocking finding the Coder has addressed; if the same defect truly remains after a revision, say so plainly: the engine will take the disagreement to the Engineering Lead rather than cycling it.";
+const ADVISOR_FORMAT: &str = "## Reply format (exactly these sections)\n\n## Verdict\nOne of: `proceed`, `revise`, `escalate`, `authorization-concern`.\n\n## Findings\nOne bullet per finding, each starting with its class: `- [blocking] ...`, `- [non-blocking] ...`, `- [optional] ...`. A blocking finding is a defect the assignment cannot complete with (incorrect behavior, failing or missing verification for the claimed change, a security or data-loss risk, a violation of the authorization boundaries). Preferences about style or architecture that the work does not require are optional, never blocking.\n\nThe objective, the assignment's instructions and the roadmap are the project owner's requirements, and they outrank your judgment. Before you write a finding, check it against them and leave it out if they rule it out. Never ask for a requirement to be reworded, weakened or dropped. If you believe a requirement is wrong, or two of them conflict, use `escalate` and quote the requirement: the Engineering Lead settles it, not the Coder. If the work departs from a requirement, that is a blocking finding even when an earlier review of yours asked for it; say that it did.\n\n## Summary\nThree to eight sentences for the record: what you examined, what you concluded, and why.\n\nUse `revise` only with at least one blocking finding. Use `escalate` when you and the Coder disagree on a technical matter you believe the Engineering Lead must settle. Use `authorization-concern` only when the work appears to cross a project-owner boundary. Do not restate a blocking finding the Coder has addressed; if the same defect truly remains after a revision, say so plainly: the engine will take the disagreement to the Engineering Lead rather than cycling it.";
 
 const DIAGNOSTIC_FORMAT: &str = "Because this is a diagnostic review, add one more section:\n\n## Superseded checks\nOne bullet per failed check listed above (C1, C2, …) that says nothing about the candidate as it is now, such as a throwaway probe, a mistyped command line, or a run that a later check has replaced: `- C1: why, and what covers the same ground instead`. Write `none` if there is none. A check you leave out keeps blocking verification until it passes, and one that fails on the files as they are now cannot be set aside.";
 
@@ -707,6 +716,15 @@ pub fn advisor_brief(
                     for (index, failure) in standing.iter().enumerate() {
                         let _ = writeln!(out, "- C{}: {}", index + 1, failure.describe());
                     }
+                }
+            }
+            if let Some(assignment) = assignment.filter(|a| !a.requirement_changes.is_empty()) {
+                let _ = writeln!(
+                    out,
+                    "\n### Requirements the Coder reworded in this assignment\nThese lines of the project owner's roadmap are not as they were authorized. Unless the assignment itself asks for that, or the change only records progress, `escalate` and say which lines."
+                );
+                for change in &assignment.requirement_changes {
+                    let _ = writeln!(out, "\n{}", change.describe());
                 }
             }
             if !evidence.coder_summary.is_empty() {
@@ -827,7 +845,7 @@ pub fn advisor_brief(
 // ---------------------------------------------------------------------------
 // Engineering Lead
 
-const LEAD_FORMAT: &str = "## Reply format (exactly these sections)\n\n## Decision\nOne action, by its keyword alone. GoshCoder carries it out itself; nobody else can start a review, a verification run or a session, so do not direct the Coder to.\n\nThe Coder works:\n- `corrective-work`: the Coder makes the corrections you list.\n- `alternative`: the Coder adopts the alternative approach you describe.\n- `continue`: the Coder's current approach stands.\n- `resolve-dispute`: the Coder follows your own resolution of the disagreement, spelled out in the directives.\n- `gather-evidence`: the Coder collects the evidence you name (once per dispute).\n\nThe candidate is examined as it is:\n- `advisor-review`: the Advisor reviews the unchanged candidate next, with no Coder turn first, even when verification has failed or is incomplete. It diagnoses: it finds defects and can set aside earlier failed runs that say nothing about the work. It does not approve, complete or commit anything.\n- `repeat-verification`: the unchanged candidate is verified again.\n\nOperation:\n- `recover`: the Coder goes on in a fresh session. Only when the session itself is the problem; it starts no review and no verification.\n- `request-human`: only for a decision that genuinely belongs to the project owner.\n- `stop`: an unrecoverable condition after reasonable investigation.\n\nThe same action on unchanged files and evidence gives the same result; GoshCoder takes the next distinct step instead of repeating one.\n\n## Rationale\nThe technical reasoning, grounded in the evidence.\n\n## Directives\nOne bullet per concrete instruction to whoever carries the action out: the Coder, or for `advisor-review` the Advisor (what to examine). Directives never start anything by themselves; the action does. Empty for `continue` unless something must change.\n\n## Advisor verifies\n`yes` or `no`: whether the Advisor must check the outcome of work you direct, once that work has passed verification. It does not dispatch a review now; `advisor-review` does.\n\n## Human decision kind\nOnly with `request-human`: one of `scope-expansion`, `additional-expenditure`, `external-action`, `destructive-action`, `missing-credentials`, `unavailable-infrastructure`, `safety-or-authorization-concern`, `unrecoverable-condition`.\n\nYour decision is binding within the authorization boundaries. You cannot widen scope, raise a budget, authorize publication or waive mandatory verification; a request to do any of those is `request-human`. Routine architecture, implementation, sequencing and verification questions are yours to decide, not the project owner's.";
+const LEAD_FORMAT: &str = "## Reply format (exactly these sections)\n\n## Decision\nOne action, by its keyword alone. GoshCoder carries it out itself; nobody else can start a review, a verification run or a session, so do not direct the Coder to.\n\nThe Coder works:\n- `corrective-work`: the Coder makes the corrections you list.\n- `alternative`: the Coder adopts the alternative approach you describe.\n- `continue`: the Coder's current approach stands.\n- `resolve-dispute`: the Coder follows your own resolution of the disagreement, spelled out in the directives.\n- `gather-evidence`: the Coder collects the evidence you name (once per dispute).\n\nThe candidate is examined as it is:\n- `advisor-review`: the Advisor reviews the unchanged candidate next, with no Coder turn first, even when verification has failed or is incomplete. It diagnoses: it finds defects and can set aside earlier failed runs that say nothing about the work. It does not approve, complete or commit anything.\n- `repeat-verification`: the unchanged candidate is verified again.\n\nOperation:\n- `recover`: the Coder goes on in a fresh session. Only when the session itself is the problem; it starts no review and no verification.\n- `request-human`: only for a decision that genuinely belongs to the project owner.\n- `stop`: an unrecoverable condition after reasonable investigation.\n\nThe same action on unchanged files and evidence gives the same result; GoshCoder takes the next distinct step instead of repeating one.\n\n## Rationale\nThe technical reasoning, grounded in the evidence.\n\n## Directives\nOne bullet per concrete instruction to whoever carries the action out: the Coder, or for `advisor-review` the Advisor (what to examine). Directives never start anything by themselves; the action does. Empty for `continue` unless something must change.\n\n## Advisor verifies\n`yes` or `no`: whether the Advisor must check the outcome of work you direct, once that work has passed verification. It does not dispatch a review now; `advisor-review` does.\n\n## Human decision kind\nOnly with `request-human`: one of `scope-expansion`, `additional-expenditure`, `external-action`, `destructive-action`, `missing-credentials`, `unavailable-infrastructure`, `safety-or-authorization-concern`, `unrecoverable-condition`.\n\nYour decision is binding within the authorization boundaries. You cannot widen scope, raise a budget, authorize publication or waive mandatory verification; a request to do any of those is `request-human`. What the objective and the roadmap require stands over any review: a finding that contradicts it is overruled, and changing it is the project owner's decision. Routine architecture, implementation, sequencing and verification questions are yours to decide, not the project owner's.";
 
 /// The brief for an Engineering Lead decision.
 pub fn lead_brief(
@@ -871,6 +889,19 @@ pub fn lead_brief(
                     let _ = writeln!(
                         out,
                         "The Advisor believes the work may cross a project-owner boundary. Decide whether it does (then `request-human` with the right kind) or whether it is a technical matter within the authorization (then decide it)."
+                    );
+                }
+                if dispute.reason == DisputeReason::RequirementChange {
+                    let _ = writeln!(
+                        out,
+                        "After the review below, the Coder changed what the project owner's roadmap says. The authorized text is still the one in force; nothing is completed or committed while this is open.\n\n### What was changed"
+                    );
+                    for change in &dispute.requirement_changes {
+                        let _ = writeln!(out, "\n{}", change.describe());
+                    }
+                    let _ = writeln!(
+                        out,
+                        "\nJudge the review against the authorized text, not the other way round.\n- The review asks for something the requirement rules out: the requirement stands. Use `resolve-dispute`, with directives to put the document back word for word and to undo what was changed in code and tests to satisfy the review.\n- The new wording means the same or only records progress: `continue` accepts it as it is, and the work goes on to verification and review. It approves nothing else.\n- The requirement itself ought to change: that is the project owner's to decide. Use `request-human` with `scope-expansion`."
                     );
                 }
                 let _ = writeln!(
@@ -923,13 +954,24 @@ pub fn lead_brief(
             );
         }
         DecisionTrigger::VerificationFailure { .. } => {
-            let _ = writeln!(
-                out,
-                "Mandatory verification has failed {} times in a row.",
-                assignment
-                    .map(|a| a.verification_failures)
-                    .unwrap_or_default()
-            );
+            match assignment {
+                Some(a) if a.verification_failures == 0 && a.stale_evidence > 0 => {
+                    let _ = writeln!(
+                        out,
+                        "Verification passes, but the files keep changing after it: {} time(s) so far the pass or the review was no longer about the files as they were. Something writes to the worktree while nobody is meant to. Find out what it is (a job left running, a check or a tool that writes files Git does not ignore) and have it stopped.",
+                        a.stale_evidence
+                    );
+                }
+                _ => {
+                    let _ = writeln!(
+                        out,
+                        "Mandatory verification has failed {} times in a row.",
+                        assignment
+                            .map(|a| a.verification_failures)
+                            .unwrap_or_default()
+                    );
+                }
+            }
             for record in mission
                 .verifications
                 .iter()
@@ -1660,6 +1702,88 @@ mod tests {
         assert!(diagnostic.contains("- C1: `cc && ./probe`"), "{diagnostic}");
         assert!(diagnostic.contains("## Superseded checks"));
         assert!(!review(ReviewPurpose::Completion).contains("## Superseded checks"));
+    }
+
+    #[test]
+    fn every_role_is_told_that_requirements_outrank_reviews() {
+        let mut mission = fixture();
+        let policy = Policy::default();
+        let none = |_: u64| None;
+        let revise = coder_brief(
+            &mission,
+            &DispatchKind::CoderRevise {
+                assignment_id: 1,
+                review_id: 2,
+            },
+            &policy,
+            &CoderContext::default(),
+            &none,
+        );
+        assert!(revise.contains("The review does not outrank what the project owner authorized"));
+        // Work an audit asked for is no revision; the rule holds there too.
+        let work = coder_brief(
+            &mission,
+            &DispatchKind::CoderWork {
+                assignment_id: 1,
+                resumed: false,
+            },
+            &policy,
+            &CoderContext::default(),
+            &none,
+        );
+        assert!(work.contains("never reword, weaken or remove what it requires"));
+
+        let change = crate::mission::RequirementChange::between(
+            "ROADMAP.md",
+            "- accepts 1\n- kept",
+            "- kept\n- rejects 1",
+        );
+        mission.assignments[0].requirement_changes = vec![change.clone()];
+        let review = advisor_brief(
+            &mission,
+            &DispatchKind::AdvisorReview {
+                assignment_id: 1,
+                round: 1,
+                purpose: ReviewPurpose::Completion,
+            },
+            &policy,
+            &ReviewEvidence::default(),
+            &none,
+        );
+        assert!(review.contains("they outrank your judgment"));
+        assert!(
+            review.contains("`ROADMAP.md`:\n- was: - accepts 1\n- now: - rejects 1"),
+            "{review}"
+        );
+
+        mission.disputes.push(crate::mission::Dispute {
+            id: 77,
+            assignment_id: 1,
+            reason: DisputeReason::RequirementChange,
+            review_id: Some(2),
+            requirement_changes: vec![change],
+            ..Default::default()
+        });
+        let lead = lead_brief(
+            &mission,
+            &DecisionTrigger::Dispute { dispute_id: 77 },
+            &policy,
+            &none,
+        );
+        assert!(lead.contains("### What was changed"));
+        assert!(lead.contains("- was: - accepts 1"));
+        assert!(lead.contains("Judge the review against the authorized text"));
+    }
+
+    #[test]
+    fn an_outdated_pass_is_not_shown_as_one_that_counts() {
+        let mission = fixture();
+        let record = VerificationRecord {
+            outcome: VerificationOutcome::Passed,
+            outdated_at_ms: Some(5),
+            ..VerificationRecord::default()
+        };
+        assert!(verification_summary(&mission, &record, 100).contains("does not count"));
     }
 
     #[test]

@@ -36,10 +36,11 @@ use serde::{Deserialize, Serialize};
 use crate::mission::{
     AdvisorVerdict, Assignment, AssignmentKind, AssignmentOrigin, AssignmentStatus, BlockerKind,
     Checkpoint, CompletionClaim, DecisionTrigger, Dispatch, DispatchKind, Dispute, DisputeReason,
-    DisputeStatus, EvidenceSource, Finding, FindingSeverity, FindingStatus, HumanDecision,
-    HumanRequest, HumanRequestKind, LeadDecision, LeadVerdict, Mission, Phase, RecoveryAttempt,
-    Review, ReviewPurpose, RoadmapPhaseStatus, Role, SettledFailure, TemporaryKind,
-    VerificationBlocker, VerificationOutcome, VerificationRecord, clip, fingerprint,
+    DisputeStatus, DocumentText, EvidenceSource, Finding, FindingSeverity, FindingStatus,
+    HumanDecision, HumanRequest, HumanRequestKind, LeadDecision, LeadVerdict, Mission, Phase,
+    RecoveryAttempt, RequirementChange, Review, ReviewPurpose, RoadmapPhaseStatus, Role,
+    SettledFailure, TemporaryKind, VerificationBlocker, VerificationOutcome, VerificationRecord,
+    clip, fingerprint, fingerprint_exact,
 };
 
 // ---------------------------------------------------------------------------
@@ -180,6 +181,8 @@ pub struct CoderTurn {
     pub phase_completions: Vec<String>,
     /// Digest of the implementation after the turn.
     pub digest: String,
+    /// Roadmap documents whose requirements are not the recorded ones.
+    pub reworded: Vec<DocumentText>,
     /// Monitored jobs still running when the turn ended.
     pub running_jobs: Vec<String>,
     pub usage: UsageDelta,
@@ -197,7 +200,10 @@ pub struct AdvisorResult {
     pub superseded: Vec<(String, String)>,
     pub provider: String,
     pub model: String,
+    /// The files the Advisor was given.
     pub digest: String,
+    /// The files as they are now that it has answered.
+    pub current_digest: String,
     pub journal_seq: Option<u64>,
     pub usage: UsageDelta,
 }
@@ -215,6 +221,8 @@ pub struct LeadResult {
     pub human_kind: Option<HumanRequestKind>,
     pub provider: String,
     pub model: String,
+    /// The files as they are now that it has answered.
+    pub current_digest: String,
     pub journal_seq: Option<u64>,
     pub usage: UsageDelta,
 }
@@ -226,6 +234,8 @@ pub struct VerificationResult {
     pub outcome: VerificationOutcome,
     pub exit_codes: Vec<i32>,
     pub detail: String,
+    /// The files when the first command started, where that is known.
+    pub digest_before: Option<String>,
     pub digest: String,
     pub source: Option<EvidenceSource>,
 }
@@ -280,6 +290,10 @@ pub enum Input {
         /// The worktree needs the Coder's attention before a checkpoint can
         /// be made (secret material, ambiguous ownership).
         needs_remediation: bool,
+        /// The files as they are, when they are no longer those the work was
+        /// finished on. Nothing was committed.
+        #[serde(default)]
+        changed_to: Option<String>,
     },
     Operator(OperatorCommand),
 }
@@ -386,19 +400,36 @@ pub fn step(mission: &mut Mission, input: Input, policy: &Policy, now_ms: i64) -
             message,
             detail,
             needs_remediation,
-        } => checkpoint_finished(
-            mission,
-            assignment_id,
-            ok,
-            commit_sha,
-            short_sha,
-            message,
-            &detail,
-            needs_remediation,
-            policy,
-            now_ms,
-            &mut out,
-        ),
+            changed_to,
+        } => {
+            if let Some(digest) = changed_to {
+                reopen_for_fresh_evidence(
+                    mission,
+                    assignment_id,
+                    &digest,
+                    policy,
+                    now_ms,
+                    &mut out,
+                );
+                if out.is_empty() {
+                    out.push(Action::Wait);
+                }
+                return out;
+            }
+            checkpoint_finished(
+                mission,
+                assignment_id,
+                ok,
+                commit_sha,
+                short_sha,
+                message,
+                &detail,
+                needs_remediation,
+                policy,
+                now_ms,
+                &mut out,
+            )
+        }
         Input::Operator(command) => operator(mission, command, policy, now_ms, &mut out),
     }
     if out.is_empty() {
@@ -951,6 +982,21 @@ fn coder_turn_ended(
         }
     }
 
+    // What the owner authorized is not the Coder's to reword because a review
+    // asked for something else. That is a conflict, and the Lead settles it.
+    let reworded = requirements_after_turn(mission, assignment_id, &turn, &dispatch.kind);
+    if !reworded.is_empty() {
+        refer_reworded(
+            mission,
+            assignment_id,
+            reworded,
+            turn.disagreement.clone().unwrap_or_default(),
+            now_ms,
+            out,
+        );
+        return;
+    }
+
     // A structured disagreement with the outstanding review is a dispute.
     if let Some(position) = turn
         .disagreement
@@ -959,7 +1005,7 @@ fn coder_turn_ended(
     {
         let review_id = mission
             .assignment(assignment_id)
-            .and_then(|a| a.reviews.last().copied());
+            .and_then(Assignment::answers_review);
         if let Some(review_id) = review_id {
             open_dispute(
                 mission,
@@ -1062,6 +1108,166 @@ fn coder_turn_ended(
     }
 }
 
+/// Looks at the roadmap documents before the Coder starts on a dispatch.
+/// Nobody on the team writes between turns, so a change found here is the
+/// project owner's, unless it is the Coder's own: one the Lead was asked
+/// about, or one an interrupted run of this same dispatch left behind.
+pub fn requirements_before_turn(
+    mission: &mut Mission,
+    dispatch_id: &str,
+    documents: &[DocumentText],
+) {
+    let mut taken_over = Vec::new();
+    let Some(roadmap) = mission.roadmap.as_mut() else {
+        return;
+    };
+    for document in &mut roadmap.documents {
+        let Some(now) = documents.iter().find(|d| d.path == document.path) else {
+            continue;
+        };
+        let again = document.seen_before == dispatch_id;
+        document.seen_before = dispatch_id.to_owned();
+        match &document.requirements {
+            None => {
+                document.authorized_requirements = fingerprint_exact(&now.requirements);
+                document.requirements = Some(now.requirements.clone());
+            }
+            Some(recorded) if *recorded == now.requirements => document.held = None,
+            Some(_) if again || document.held.as_ref() == Some(&now.requirements) => {}
+            Some(_) => {
+                document.requirements = Some(now.requirements.clone());
+                document.held = None;
+                taken_over.push(document.path.clone());
+            }
+        }
+    }
+    for path in taken_over {
+        mission.note(format!(
+            "`{path}` was changed outside the team's turns; its text is taken as the project owner's."
+        ));
+    }
+}
+
+/// Squares the roadmap documents with what the turn left in them. Returns
+/// what the Coder reworded in answer to a review and nobody has ruled for.
+fn requirements_after_turn(
+    mission: &mut Mission,
+    assignment_id: u64,
+    turn: &CoderTurn,
+    kind: &DispatchKind,
+) -> Vec<RequirementChange> {
+    let owner_directed = matches!(
+        kind,
+        DispatchKind::CoderHumanDirection { request_id, .. }
+            if owner_settled_requirements(mission, *request_id)
+    );
+    let answers_review = mission
+        .assignment(assignment_id)
+        .is_some_and(|a| a.answers_review().is_some());
+    // Told to put them back, the Coder may need more than one turn for it.
+    let still_working = turn.claim.is_none() && turn.disagreement.is_none();
+    let mut referred = Vec::new();
+    let mut for_the_advisor = Vec::new();
+    if let Some(roadmap) = mission.roadmap.as_mut() {
+        for document in &mut roadmap.documents {
+            let Some(now) = turn.reworded.iter().find(|d| d.path == document.path) else {
+                document.held = None;
+                continue;
+            };
+            let recorded = document.requirements.clone().unwrap_or_default();
+            let change = RequirementChange::between(&document.path, &recorded, &now.requirements);
+            let restored = document.authorized_requirements == fingerprint_exact(&now.requirements);
+            if restored || owner_directed || !answers_review {
+                document.requirements = Some(now.requirements.clone());
+                document.held = None;
+                if !restored && !owner_directed {
+                    for_the_advisor.push(change);
+                }
+            } else if document.held.as_ref() != Some(&now.requirements) || !still_working {
+                document.held = Some(now.requirements.clone());
+                referred.push(change);
+            }
+        }
+    }
+    if let Some(assignment) = mission.assignment_mut(assignment_id) {
+        assignment.requirement_changes.extend(for_the_advisor);
+    }
+    referred
+}
+
+/// Whether the owner's answer to a request covers what the roadmap requires:
+/// a direction of their own, or a yes to the Lead asking about just that.
+fn owner_settled_requirements(mission: &Mission, request_id: u64) -> bool {
+    let Some(request) = mission
+        .resolved_human_requests
+        .iter()
+        .find(|r| r.id == request_id)
+    else {
+        return false;
+    };
+    let about_requirements = || {
+        request
+            .decision_id
+            .and_then(|id| mission.decision(id))
+            .and_then(|decision| match &decision.trigger {
+                Some(DecisionTrigger::Dispute { dispute_id }) => mission.dispute(*dispute_id),
+                _ => None,
+            })
+            .is_some_and(|dispute| dispute.reason == DisputeReason::RequirementChange)
+    };
+    match &request.decision {
+        Some(HumanDecision::Direct { .. }) => true,
+        Some(HumanDecision::Approve { .. }) => about_requirements(),
+        _ => false,
+    }
+}
+
+/// Requirements the Coder reworded that are still waiting for a ruling.
+fn unsettled_requirements(mission: &Mission) -> Vec<RequirementChange> {
+    mission
+        .roadmap
+        .iter()
+        .flat_map(|roadmap| &roadmap.documents)
+        .filter_map(|document| {
+            let held = document.held.as_deref()?;
+            Some(RequirementChange::between(
+                &document.path,
+                document.requirements.as_deref().unwrap_or_default(),
+                held,
+            ))
+        })
+        .collect()
+}
+
+/// Asks the Lead about requirements that were reworded after a review.
+fn refer_reworded(
+    mission: &mut Mission,
+    assignment_id: u64,
+    changes: Vec<RequirementChange>,
+    coder_position: String,
+    now_ms: i64,
+    out: &mut Vec<Action>,
+) {
+    let paths: Vec<String> = changes.iter().map(|c| format!("`{}`", c.path)).collect();
+    mission.note(format!(
+        "The Coder answered a review by rewording what the project owner authorized in {}. The authorized text stays in force until the Engineering Lead has decided.",
+        paths.join(", ")
+    ));
+    let review_id = mission
+        .assignment(assignment_id)
+        .and_then(Assignment::answers_review);
+    open_dispute_about(
+        mission,
+        assignment_id,
+        DisputeReason::RequirementChange,
+        review_id,
+        coder_position,
+        changes,
+        now_ms,
+        out,
+    );
+}
+
 /// The Coder said the assignment is done. Verification comes first, then the
 /// Advisor, so the review has evidence and a broken build never costs a
 /// review.
@@ -1111,6 +1317,7 @@ fn after_claim(
                 blockers,
                 started_at_ms: now_ms,
                 finished_at_ms: Some(now_ms),
+                outdated_at_ms: None,
             });
             mission.metrics.verification_runs += 1;
             if let Some(assignment) = mission.assignment_mut(assignment_id) {
@@ -1142,6 +1349,7 @@ fn after_claim(
                 blockers,
                 started_at_ms: now_ms,
                 finished_at_ms: Some(now_ms),
+                outdated_at_ms: None,
             });
             mission.metrics.verification_runs += 1;
             mission.metrics.verification_failures += 1;
@@ -1236,6 +1444,7 @@ fn start_verification(
         blockers: Vec::new(),
         started_at_ms: now_ms,
         finished_at_ms: None,
+        outdated_at_ms: None,
     });
     mission.metrics.verification_runs += 1;
     mission.phase = Phase::Verifying;
@@ -1315,6 +1524,18 @@ fn finish_assignment(
     now_ms: i64,
     out: &mut Vec<Action>,
 ) {
+    let unsettled = unsettled_requirements(mission);
+    if !unsettled.is_empty() {
+        refer_reworded(
+            mission,
+            assignment_id,
+            unsettled,
+            String::new(),
+            now_ms,
+            out,
+        );
+        return;
+    }
     let reported_phases = mission
         .assignment(assignment_id)
         .map(|a| a.reported_phase_completions.clone())
@@ -1409,15 +1630,49 @@ fn verification_finished(
     if record.finished_at_ms.is_some() {
         return;
     }
-    record.outcome = result.outcome;
+    // A pass is about the files the checks ran on. When those changed under
+    // them, nobody knows which files that was.
+    let moved = result.outcome == VerificationOutcome::Passed
+        && result
+            .digest_before
+            .as_ref()
+            .is_some_and(|before| *before != result.digest);
+    record.outcome = if moved {
+        VerificationOutcome::Unverifiable
+    } else {
+        result.outcome
+    };
     record.exit_codes = result.exit_codes.clone();
     record.detail = clip(&result.detail, 4_000);
-    record.blockers = managed_blockers(&record.commands, &result);
+    record.blockers = if moved {
+        record
+            .commands
+            .iter()
+            .map(|command| VerificationBlocker {
+                kind: BlockerKind::FilesChanged,
+                check: command.clone(),
+                ..VerificationBlocker::default()
+            })
+            .collect()
+    } else {
+        managed_blockers(&record.commands, &result)
+    };
     record.implementation_digest = result.digest.clone();
     record.source = result.source.clone();
     record.finished_at_ms = Some(now_ms);
     let assignment_id = record.assignment_id;
-    match result.outcome {
+    let outcome = record.outcome;
+    if moved && !moved_before(mission, assignment_id, result.verification_id) {
+        // The first run after a change often writes files of its own (a lock
+        // file, a cache). The next one finds them there.
+        mission.metrics.verification_failures += 1;
+        mission.note(
+            "Files changed while verification ran, so its pass is not about the files as they are; verifying again.",
+        );
+        start_verification(mission, assignment_id, policy, now_ms, out);
+        return;
+    }
+    match outcome {
         VerificationOutcome::Passed => {
             if let Some(assignment) = mission.assignment_mut(assignment_id) {
                 assignment.verified_by = Some(result.verification_id);
@@ -1452,6 +1707,21 @@ fn verification_finished(
             );
         }
     }
+}
+
+/// Whether the files had changed under the verification before this one too.
+fn moved_before(mission: &Mission, assignment_id: u64, verification_id: u64) -> bool {
+    mission
+        .verifications
+        .iter()
+        .rev()
+        .filter(|v| v.assignment_id == assignment_id && v.finished_at_ms.is_some())
+        .find(|v| v.id != verification_id)
+        .is_some_and(|v| {
+            v.blockers
+                .iter()
+                .any(|b| b.kind == BlockerKind::FilesChanged)
+        })
 }
 
 fn verification_failed(
@@ -1947,7 +2217,7 @@ fn review_returned(
             if let Some(assignment) = mission.assignment_mut(assignment_id) {
                 assignment.coder_disagreement = None;
             }
-            finish_approved(mission, assignment_id, &result.digest, policy, now_ms, out);
+            finish_approved(mission, assignment_id, &result, policy, now_ms, out);
         }
         AdvisorVerdict::Revise => {
             if blocking.is_empty() {
@@ -1956,7 +2226,7 @@ fn review_returned(
                 mission.note(
                     "The Advisor asked for revisions but raised no blocking finding; the findings are recorded and the assignment proceeds.",
                 );
-                finish_approved(mission, assignment_id, &result.digest, policy, now_ms, out);
+                finish_approved(mission, assignment_id, &result, policy, now_ms, out);
                 return;
             }
             mission.metrics.advisor_objections += 1;
@@ -2028,9 +2298,90 @@ fn review_returned(
     }
 }
 
-/// The Advisor approved the work as it was at `digest`. If that is not what
-/// was verified, the files changed in between and are verified again first.
+/// The Advisor approved the files it was given. They finish the assignment
+/// only while they are the files that were verified and the ones there now.
+/// Files that changed in between are verified again first, and reviewed again
+/// where they are not those approved.
 fn finish_approved(
+    mission: &mut Mission,
+    assignment_id: u64,
+    result: &AdvisorResult,
+    policy: &Policy,
+    now_ms: i64,
+    out: &mut Vec<Action>,
+) {
+    let verified = {
+        let Some(assignment) = mission.assignment_mut(assignment_id) else {
+            return;
+        };
+        // Read while they changed, the files were approved in no state that
+        // can be named, not even the one the review began with.
+        assignment.approved_digest =
+            (result.digest == result.current_digest).then(|| result.digest.clone());
+        assignment.verified_digest.clone().unwrap_or_default()
+    };
+    if policy.verification_required && verified != result.current_digest {
+        verify_afresh(
+            mission,
+            assignment_id,
+            &result.current_digest,
+            policy,
+            now_ms,
+            out,
+        );
+        return;
+    }
+    if result.digest != result.current_digest {
+        if count_stale(mission, assignment_id, policy) {
+            ask_about_changing_files(mission, assignment_id, now_ms, out);
+            return;
+        }
+        mission.note(
+            "The files changed while the Advisor was reading them; it reviews them as they are now.",
+        );
+        if let Some(assignment) = mission.assignment_mut(assignment_id) {
+            assignment.status = AssignmentStatus::Claimed;
+        }
+        proceed_to_review(mission, assignment_id, false, policy, now_ms, out);
+        return;
+    }
+    finish_assignment(mission, assignment_id, policy, now_ms, out);
+}
+
+/// Counts a pass or an approval that was not about the files as they are now.
+/// Returns whether that has happened so often that something must be writing
+/// to the worktree, which asking again does not cure.
+fn count_stale(mission: &mut Mission, assignment_id: u64, policy: &Policy) -> bool {
+    let Some(assignment) = mission.assignment_mut(assignment_id) else {
+        return true;
+    };
+    assignment.stale_evidence += 1;
+    assignment.stale_evidence % policy.max_verification_failures.max(1) == 0
+}
+
+fn ask_about_changing_files(
+    mission: &mut Mission,
+    assignment_id: u64,
+    now_ms: i64,
+    out: &mut Vec<Action>,
+) {
+    mission.note(
+        "The files keep changing after they are verified and reviewed; asking the Engineering Lead.",
+    );
+    issue(
+        mission,
+        DispatchKind::LeadDecide {
+            trigger: DecisionTrigger::VerificationFailure { assignment_id },
+        },
+        now_ms,
+        out,
+    );
+}
+
+/// Withdraws a pass that was about other files and has the files as they are
+/// verified: by GoshCoder where commands are configured, by the Coder's own
+/// runs where not.
+fn verify_afresh(
     mission: &mut Mission,
     assignment_id: u64,
     digest: &str,
@@ -2038,26 +2389,78 @@ fn finish_approved(
     now_ms: i64,
     out: &mut Vec<Action>,
 ) {
-    let mut changed = false;
-    if let Some(assignment) = mission.assignment_mut(assignment_id) {
-        assignment.approved_digest = Some(digest.to_owned());
-        changed = !digest.is_empty()
-            && assignment
-                .verified_digest
-                .as_deref()
-                .is_some_and(|verified| !verified.is_empty() && verified != digest);
-        if changed {
-            assignment.status = AssignmentStatus::Claimed;
-        }
+    let keeps_changing = count_stale(mission, assignment_id, policy);
+    let withdrawn = {
+        let Some(assignment) = mission.assignment_mut(assignment_id) else {
+            return;
+        };
+        assignment.verified_digest = None;
+        assignment.last_digest = digest.to_owned();
+        assignment.status = AssignmentStatus::Claimed;
+        assignment.verified_by.take()
+    };
+    if let Some(record) = withdrawn.and_then(|id| mission.verification_mut(id)) {
+        record.outdated_at_ms = Some(now_ms);
     }
-    if changed && policy.verification_required && !policy.verification_commands.is_empty() {
-        mission.note(
-            "The files changed between verification and review; verifying what was approved before finishing.",
-        );
-        start_verification(mission, assignment_id, policy, now_ms, out);
+    if keeps_changing {
+        ask_about_changing_files(mission, assignment_id, now_ms, out);
         return;
     }
-    finish_assignment(mission, assignment_id, policy, now_ms, out);
+    mission.note(
+        "The files changed after they were verified, so that evidence no longer counts; the files as they are now are verified before anything is approved or committed.",
+    );
+    dispatch_fresh_verification(mission, assignment_id, policy, now_ms, out);
+}
+
+/// The files changed between an assignment's end and its checkpoint, so what
+/// would be committed is not what was verified. The assignment is open again.
+fn reopen_for_fresh_evidence(
+    mission: &mut Mission,
+    assignment_id: u64,
+    digest: &str,
+    policy: &Policy,
+    now_ms: i64,
+    out: &mut Vec<Action>,
+) {
+    mission.pending_checkpoint = None;
+    let (temporary, reopened) = {
+        let Some(assignment) = mission.assignment_mut(assignment_id) else {
+            begin_next(mission, policy, now_ms, out);
+            return;
+        };
+        assignment.completed_at_ms = None;
+        let ids: Vec<u64> = assignment.open_blocking.iter().map(|f| f.id).collect();
+        for finding in &mut assignment.open_blocking {
+            finding.status = FindingStatus::Open;
+        }
+        (assignment.is_temporary(), ids)
+    };
+    for finding in &mut mission.findings {
+        if reopened.contains(&finding.id) {
+            finding.status = FindingStatus::Open;
+        }
+    }
+    if let Some(roadmap) = mission.roadmap.as_mut() {
+        for phase in &mut roadmap.phases {
+            if phase.completed_by_assignment == Some(assignment_id) {
+                phase.status = RoadmapPhaseStatus::InProgress;
+                phase.completed_by_assignment = None;
+            }
+        }
+    }
+    let metrics = &mut mission.metrics;
+    metrics.assignments_completed = metrics.assignments_completed.saturating_sub(1);
+    if temporary {
+        metrics.temporary_assignments_completed =
+            metrics.temporary_assignments_completed.saturating_sub(1);
+    } else {
+        mission.assignments_since_audit = mission.assignments_since_audit.saturating_sub(1);
+    }
+    mission.current_assignment = Some(assignment_id);
+    mission.note(format!(
+        "Nothing was committed for assignment #{assignment_id}: the files are not the ones it was finished on. It is open again."
+    ));
+    verify_afresh(mission, assignment_id, digest, policy, now_ms, out);
 }
 
 fn audit_returned(
@@ -2158,6 +2561,29 @@ fn open_dispute(
     now_ms: i64,
     out: &mut Vec<Action>,
 ) {
+    open_dispute_about(
+        mission,
+        assignment_id,
+        reason,
+        review_id,
+        coder_position,
+        Vec::new(),
+        now_ms,
+        out,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_dispute_about(
+    mission: &mut Mission,
+    assignment_id: u64,
+    reason: DisputeReason,
+    review_id: Option<u64>,
+    coder_position: String,
+    requirement_changes: Vec<RequirementChange>,
+    now_ms: i64,
+    out: &mut Vec<Action>,
+) {
     let advisor_position = review_id
         .and_then(|id| mission.review(id))
         .map(|review| review.summary.clone())
@@ -2191,6 +2617,7 @@ fn open_dispute(
         dispute.advisor_position = advisor_position;
         dispute.coder_position = coder_position;
         dispute.finding_fingerprints = fingerprints;
+        dispute.requirement_changes = requirement_changes;
         dispute.id
     } else {
         let id = mission.allocate_id();
@@ -2202,6 +2629,7 @@ fn open_dispute(
             advisor_position,
             coder_position,
             finding_fingerprints: fingerprints,
+            requirement_changes,
             evidence_rounds: 0,
             status: DisputeStatus::Open,
             decision_id: None,
@@ -2356,7 +2784,31 @@ fn lead_returned(
         LeadVerdict::ContinueCurrentApproach => {
             // The Coder's approach stands. Blocking findings in dispute are
             // overruled; the assignment proceeds as if approved.
-            if let Some(id) = assignment_id {
+            let about_requirements = dispute_id
+                .and_then(|id| mission.dispute(id))
+                .is_some_and(|d| d.reason == DisputeReason::RequirementChange);
+            if about_requirements && let Some(id) = assignment_id {
+                // The new wording stands. That says nothing about the work or
+                // the review's findings: both still take the usual way.
+                for document in mission
+                    .roadmap
+                    .iter_mut()
+                    .flat_map(|roadmap| &mut roadmap.documents)
+                {
+                    if let Some(held) = document.held.take() {
+                        document.requirements = Some(held);
+                    }
+                }
+                issue(
+                    mission,
+                    DispatchKind::CoderDecision {
+                        assignment_id: id,
+                        decision_id,
+                    },
+                    now_ms,
+                    out,
+                );
+            } else if let Some(id) = assignment_id {
                 // Only what is in dispute is overruled: "carry on" about a
                 // stall says nothing about a finding nobody contested, and
                 // what the assignment was opened to resolve takes evidence.
@@ -2383,10 +2835,12 @@ fn lead_returned(
                     DecisionTrigger::Dispute { .. } => {
                         // Verified work that the Lead upheld is complete.
                         // Work edited since it was verified is verified first.
+                        // That covers files changed by anyone, up to now.
+                        let current = result.current_digest.clone();
                         let verified = mission.assignment(id).is_some_and(|a| {
-                            a.verified_digest.as_ref().is_some_and(|verified| {
-                                a.last_digest.is_empty() || *verified == a.last_digest
-                            })
+                            a.verified_digest
+                                .as_ref()
+                                .is_some_and(|verified| *verified == current)
                         });
                         // The dispute may be about a diagnosis. Overruling one
                         // does not stand in for the review that approves.
@@ -2402,9 +2856,11 @@ fn lead_returned(
                             if let Some(a) = mission.assignment_mut(id) {
                                 a.status = AssignmentStatus::Claimed;
                                 a.verification_failures = 0;
-                                // The Lead upheld this very implementation.
-                                a.approved_digest = Some(a.last_digest.clone())
-                                    .filter(|digest| reviewed && !digest.is_empty());
+                                // The Lead upheld the Coder's implementation,
+                                // not what has become of it since.
+                                a.approved_digest = Some(a.last_digest.clone()).filter(|digest| {
+                                    reviewed && !digest.is_empty() && *digest == current
+                                });
                             }
                             start_verification(mission, id, policy, now_ms, out);
                         } else {
@@ -3595,6 +4051,7 @@ mod tests {
             provider: "p".into(),
             model: "m".into(),
             digest: digest.into(),
+            current_digest: digest.into(),
             ..AdvisorResult::default()
         }
     }
@@ -3607,6 +4064,11 @@ mod tests {
             directives: directives.iter().map(|d| (*d).to_owned()).collect(),
             provider: "lead".into(),
             model: "lm".into(),
+            // Nothing but the Coder's turns changes files unless a test says so.
+            current_digest: mission
+                .current()
+                .map(|a| a.last_digest.clone())
+                .unwrap_or_default(),
             ..LeadResult::default()
         }
     }
@@ -4093,6 +4555,7 @@ mod tests {
                     outcome: VerificationOutcome::Failed,
                     exit_codes: vec![101],
                     detail: "2 tests failed".into(),
+                    digest_before: Some("d1".into()),
                     digest: "d1".into(),
                     source: None,
                 })
@@ -5525,6 +5988,7 @@ mod tests {
                 message: "feat".into(),
                 detail: String::new(),
                 needs_remediation: false,
+                changed_to: None,
             },
             &p,
             7,
@@ -5595,6 +6059,7 @@ mod tests {
                 message: String::new(),
                 detail: "nothing to commit".into(),
                 needs_remediation: false,
+                changed_to: None,
             },
             &p,
             4,
@@ -5701,7 +6166,10 @@ mod tests {
             now += 1;
             go(
                 &mut m,
-                |m| Input::AdvisorReturned(advice(m, AdvisorVerdict::Proceed, &[], "d")),
+                |m| {
+                    let verified = m.current().unwrap().verified_digest.clone().unwrap();
+                    Input::AdvisorReturned(advice(m, AdvisorVerdict::Proceed, &[], &verified))
+                },
                 &p,
                 now,
             );
@@ -5711,5 +6179,561 @@ mod tests {
         assert_eq!(m.metrics.assignments_completed, 3);
         assert_eq!(m.metrics.advisor_objections_resolved, 1);
         assert_eq!(m.metrics.fallback_switches, 1);
+    }
+
+    // -- Evidence that is no longer about the files ------------------------
+
+    fn managed() -> Policy {
+        Policy {
+            verification_commands: vec!["make test".into()],
+            ..policy()
+        }
+    }
+
+    fn claim(m: &mut Mission, digest: &str, p: &Policy) -> Vec<Action> {
+        go(
+            m,
+            |m| Input::CoderTurnEnded(turn(m, Some(CompletionClaim::Complete), digest)),
+            p,
+            10,
+        )
+    }
+
+    /// A review given on `read`, back when the files were `now`.
+    fn proceed(m: &mut Mission, read: &str, now: &str, p: &Policy) -> Vec<Action> {
+        go(
+            m,
+            |m| {
+                Input::AdvisorReturned(AdvisorResult {
+                    current_digest: now.into(),
+                    ..advice(m, AdvisorVerdict::Proceed, &[], read)
+                })
+            },
+            p,
+            11,
+        )
+    }
+
+    fn awaits_review(m: &Mission) -> bool {
+        matches!(
+            m.inflight.as_ref().map(|d| &d.kind),
+            Some(DispatchKind::AdvisorReview { .. })
+        )
+    }
+
+    fn awaits_evidence(m: &Mission) -> bool {
+        matches!(
+            m.inflight.as_ref().map(|d| &d.kind),
+            Some(DispatchKind::CoderFixVerification { .. })
+        )
+    }
+
+    #[test]
+    fn without_managed_commands_a_change_before_the_review_needs_fresh_evidence() {
+        let p = policy();
+        let mut m = mission();
+        go(&mut m, |_| Input::Start, &p, 1);
+        claim(&mut m, "d1", &p);
+        assert!(awaits_review(&m));
+        // The Advisor was given files nobody had verified.
+        let a = proceed(&mut m, "d2", "d2", &p);
+        assert_eq!(dispatched_role(&a), Some(Role::Coder), "{a:?}");
+        assert!(awaits_evidence(&m));
+        let assignment = m.current().unwrap();
+        assert_eq!(assignment.verified_by, None, "the old pass is withdrawn");
+        assert_eq!(assignment.verified_digest, None);
+        assert!(m.verifications[0].outdated_at_ms.is_some());
+        assert_eq!(m.metrics.assignments_completed, 0);
+        // Fresh evidence about the very files that were approved: done.
+        assert_eq!(claim(&mut m, "d2", &p), vec![Action::Completed]);
+        assert_eq!(m.metrics.advisor_reviews, 1, "approved once is enough");
+    }
+
+    #[test]
+    fn a_change_while_the_review_runs_is_verified_and_reviewed_again() {
+        for p in [policy(), managed()] {
+            let mut m = mission();
+            go(&mut m, |_| Input::Start, &p, 1);
+            claim(&mut m, "d1", &p);
+            if !p.verification_commands.is_empty() {
+                go(&mut m, |m| passed(m, "d1"), &p, 10);
+            }
+            // Read d1, answered once the files had become d2.
+            let a = proceed(&mut m, "d1", "d2", &p);
+            if p.verification_commands.is_empty() {
+                assert!(awaits_evidence(&m), "{a:?}");
+                claim(&mut m, "d2", &p);
+            } else {
+                assert!(
+                    matches!(a.first(), Some(Action::RunVerification { .. })),
+                    "{a:?}"
+                );
+                go(&mut m, |m| passed(m, "d2"), &p, 12);
+            }
+            assert!(awaits_review(&m), "d2 was never reviewed");
+            assert_eq!(proceed(&mut m, "d2", "d2", &p), vec![Action::Completed]);
+        }
+    }
+
+    #[test]
+    fn an_approval_given_while_files_changed_does_not_count_when_they_change_back() {
+        let p = policy();
+        let mut m = mission();
+        go(&mut m, |_| Input::Start, &p, 1);
+        claim(&mut m, "d1", &p);
+        proceed(&mut m, "d1", "d2", &p);
+        assert_eq!(m.current().unwrap().approved_digest, None);
+        claim(&mut m, "d1", &p);
+        assert!(awaits_review(&m));
+        assert_eq!(proceed(&mut m, "d1", "d1", &p), vec![Action::Completed]);
+    }
+
+    #[test]
+    fn the_lead_cannot_uphold_files_that_changed_since_they_were_verified() {
+        for p in [policy(), managed()] {
+            let mut m = mission();
+            go(&mut m, |_| Input::Start, &p, 1);
+            claim(&mut m, "d1", &p);
+            if !p.verification_commands.is_empty() {
+                go(&mut m, |m| passed(m, "d1"), &p, 10);
+            }
+            go(
+                &mut m,
+                |m| {
+                    Input::AdvisorReturned(advice(
+                        m,
+                        AdvisorVerdict::Escalate,
+                        &[(FindingSeverity::Blocking, "wrong algorithm")],
+                        "d1",
+                    ))
+                },
+                &p,
+                11,
+            );
+            // Upheld, but a job somebody left running has written since.
+            let a = go(
+                &mut m,
+                |m| {
+                    Input::LeadReturned(LeadResult {
+                        current_digest: "d2".into(),
+                        ..decision(m, LeadVerdict::ContinueCurrentApproach, &[])
+                    })
+                },
+                &p,
+                12,
+            );
+            assert!(!a.contains(&Action::Completed), "{a:?}");
+            assert_eq!(m.metrics.assignments_completed, 0);
+            if p.verification_commands.is_empty() {
+                claim(&mut m, "d2", &p);
+            } else {
+                assert!(
+                    matches!(a.first(), Some(Action::RunVerification { .. })),
+                    "{a:?}"
+                );
+                go(&mut m, |m| passed(m, "d2"), &p, 13);
+            }
+            assert!(awaits_review(&m), "the Lead never saw d2");
+        }
+    }
+
+    #[test]
+    fn a_change_before_the_checkpoint_reopens_the_assignment() {
+        for p in [policy(), managed()] {
+            let mut m = mission();
+            m.authorization.git_mode = crate::mission::GitMode::LocalCheckpoints;
+            m.roadmap = Some(Roadmap {
+                documents: Vec::new(),
+                phases: vec![RoadmapPhase {
+                    id: "p1".into(),
+                    title: "One".into(),
+                    ..RoadmapPhase::default()
+                }],
+            });
+            let verified = |m: &mut Mission, digest: &str| {
+                claim(m, digest, &p);
+                if !p.verification_commands.is_empty() {
+                    go(m, |m| passed(m, digest), &p, 10);
+                }
+            };
+            go(&mut m, |_| Input::Start, &p, 1);
+            verified(&mut m, "d1");
+            let approval = Input::AdvisorReturned(advice(&m, AdvisorVerdict::Proceed, &[], "d1"));
+            pause(&mut m, &p, 11);
+            step(&mut m, approval, &p, 12);
+            let id = m.pending_checkpoint.expect("waits for the resume");
+            // The owner edits files, then resumes.
+            let a = resume(&mut m, &p, 13);
+            assert!(matches!(a.first(), Some(Action::Checkpoint { .. })));
+            let changed = |id, to: &str| Input::CheckpointFinished {
+                assignment_id: id,
+                ok: false,
+                commit_sha: String::new(),
+                short_sha: String::new(),
+                message: "feat: One".into(),
+                detail: String::new(),
+                needs_remediation: false,
+                changed_to: Some(to.to_owned()),
+            };
+            let a = go(&mut m, |_| changed(id, "d2"), &p, 14);
+            assert!(m.checkpoints.is_empty());
+            assert!(m.current().unwrap().status.is_open());
+            assert_eq!(m.metrics.assignments_completed, 0);
+            assert_eq!(
+                m.roadmap.as_ref().unwrap().phases[0].status,
+                RoadmapPhaseStatus::InProgress
+            );
+            assert!(m.recovery.is_empty(), "no failed attempt at a commit");
+            if p.verification_commands.is_empty() {
+                assert!(awaits_evidence(&m), "{a:?}");
+                claim(&mut m, "d2", &p);
+            } else {
+                assert!(
+                    matches!(a.first(), Some(Action::RunVerification { .. })),
+                    "{a:?}"
+                );
+                go(&mut m, |m| passed(m, "d2"), &p, 15);
+            }
+            assert!(awaits_review(&m), "d2 was never approved");
+            let a = proceed(&mut m, "d2", "d2", &p);
+            assert!(
+                matches!(a.first(), Some(Action::Checkpoint { .. })),
+                "{a:?}"
+            );
+            assert_eq!(m.metrics.assignments_completed, 1, "counted once");
+        }
+    }
+
+    #[test]
+    fn a_run_whose_files_change_under_it_is_not_a_pass() {
+        let p = managed();
+        let mut m = mission();
+        go(&mut m, |_| Input::Start, &p, 1);
+        claim(&mut m, "d1", &p);
+        let moved = |m: &Mission, before: &str, after: &str| {
+            let Input::VerificationFinished(result) = passed(m, after) else {
+                unreachable!()
+            };
+            Input::VerificationFinished(VerificationResult {
+                digest_before: Some(before.into()),
+                ..result
+            })
+        };
+        // The first run wrote a lock file. The next one finds it there.
+        let a = go(&mut m, |m| moved(m, "d1", "d2"), &p, 2);
+        assert!(
+            matches!(a.first(), Some(Action::RunVerification { .. })),
+            "{a:?}"
+        );
+        assert_eq!(
+            m.verifications[0].outcome,
+            VerificationOutcome::Unverifiable
+        );
+        // Again: the Coder is told exactly that.
+        go(&mut m, |m| moved(m, "d2", "d3"), &p, 3);
+        assert!(awaits_evidence(&m));
+        assert_eq!(
+            m.verifications[1].blockers[0].kind,
+            BlockerKind::FilesChanged
+        );
+        claim(&mut m, "d4", &p);
+        go(&mut m, |m| moved(m, "d4", "d4"), &p, 4);
+        assert!(awaits_review(&m));
+    }
+
+    #[test]
+    fn files_that_never_hold_still_reach_the_lead() {
+        let p = managed();
+        let mut m = mission();
+        go(&mut m, |_| Input::Start, &p, 1);
+        claim(&mut m, "d0", &p);
+        for round in 0..p.max_verification_failures {
+            assert_eq!(m.metrics.lead_decisions, 0);
+            let (now, next) = (format!("d{round}"), format!("d{}", round + 1));
+            go(&mut m, |m| passed(m, &now), &p, 2);
+            assert!(awaits_review(&m), "round {round}");
+            proceed(&mut m, &now, &next, &p);
+        }
+        assert!(matches!(
+            inflight(&m).kind,
+            DispatchKind::LeadDecide {
+                trigger: DecisionTrigger::VerificationFailure { .. }
+            }
+        ));
+    }
+
+    // -- Requirements a review does not outrank ----------------------------
+
+    const AUTHORIZED: &str = "## Typed access\n- `get_bool` accepts true/false/1/0";
+    const REWORDED: &str = "## Typed access\n- `get_bool` accepts true/false";
+
+    fn documents(text: &str) -> Vec<DocumentText> {
+        vec![DocumentText {
+            path: "ROADMAP.md".into(),
+            requirements: text.into(),
+        }]
+    }
+
+    fn document(m: &Mission) -> &crate::mission::RoadmapDocument {
+        &m.roadmap.as_ref().unwrap().documents[0]
+    }
+
+    /// A roadmap mission whose Coder has just been sent back by a review that
+    /// contradicts the roadmap.
+    fn sent_back_wrongly(p: &Policy) -> Mission {
+        let mut m = mission();
+        m.roadmap = Some(Roadmap {
+            documents: vec![crate::mission::RoadmapDocument {
+                path: "ROADMAP.md".into(),
+                ..Default::default()
+            }],
+            phases: vec![RoadmapPhase {
+                id: "typed-access".into(),
+                title: "Typed access".into(),
+                ..RoadmapPhase::default()
+            }],
+        });
+        go(&mut m, |_| Input::Start, p, 1);
+        let id = inflight(&m).id;
+        requirements_before_turn(&mut m, &id, &documents(AUTHORIZED));
+        claim(&mut m, "d1", p);
+        go(
+            &mut m,
+            |m| {
+                Input::AdvisorReturned(advice(
+                    m,
+                    AdvisorVerdict::Revise,
+                    &[(FindingSeverity::Blocking, "get_bool must reject 1 and 0")],
+                    "d1",
+                ))
+            },
+            p,
+            2,
+        );
+        let id = inflight(&m).id;
+        requirements_before_turn(&mut m, &id, &documents(AUTHORIZED));
+        m
+    }
+
+    fn rewords(m: &Mission, text: &str, claim: bool, digest: &str) -> Input {
+        Input::CoderTurnEnded(CoderTurn {
+            reworded: documents(text),
+            ..turn(m, claim.then_some(CompletionClaim::Complete), digest)
+        })
+    }
+
+    #[test]
+    fn a_roadmap_reworded_to_suit_a_review_goes_to_the_lead() {
+        let p = policy();
+        let mut m = sent_back_wrongly(&p);
+        let a = go(&mut m, |m| rewords(m, REWORDED, true, "d2"), &p, 3);
+        assert_eq!(dispatched_role(&a), Some(Role::Lead), "{a:?}");
+        let dispute = m.disputes.last().unwrap().clone();
+        assert_eq!(dispute.reason, DisputeReason::RequirementChange);
+        assert_eq!(
+            dispute.review_id,
+            m.current().unwrap().reviews.last().copied()
+        );
+        assert_eq!(
+            dispute.requirement_changes[0].removed,
+            ["- `get_bool` accepts true/false/1/0"]
+        );
+        assert_eq!(
+            dispute.requirement_changes[0].added,
+            ["- `get_bool` accepts true/false"]
+        );
+        assert_eq!(document(&m).requirements.as_deref(), Some(AUTHORIZED));
+
+        // The requirement stands; the Coder puts it back, in two turns.
+        lead(&mut m, LeadVerdict::ResolveTechnicalDispute, &p, 4);
+        let id = inflight(&m).id;
+        requirements_before_turn(&mut m, &id, &documents(REWORDED));
+        assert_eq!(
+            document(&m).requirements.as_deref(),
+            Some(AUTHORIZED),
+            "the Coder's own rewording is not the owner's"
+        );
+        let a = go(&mut m, |m| rewords(m, REWORDED, false, "d3"), &p, 5);
+        assert_eq!(dispatched_role(&a), Some(Role::Coder), "still at it: {a:?}");
+        claim(&mut m, "d4", &p);
+        assert!(awaits_review(&m));
+        assert_eq!(document(&m).held, None);
+        assert_eq!(proceed(&mut m, "d4", "d4", &p), vec![Action::Completed]);
+        assert_eq!(m.metrics.human_requests, 0);
+    }
+
+    #[test]
+    fn claiming_with_the_roadmap_still_reworded_goes_back_to_the_lead() {
+        let p = policy();
+        let mut m = sent_back_wrongly(&p);
+        go(&mut m, |m| rewords(m, REWORDED, true, "d2"), &p, 3);
+        lead(&mut m, LeadVerdict::ResolveTechnicalDispute, &p, 4);
+        let a = go(&mut m, |m| rewords(m, REWORDED, true, "d3"), &p, 5);
+        assert_eq!(dispatched_role(&a), Some(Role::Lead), "{a:?}");
+        // Whatever way the work would get there, it does not finish like this.
+        lead(&mut m, LeadVerdict::RequestAdvisorReview, &p, 6);
+        assert!(document(&m).held.is_some());
+        m.inflight = None;
+        let id = m.current_assignment.unwrap();
+        let mut out = Vec::new();
+        finish_assignment(&mut m, id, &p, 7, &mut out);
+        assert_eq!(dispatched_role(&out), Some(Role::Lead), "{out:?}");
+        assert_eq!(m.metrics.assignments_completed, 0);
+    }
+
+    #[test]
+    fn a_wording_the_lead_accepts_approves_nothing_else() {
+        let p = policy();
+        let mut m = sent_back_wrongly(&p);
+        let clearer = "## Typed access\n- `get_bool` accepts `true/false/1/0`";
+        go(&mut m, |m| rewords(m, clearer, true, "d2"), &p, 3);
+        let a = lead(&mut m, LeadVerdict::ContinueCurrentApproach, &p, 4);
+        assert_eq!(dispatched_role(&a), Some(Role::Coder), "{a:?}");
+        assert_eq!(document(&m).requirements.as_deref(), Some(clearer));
+        assert!(
+            !m.findings
+                .iter()
+                .any(|f| f.status == FindingStatus::Overruled),
+            "the findings were not in dispute"
+        );
+        claim(&mut m, "d2", &p);
+        assert!(awaits_review(&m), "the work is still reviewed");
+    }
+
+    #[test]
+    fn progress_marks_and_the_owners_own_edits_are_not_conflicts() {
+        let p = policy();
+        let mut m = sent_back_wrongly(&p);
+        // Progress marks do not reach the engine: the text is the same.
+        let ticked = crate::roadmap::canonicalize_roadmap_for_progress_only(
+            "## Typed access (done)\n- [x] `get_bool` accepts true/false/1/0 ✅\n",
+        );
+        assert_eq!(ticked, AUTHORIZED);
+        go(
+            &mut m,
+            |m| Input::CoderTurnEnded(turn(m, None, "d2")),
+            &p,
+            3,
+        );
+        assert!(m.disputes.is_empty());
+        // The owner edits between turns; an interrupted turn's half-done
+        // rewording is not mistaken for that.
+        let id = inflight(&m).id;
+        let owners = "## Typed access\n- `get_bool` accepts true/false/yes/no/1/0";
+        requirements_before_turn(&mut m, &id, &documents(owners));
+        assert_eq!(document(&m).requirements.as_deref(), Some(owners));
+        requirements_before_turn(&mut m, &id, &documents(REWORDED));
+        assert_eq!(document(&m).requirements.as_deref(), Some(owners));
+        // Back to what was authorized first is no conflict either.
+        go(&mut m, |m| rewords(m, AUTHORIZED, true, "d3"), &p, 4);
+        assert!(m.disputes.is_empty());
+        assert!(awaits_review(&m));
+    }
+
+    #[test]
+    fn a_rewording_before_any_review_is_put_before_the_advisor() {
+        let p = policy();
+        let mut m = mission();
+        m.roadmap = Some(Roadmap {
+            documents: vec![crate::mission::RoadmapDocument {
+                path: "ROADMAP.md".into(),
+                ..Default::default()
+            }],
+            phases: vec![RoadmapPhase {
+                id: "p".into(),
+                title: "P".into(),
+                ..RoadmapPhase::default()
+            }],
+        });
+        go(&mut m, |_| Input::Start, &p, 1);
+        let id = inflight(&m).id;
+        requirements_before_turn(&mut m, &id, &documents(AUTHORIZED));
+        go(&mut m, |m| rewords(m, REWORDED, true, "d1"), &p, 2);
+        assert!(awaits_review(&m));
+        assert_eq!(m.current().unwrap().requirement_changes.len(), 1);
+    }
+
+    #[test]
+    fn an_audit_finding_does_not_outrank_the_roadmap_either() {
+        let p = policy();
+        for disagrees in [false, true] {
+            let mut m = sent_back_wrongly(&p);
+            m.inflight = None;
+            m.assignments.clear();
+            let mut out = Vec::new();
+            audit_returned(
+                &mut m,
+                AdvisorResult {
+                    verdict: AdvisorVerdict::Revise,
+                    findings: vec![(
+                        FindingSeverity::Blocking,
+                        "get_bool must reject 1 and 0".into(),
+                    )],
+                    ..AdvisorResult::default()
+                },
+                &p,
+                3,
+                &mut out,
+            );
+            let audit = m.reviews.last().unwrap().id;
+            let ended = if disagrees {
+                let mut t = turn(&m, None, "d2");
+                t.disagreement = Some("the roadmap lists 1 and 0".into());
+                Input::CoderTurnEnded(t)
+            } else {
+                rewords(&m, REWORDED, true, "d2")
+            };
+            let a = go(&mut m, |_| ended, &p, 4);
+            assert_eq!(dispatched_role(&a), Some(Role::Lead), "{a:?}");
+            let dispute = m.disputes.last().unwrap();
+            assert_eq!(dispute.review_id, Some(audit));
+            assert_eq!(
+                dispute.reason,
+                if disagrees {
+                    DisputeReason::CoderDisagreement
+                } else {
+                    DisputeReason::RequirementChange
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_owners_word_on_the_requirement_lets_a_rewording_stand() {
+        let p = policy();
+        for (decision, stands) in [
+            (
+                HumanDecision::Approve {
+                    note: String::new(),
+                },
+                true,
+            ),
+            (
+                HumanDecision::Deny {
+                    note: String::new(),
+                },
+                false,
+            ),
+        ] {
+            let mut m = sent_back_wrongly(&p);
+            go(&mut m, |m| rewords(m, REWORDED, true, "d2"), &p, 3);
+            lead(&mut m, LeadVerdict::RequestHumanAuthorization, &p, 4);
+            let request_id = m.human_request.as_ref().unwrap().id;
+            go(
+                &mut m,
+                |_| {
+                    Input::Operator(OperatorCommand::Decide {
+                        request_id,
+                        decision,
+                    })
+                },
+                &p,
+                5,
+            );
+            go(&mut m, |m| rewords(m, REWORDED, true, "d3"), &p, 6);
+            let expected = if stands { REWORDED } else { AUTHORIZED };
+            assert_eq!(document(&m).requirements.as_deref(), Some(expected));
+            assert_eq!(awaits_review(&m), stands);
+        }
     }
 }

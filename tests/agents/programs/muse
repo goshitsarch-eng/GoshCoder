@@ -339,6 +339,9 @@ def run_turn(session, turn, text):
                      open(notes).read() if os.path.exists(notes) else "", stream=False)
             # A consultation may come in two steps; what was said in the
             # first still counts in the second.
+            if "you are the engineering lead" in lower and "### what was changed" in lower:
+                say(session, turn, "## Decision\nresolve-dispute\n\n## Rationale\nThe roadmap asks for lower case. The review is wrong and the requirement stands.\n\n## Directives\n- Put ROADMAP.md back word for word.\n- Write the greeting in lower case.\n\n## Advisor verifies\nyes\n")
+                return finish(session, turn)
             if "you are the engineering lead" in lower and "stale probe" in lower:
                 # Asks for a review of the unchanged work, by the action for it
                 # where the brief offers one and in words where it does not.

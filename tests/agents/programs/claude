@@ -267,7 +267,44 @@ def main():
                 message(tool={"id": call, "name": "Bash", "input": {"command": "sh guest-tests.sh"}})
                 tool_result(call, "guest tests: 3 passed")
 
-            if "stale probe" in lower:
+            if "rewritten late" in lower:
+                # The tests run on one hello.txt and the work is claimed on
+                # another: written by something that says nothing of it.
+                if "begin the assignment" in lower:
+                    mwrite("hello.txt", "hello\n")
+                    mtests()
+                    time.sleep(2)
+                    with open(os.path.join(cwd, "hello.txt"), "a") as handle:
+                        handle.write("written late\n")
+                else:
+                    # Clears away what a review left behind, and tests again.
+                    probe = os.path.join(cwd, "probe.txt")
+                    if os.path.exists(probe):
+                        call = "toolu_" + uuid.uuid4().hex[:10]
+                        message(tool={"id": call, "name": "Bash", "input": {"command": "rm probe.txt"}})
+                        os.remove(probe)
+                        tool_result(call, "")
+                    mtests()
+                message("The tests pass. <promise>COMPLETE</promise>")
+            elif "prefers capitals" in lower:
+                # Does what the review says, whatever the roadmap says, and
+                # rewords the roadmap to match.
+                roadmap = os.path.join(cwd, "ROADMAP.md")
+                if "address the advisor's review" in lower:
+                    with open(roadmap) as handle:
+                        authorized = handle.read()
+                    mwrite("ROADMAP.md", authorized.replace("lower case", "capitals"))
+                    mwrite("hello.txt", "HELLO\n")
+                elif "carry out engineering lead decision" in lower:
+                    with open(roadmap) as handle:
+                        reworded = handle.read()
+                    mwrite("ROADMAP.md", reworded.replace("capitals", "lower case").replace("[ ]", "[x]"))
+                    mwrite("hello.txt", "hello\n")
+                elif "begin the assignment" in lower:
+                    mwrite("hello.txt", "hello\n")
+                mtests()
+                message("The greeting is written and the tests pass. <promise>COMPLETE</promise>")
+            elif "stale probe" in lower:
                 # A throwaway probe fails before the work is done and is never
                 # run again; every later turn has nothing left to change.
                 if "begin the assignment" in lower:

@@ -5450,6 +5450,27 @@ impl Tracker {
         self.task.since_review += 1;
     }
 
+    /// Whether the call is a command followed as a check: one whose pass is
+    /// evidence about the files as they are when it ends.
+    pub fn is_check(&self, name: &str, arguments: &BTreeMap<String, Value>) -> bool {
+        matches!(
+            self.classify(name, arguments),
+            Call::Shell { shell, .. } if shell.signature.is_some() && !shell.mutating
+        )
+    }
+
+    /// Takes account of files that changed without a call that says so (a
+    /// script wrote them, a job left running did, somebody else): checks from
+    /// before no longer describe the project. Returns whether any of them is
+    /// the project's.
+    pub fn files_changed(&mut self, paths: &[String]) -> bool {
+        let source = paths.iter().any(|path| self.changes_code(path));
+        if source {
+            self.workspace_changed();
+        }
+        source
+    }
+
     /// The workspace epoch: a number that changes whenever the task's files
     /// are known to have changed.
     pub fn epoch(&self) -> u64 {

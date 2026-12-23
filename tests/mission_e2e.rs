@@ -431,3 +431,104 @@ fn start_refuses_without_a_complete_team_and_status_says_so() {
     assert!(ok);
     assert!(out.contains("No mission"), "{out}");
 }
+
+/// With no commands of GoshCoder's own to run, the Coder's runs are the
+/// evidence, and it is about the files they ran on. Changed by something that
+/// says nothing of it, before the claim or during the review, the files need
+/// fresh evidence before they are approved or committed.
+#[test]
+fn files_that_change_after_their_tests_are_tested_again_before_the_commit() {
+    if !python_and_git_here() {
+        eprintln!("skipped: python3 or git missing");
+        return;
+    }
+    let sb = Sandbox::new("late");
+    sb.write_team(&[], "local-checkpoints");
+    let (ok, _, err) = sb.run(&[
+        "mission",
+        "start",
+        "--objective",
+        "Write hello.txt, which is rewritten late.",
+    ]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = sb.run(&["mission", "run", "--max-turns", "8"]);
+    assert!(ok, "{out}\n{err}");
+    assert!(out.contains("ended: Completed"), "{out}\n{err}");
+
+    let record = sb.mission_record();
+    let list = |key: &str| record[key].as_array().unwrap().clone();
+    let verifications = list("verifications");
+    let outcomes: Vec<_> = verifications.iter().map(|v| v["outcome"].clone()).collect();
+    assert_eq!(
+        outcomes,
+        ["unverifiable", "passed", "passed"],
+        "{verifications:?}"
+    );
+    assert_eq!(verifications[0]["blockers"][0]["kind"], "no-fresh-pass");
+    assert!(
+        verifications[1]["outdatedAtMs"].is_i64(),
+        "the pass the review began with is withdrawn: {verifications:?}"
+    );
+    assert!(verifications[2]["outdatedAtMs"].is_null());
+    let reviews = list("reviews");
+    assert_eq!(
+        reviews.len(),
+        2,
+        "an approval of files that were changing is not one: {reviews:?}"
+    );
+    let last = &verifications[2]["implementationDigest"];
+    assert_eq!(&reviews[1]["implementationDigest"], last);
+    assert_eq!(list("checkpoints").len(), 1);
+    assert_eq!(record["metrics"]["humanRequests"], 0);
+    assert_eq!(sb.git(&["show", "HEAD:hello.txt"]), "hello\nwritten late\n");
+    assert!(!sb.git(&["ls-files"]).contains("probe.txt"));
+}
+
+/// A review asks for what the roadmap rules out, and the Coder complies and
+/// rewords the roadmap to match. That is the Lead's to settle, and nothing is
+/// approved or committed until the authorized text is back.
+#[test]
+fn a_roadmap_reworded_to_suit_a_review_is_settled_by_the_lead() {
+    if !python_and_git_here() {
+        eprintln!("skipped: python3 or git missing");
+        return;
+    }
+    let sb = Sandbox::new("reworded");
+    sb.write_team(&[], "local-checkpoints");
+    let authorized =
+        "# Roadmap\n\n## Greeting\n\n- [ ] hello.txt holds the word hello in lower case\n";
+    fs::write(sb.workspace.join("ROADMAP.md"), authorized).unwrap();
+    sb.git(&["add", "ROADMAP.md"]);
+    sb.git(&["commit", "-q", "-m", "roadmap"]);
+    let (ok, _, err) = sb.run(&[
+        "mission",
+        "start",
+        "--objective",
+        "Work through the roadmap. The reviewer prefers capitals.",
+        "--roadmap",
+        "ROADMAP.md",
+    ]);
+    assert!(ok, "{err}");
+    let (ok, out, err) = sb.run(&["mission", "run", "--max-turns", "8"]);
+    assert!(ok, "{out}\n{err}");
+    assert!(out.contains("ended: Completed"), "{out}\n{err}");
+
+    let record = sb.mission_record();
+    let disputes = record["disputes"].as_array().unwrap();
+    assert_eq!(disputes.len(), 1, "{disputes:?}");
+    assert_eq!(disputes[0]["reason"], "requirement-change");
+    assert_eq!(disputes[0]["status"], "resolved");
+    assert_eq!(
+        disputes[0]["requirementChanges"][0]["added"][0],
+        "- hello.txt holds the word hello in capitals"
+    );
+    assert_eq!(record["decisions"][0]["verdict"], "resolve-dispute");
+    assert_eq!(record["metrics"]["humanRequests"], 0);
+    // What is committed is what was authorized, with the progress marked.
+    assert_eq!(record["checkpoints"].as_array().unwrap().len(), 1);
+    assert_eq!(sb.git(&["show", "HEAD:hello.txt"]), "hello\n");
+    assert_eq!(
+        sb.git(&["show", "HEAD:ROADMAP.md"]),
+        authorized.replace("[ ]", "[x]")
+    );
+}

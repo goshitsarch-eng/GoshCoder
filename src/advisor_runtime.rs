@@ -892,6 +892,9 @@ struct State {
     /// B03: Canonical `(mode, kind, oid, path_bytes)` implementation digest captured
     /// when passing verification started and verified unchanged on completion.
     verified_implementation_digest: Option<String>,
+    /// A mission's files when a check last passed on them, and the tracker's
+    /// epoch then.
+    checked_files: Option<(u64, crate::git_auto::WorktreeState)>,
     /// B06: Current immutable audit/hardening evidence snapshot published by Auto Mode
     /// so `consult_advisor` tool calls stamp exact evidence at consultation time.
     active_review_evidence: Option<ActiveReviewEvidence>,
@@ -1374,6 +1377,7 @@ impl AdvisorRuntime {
                     was_substituted: false,
                     unavailable_cooldowns: BTreeMap::new(),
                     verified_implementation_digest: None,
+                    checked_files: None,
                     active_review_evidence: None,
                     mission_scope_brief: None,
                     authoritative_objective: None,
@@ -2658,6 +2662,16 @@ impl AdvisorRuntime {
             state.tracker.verification_blockers(),
             report,
         )
+    }
+
+    /// Looks for files that changed since a check last passed without a call
+    /// that says so: a script wrote them, a job left running did, or somebody
+    /// else. The checks from before then say nothing about the files as they
+    /// are. Asked when a Coder turn ends, before its evidence is read.
+    pub fn note_unseen_changes(&self) {
+        if let Some(files) = crate::git_auto::worktree_state(&self.core.cwd, FILES_TIMEOUT_SECS) {
+            self.core.compare_checked_files(&files);
+        }
     }
 
     /// Squares the checks seen by this process with the mission's record:
@@ -4438,6 +4452,9 @@ impl Core {
                             generated_paths(&self.cwd, candidates)
                         })
                         .unwrap_or_default();
+                    let files = localized
+                        .as_ref()
+                        .and_then(|(name, arguments)| self.files_for_check(name, arguments));
                     let mut state = lock(&self.state);
                     state.digest.activity(entry);
                     // What a driven agent ran could not be held at
@@ -4490,6 +4507,12 @@ impl Core {
                                     &output,
                                 );
                             }
+                        }
+                        if let Some(files) = files
+                            && (state.tracker.has_fresh_passing_check()
+                                || state.tracker.background_pending())
+                        {
+                            state.checked_files = Some((state.tracker.epoch(), files));
                         }
                     }
                 }
@@ -5239,6 +5262,7 @@ impl Core {
             } else {
                 None
             };
+            let files = core.files_for_check(&name, &arguments);
             let mut state = lock(&core.state);
             if planning
                 && !is_error
@@ -5281,6 +5305,11 @@ impl Core {
                 }
                 // Unrelated non-mutating shell commands (e.g. `pwd`) NEVER refresh or rebind
                 // `verified_implementation_digest`!
+            }
+            if let Some(files) = files
+                && state.tracker.has_fresh_passing_check()
+            {
+                state.checked_files = Some((state.tracker.epoch(), files));
             }
             drop(state);
             result
@@ -7723,6 +7752,63 @@ impl Core {
         }
     }
 
+    /// The files as they are, when the call is a check of a mission's Coder.
+    /// Whatever changed since the last check is taken account of first, so the
+    /// new result is not mistaken for one about the same files.
+    fn files_for_check(
+        &self,
+        name: &str,
+        arguments: &BTreeMap<String, Value>,
+    ) -> Option<crate::git_auto::WorktreeState> {
+        // One lock at a time: the mission's answer needs the mission's own.
+        let is_check = lock(&self.state).tracker.is_check(name, arguments);
+        if !is_check || !self.mission_is_running() {
+            return None;
+        }
+        let files = crate::git_auto::worktree_state(&self.cwd, FILES_TIMEOUT_SECS)?;
+        self.compare_checked_files(&files);
+        Some(files)
+    }
+
+    fn compare_checked_files(&self, files: &crate::git_auto::WorktreeState) {
+        let before = {
+            let state = lock(&self.state);
+            let epoch = state.tracker.epoch();
+            state
+                .checked_files
+                .as_ref()
+                .filter(|(at, _)| *at == epoch)
+                .cloned()
+        };
+        let Some((at, before)) = before else {
+            return;
+        };
+        let Some(changed) =
+            crate::git_auto::files_changed_between(&self.cwd, &before, files, FILES_TIMEOUT_SECS)
+        else {
+            return;
+        };
+        let generated = generated_paths(
+            &self.cwd,
+            changed
+                .iter()
+                .filter(|path| crate::advisor_policy::looks_generated(path))
+                .take(GENERATED_QUESTIONS)
+                .cloned()
+                .collect(),
+        );
+        let mut state = lock(&self.state);
+        if state.tracker.epoch() != at {
+            return;
+        }
+        for path in &generated {
+            state.tracker.mark_generated(path);
+        }
+        if state.tracker.files_changed(&changed) {
+            state.verified_implementation_digest = None;
+        }
+    }
+
     /// Remembers the commit a task started from, the first time the task
     /// reaches a tool that could change it, so that work the primary model
     /// commits part-way is still in the diff the advisor is shown.
@@ -8392,6 +8478,9 @@ fn describe_tool_call(event: &agent::Event) -> String {
 /// more than this many files of build output is rare, and the rest are
 /// taken as the project's.
 const GENERATED_QUESTIONS: usize = 8;
+
+/// How long Git may take to say what a mission's files are.
+const FILES_TIMEOUT_SECS: u64 = 10;
 
 /// The files a call writes that read as build output, as the workspace
 /// sees them: for a write or an edit its path, for a command the files
@@ -12617,6 +12706,88 @@ mod tests {
             "workspace fingerprint missed edit to src/new_untracked.rs"
         );
         let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A check a driven agent ran is about the files it ran on. The evidence
+    /// goes when they change, whether or not a call says that they did, and
+    /// not for what is no part of the project.
+    #[test]
+    fn a_missions_checks_do_not_outlive_unseen_changes() {
+        let directory = temp_dir("unseen-changes");
+        let git = |arguments: &[&str]| {
+            let done = Command::new("git")
+                .arg("-C")
+                .arg(&directory)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(arguments)
+                .output()
+                .expect("git");
+            assert!(done.status.success(), "{arguments:?}");
+        };
+        fs::create_dir_all(directory.join("src")).expect("src");
+        fs::write(directory.join("src/a.py"), "a = 1\n").expect("a");
+        fs::write(directory.join(".gitignore"), "build/\n").expect("ignore");
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "one"]);
+        let harness = harness_in(directory.clone(), &[], |_| {});
+        let advisor = &harness.prepared.advisor;
+        advisor.set_mission_probe(Arc::new(|| true));
+        let tests_pass = |id: &str| {
+            advisor.core.on_event(&agent::Event {
+                kind: agent::EventKind::ToolExecutionEnd,
+                message: None,
+                assistant_event: None,
+                assistant_was_streamed: false,
+                messages: Vec::new(),
+                kept: Vec::new(),
+                compaction: None,
+                tool_call_id: id.to_owned(),
+                tool_name: "claude_bash".to_owned(),
+                arguments: BTreeMap::from([("command".to_owned(), json!("pytest"))]),
+                is_error: false,
+                result: Some(agent::ToolResult::text("3 passed")),
+                provider: String::new(),
+                model_id: String::new(),
+                thinking_level: String::new(),
+                reason: String::new(),
+                session_id: String::new(),
+                session_id_captured: false,
+                recorded_in_session_log: false,
+            });
+        };
+        let verified = || {
+            advisor.note_unseen_changes();
+            advisor.verification_report().1.is_empty()
+        };
+
+        fs::write(directory.join("src/a.py"), "a = 2\n").expect("a");
+        tests_pass("t1");
+        assert!(verified());
+        // Notes and ignored build output are no part of it.
+        fs::create_dir_all(directory.join(".ralph")).expect("notes");
+        fs::write(directory.join(".ralph/mission.md"), "notes\n").expect("notes");
+        fs::create_dir_all(directory.join("build")).expect("build");
+        fs::write(directory.join("build/a.o"), "o").expect("output");
+        assert!(verified());
+        // Nor does committing the files change them.
+        git(&["add", "src"]);
+        git(&["commit", "-q", "-m", "two"]);
+        assert!(verified());
+
+        // A script edits a file; no call says so.
+        fs::write(directory.join("src/a.py"), "a = 3\n").expect("a");
+        assert!(!verified());
+        tests_pass("t2");
+        assert!(verified());
+        // A file as committed counts like any other, and so does a new one.
+        fs::write(directory.join("src/b.py"), "b = 1\n").expect("b");
+        assert!(!verified());
+        tests_pass("t3");
+        assert!(verified());
+        fs::remove_file(directory.join("src/b.py")).expect("b");
+        assert!(!verified());
+        let _ = fs::remove_dir_all(directory);
     }
 
     #[test]

@@ -521,6 +521,7 @@ fn build_mission(
                         .get("authorizedAtMs")
                         .and_then(Value::as_i64)
                         .unwrap_or(now_ms),
+                    ..RoadmapDocument::default()
                 });
             }
         }

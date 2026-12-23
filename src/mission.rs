@@ -316,6 +316,83 @@ pub struct RoadmapDocument {
     pub path: String,
     pub sha256: String,
     pub authorized_at_ms: i64,
+    /// What the document requires, progress marks left out: as authorized, or
+    /// as changed since with the owner's or the Lead's word for it. `None` in
+    /// records from before 3.0.2 until the next Coder turn starts.
+    pub requirements: Option<String>,
+    /// Fingerprint of the requirements as first recorded, so putting them
+    /// back is never taken for a change.
+    pub authorized_requirements: String,
+    /// Requirements the Coder wrote in answer to a review and nobody has
+    /// ruled for. The work does not finish while this is set.
+    pub held: Option<String>,
+    /// The Coder dispatch the document was last looked at for, before it ran.
+    pub seen_before: String,
+}
+
+/// The document's requirements as a turn left them, when they are not the
+/// recorded ones.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DocumentText {
+    pub path: String,
+    pub requirements: String,
+}
+
+/// What a Coder turn did to the requirements in a roadmap document.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct RequirementChange {
+    pub path: String,
+    pub removed: Vec<String>,
+    pub added: Vec<String>,
+}
+
+impl RequirementChange {
+    /// Lines kept of either kind; the document itself has the rest.
+    const LINES: usize = 40;
+
+    pub fn between(path: &str, before: &str, after: &str) -> Self {
+        let only_in = |text: &str, other: &str| {
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for line in other.lines().map(str::trim) {
+                *counts.entry(line).or_default() += 1;
+            }
+            text.lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .filter(|line| match counts.get_mut(line) {
+                    Some(left) if *left > 0 => {
+                        *left -= 1;
+                        false
+                    }
+                    _ => true,
+                })
+                .take(Self::LINES)
+                .map(|line| clip(line, 400))
+                .collect::<Vec<_>>()
+        };
+        Self {
+            path: path.to_owned(),
+            removed: only_in(before, after),
+            added: only_in(after, before),
+        }
+    }
+
+    /// The change as a brief shows it.
+    pub fn describe(&self) -> String {
+        let mut text = format!("`{}`:", self.path);
+        if self.removed.is_empty() && self.added.is_empty() {
+            text.push_str(" the same lines, in another order");
+        }
+        for line in &self.removed {
+            text.push_str(&format!("\n- was: {line}"));
+        }
+        for line in &self.added {
+            text.push_str(&format!("\n- now: {line}"));
+        }
+        text
+    }
 }
 
 impl Roadmap {
@@ -518,6 +595,12 @@ pub struct Assignment {
     pub last_evidence: String,
     /// File-changing calls so far, for a workspace whose files have no digest.
     pub last_changes: u32,
+    /// How often a pass was withdrawn because the files were no longer those
+    /// it was about.
+    pub stale_evidence: u32,
+    /// Roadmap requirements the Coder reworded in this assignment before any
+    /// review, for the Advisor to judge.
+    pub requirement_changes: Vec<RequirementChange>,
 }
 
 impl Assignment {
@@ -533,6 +616,26 @@ impl Assignment {
     /// the finding being about work done on it.
     pub fn was_opened_for(&self, finding: &Finding) -> bool {
         !self.reviews.contains(&finding.review_id)
+    }
+
+    /// The review the Coder is answering: the last one of this work, or the
+    /// one the assignment came from.
+    pub fn answers_review(&self) -> Option<u64> {
+        self.reviews.last().copied().or(match self.origin {
+            Some(
+                AssignmentOrigin::Audit { review_id }
+                | AssignmentOrigin::AdvisorReview { review_id },
+            ) => Some(review_id),
+            _ => None,
+        })
+    }
+
+    /// The files the assignment was finished on: those verified, or approved
+    /// where verification is not required.
+    pub fn finished_digest(&self) -> Option<&str> {
+        self.verified_digest
+            .as_deref()
+            .or(self.approved_digest.as_deref())
     }
 
     pub fn kind(&self) -> AssignmentKind {
@@ -701,6 +804,8 @@ pub enum DisputeReason {
     CoderDisagreement,
     /// The Advisor raised an authorization concern the Lead must weigh.
     AuthorizationConcern,
+    /// The Coder answered a review by rewording what the roadmap requires.
+    RequirementChange,
 }
 
 impl DisputeReason {
@@ -711,6 +816,7 @@ impl DisputeReason {
             Self::AdvisorEscalation => "Advisor escalated",
             Self::CoderDisagreement => "Coder disagrees with the review",
             Self::AuthorizationConcern => "Advisor raised an authorization concern",
+            Self::RequirementChange => "authorized requirements reworded after a review",
         }
     }
 }
@@ -735,6 +841,8 @@ pub struct Dispute {
     pub coder_position: String,
     /// Fingerprints of the blocking findings in dispute.
     pub finding_fingerprints: Vec<String>,
+    /// What was reworded, for [`DisputeReason::RequirementChange`].
+    pub requirement_changes: Vec<RequirementChange>,
     /// How many times the Lead asked for more evidence on it.
     pub evidence_rounds: u32,
     pub status: DisputeStatus,
@@ -983,6 +1091,8 @@ pub enum BlockerKind {
     Pending,
     /// It ran and nothing trustworthy says how it ended.
     Unobservable,
+    /// It passed, and the files changed while it ran.
+    FilesChanged,
     /// No check has reliably passed on the files as they are now.
     #[default]
     NoFreshPass,
@@ -1038,6 +1148,9 @@ impl VerificationBlocker {
             }
             BlockerKind::Pending => format!("`{check}`: started and has no result yet"),
             BlockerKind::Unobservable => format!("`{check}`: ended with no trustworthy result"),
+            BlockerKind::FilesChanged => format!(
+                "`{check}`: passed, but files in the worktree changed while it ran, so it is not known to pass on the files as they are now. Stop whatever is still writing; if the check itself writes files, have Git ignore them or make it write the same each time"
+            ),
             BlockerKind::NoFreshPass => {
                 "no check has reliably passed on the files as they are now".to_owned()
             }
@@ -1077,6 +1190,8 @@ pub struct VerificationRecord {
     pub blockers: Vec<VerificationBlocker>,
     pub started_at_ms: i64,
     pub finished_at_ms: Option<i64>,
+    /// When its pass stopped counting because the files had changed.
+    pub outdated_at_ms: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1734,6 +1849,12 @@ pub fn fingerprint(text: &str) -> String {
         .join(" ");
     let digest = Sha256::digest(normalized.as_bytes());
     digest[..12].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A fingerprint of the text exactly as it is.
+pub fn fingerprint_exact(text: &str) -> String {
+    let digest = Sha256::digest(text.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 #[cfg(test)]
