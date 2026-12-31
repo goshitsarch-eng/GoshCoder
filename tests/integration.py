@@ -413,6 +413,42 @@ fi""",
         self.assertIn('exit=0',self.call('verify'))
         self.assertIn('fn main() i32 { 42 }',self.git('show','main:example.fn'))
 
+    def test_pin_refuses_unlisted_model(self):
+        (self.root/'policy/coder').write_text('@openai-local other 11222')
+        (self.root/'policy/models').write_text('coder @openai-local pinned')
+        self.call('setup',False)
+        self.unchanged()
+
+    def test_pinned_server(self):
+        import http.server,json,threading
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self,*args): pass
+            def do_POST(self):
+                request=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                self.send_response(200)
+                self.end_headers()
+                # The second provider advertises the wrong model despite approval.
+                name='cheap' if request['model']=='cheap' else 'premium'
+                response='42' if name=='cheap' else 'APPROVE'
+                payload={'model':name,'choices':[{'message':{'content':response}}],
+                         'usage':{'total_tokens':123}}
+                self.wfile.write(json.dumps(payload).encode())
+        with http.server.HTTPServer(('127.0.0.1',0),Handler) as server:
+            thread=threading.Thread(target=server.serve_forever,daemon=True)
+            thread.start()
+            try:
+                self.start(coder=f'@openai-local cheap {server.server_port}',
+                           advisor=f'@openai-local critic {server.server_port}',requests='3',
+                           models='coder @openai-local cheap\nadvisor @openai-local critic')
+                self.call('run',False)
+                self.unchanged()
+                self.assertIn('Known tokens 123',self.call('usage'))
+                self.assertIn('Missing reports 2',self.call('usage'))
+                self.assertIn('review-rejected',self.call('history'))
+            finally:
+                server.shutdown()
+                thread.join()
+
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'
     unittest.main(verbosity=2)

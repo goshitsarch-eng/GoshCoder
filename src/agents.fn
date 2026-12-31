@@ -40,7 +40,12 @@ fn reserve(s state, phase String) bool {
         print("Request budget exhausted")
         return false
     }
-    record(s, phase, s.object, "reserved")
+    const group = billingGroup(roleOf(phase))
+    const label = match group {
+        "@ollama" | "@openai-local" | "@native" | "sandbox": text.Copy(group)
+        _: "unsupported"
+    }
+    record(s, phase, s.object, "reserved " + label)
 }
 
 fn plan(s state) bool {

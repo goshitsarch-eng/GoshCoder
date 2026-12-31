@@ -1,0 +1,102 @@
+package gosh.coder
+import std.json
+import std.parse
+import std.split
+import std.text
+
+// Strict policy is optional for existing local endpoints. It pins both the
+// transport and the model. A model name alone never grants an alternative route.
+fn pinned(role String, transport String, model String) bool {
+    if !exists("policy/models") return true
+    var matches u64 = 0
+    for line in split.Lines(read("policy/models")) {
+        const parts = split.Fields(line)
+        if len(parts) == 0 continue
+        if len(parts) != 3 return false
+        if parts[0] != role continue
+        if parts[1] != transport || parts[2] != model return false
+        matches += 1
+    }
+    matches == 1
+}
+
+fn modelPolicy() String {
+    const data = read("policy/models")
+    if text.Trim(data) == "" return ""
+    for line in split.Lines(data) {
+        const parts = split.Fields(line)
+        if len(parts) == 0 continue
+        if len(parts) != 3 || instruction(parts[0]) == "" return ""
+        if parts[1] != "@ollama" && parts[1] != "@openai-local" return ""
+        const config = split.Fields(read("policy/" + parts[0]))
+        if len(config) != 3 || config[0] != parts[1] || config[1] != parts[2] return ""
+    }
+    for name in ["lead", "coder", "specialist", "advisor", "arbitrator"] {
+        const config = split.Fields(read("policy/" + name))
+        if len(config) == 0 continue
+        if config[0] != "@openai-local" && config[0] != "@ollama" continue
+        if len(config) != 3 || !pinned(name, config[0], config[1]) return ""
+    }
+    digest(data)
+}
+
+fn confirmsModel(raw String, expected String, required bool) bool {
+    const root = json.Parse(raw) else { return false }
+    const fields = match root {
+        Object(object): object
+        _: { return false }
+    }
+    var data = fields
+    const declared = data.Take("model") else { return !required }
+    match declared {
+        Text(name): name == expected
+        _: false
+    }
+}
+
+fn countValue($value json.Value) Option<u64> {
+    match value {
+        Number(raw): {
+            const n = parse.U64(raw) else { return .None }
+            if n > 1000000000 return .None
+            .Some(n)
+        }
+        _: .None
+    }
+}
+
+fn reportedTokens(provider String, raw String) String {
+    const root = json.Parse(raw) else { return "unknown" }
+    if provider == "@ollama" {
+        const other = json.Parse(raw) else { return "unknown" }
+        const input = countValue(property($root, "prompt_eval_count")) else { return "unknown" }
+        const output = countValue(property($other, "eval_count")) else { return "unknown" }
+        return f"${input + output}"
+    }
+    const usage = property($root, "usage")
+    const total = countValue(property($usage, "total_tokens")) else { return "unknown" }
+    f"${total}"
+}
+
+fn usageText(s state) String {
+    var body = "Event   Role   Adapter   Reported tokens\n"
+    var known u64 = 0
+    var missing u64 = 0
+    for i in 1..s.seq + 1 {
+        const fields = split.Fields(read(f"mission/events/${i}"))
+        if len(fields) < 7 return "Incomplete history"
+        const role = roleOf(fields[1])
+        if role == "" continue
+        const adapter = if len(fields) >= 8 { text.Copy(fields[7]) } else { "legacy" }
+        const raw = read(f"mission/tokens-${i}")
+        const count = parse.U64(raw) else {
+            missing += 1
+            body += f"${i}   ${role}   ${adapter}   unknown\n"
+            continue
+        }
+        if count > 2000000000 return "Invalid token report"
+        known += count
+        body += f"${i}   ${role}   ${adapter}   ${count}\n"
+    }
+    body + f"Known tokens ${known}   Missing reports ${missing}   Cost unknown"
+}

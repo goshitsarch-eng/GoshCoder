@@ -8,7 +8,7 @@ fn help() i32 {
     print("  Start     setup  step  plan  config  authorize")
     print("  Control   run  step  cancel  recover  merge  archive")
     print("  Inspect   tui  overview  status [--json]  history  events")
-    print("            diff  verify  review  activity  transcript EVENT")
+    print("            diff  verify  review  usage  activity  transcript EVENT")
     print("  Import    import PATH PROFILE [TOKEN]")
     print("Authorization includes local integration into main. No remote publication.")
     0
@@ -52,6 +52,7 @@ fn query(args [String]) i32 {
     if len(args) == 2 && args[0] == "transcript" return transcript(args[1])
     if len(args) == 2 && args[0] == "status" && args[1] == "--json" return statusJson()
     if len(args) != 1 return 2
+    if args[0] == "usage" return inspect("usage")
     if args[0] == "--version" {
         print("GoshCoder Foundation 0.1.0-dev")
         return 0

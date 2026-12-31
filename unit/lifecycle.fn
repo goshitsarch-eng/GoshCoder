@@ -24,3 +24,18 @@ test "source and verdict use distinct digests" {
     expect(digest("1") != digest("2"))
     expect(digest("1") != "")
 }
+
+test "strict response does not permit model substitution" {
+    expect(!confirmsModel("{}", "cheap", true))
+    expect(confirmsModel("{}", "cheap", false))
+    expect(!confirmsModel("{\"model\":null}", "cheap", false))
+    expect(!confirmsModel("{\"model\":\"other\"}", "cheap", false))
+    expect(confirmsModel("{\"model\":\"cheap\"}", "cheap", true))
+}
+
+test "token reports preserve unknown and reject invalid counts" {
+    expect(reportedTokens("@ollama", "{\"prompt_eval_count\":8,\"eval_count\":3}") == "11")
+    expect(reportedTokens("@openai-local", "{\"usage\":{\"total_tokens\":24}}") == "24")
+    expect(reportedTokens("@openai-local", "{\"usage\":{\"total_tokens\":-3}}") == "unknown")
+    expect(reportedTokens("@openai-local", "{}") == "unknown")
+}

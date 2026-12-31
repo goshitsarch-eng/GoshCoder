@@ -40,6 +40,7 @@ fn section(s state, name String) String {
         "verify": read("mission/test")
         "review": read("mission/review")
         "events": timeline(s)
+        "usage": usageText(s)
         "activity": latest(s)
         "diff": {
             if !exists("mission/source") return "No proposal"

@@ -50,7 +50,9 @@ def run_client(model, prompt):
         if model == LUNA:
             if not re.search(rb'(?m)^model:\s*gpt-6-luna\s*$',err):
                 raise ValueError('missing pinned model confirmation')
-            return (Path(tmp)/'reply').read_text().strip(), None
+            total = re.search(rb'tokens used\s+([0-9,]+)',err)
+            tokens = int(total[1].replace(b',',b'')) if total else None
+            return (Path(tmp)/'reply').read_text().strip(), tokens
         result = json.loads(out)
         if result.get('status') != 'SUCCESS' or result.get('num_turns') != 1:
             raise ValueError('expected a single successful turn')
@@ -110,7 +112,7 @@ def run():
                 if model==HELIUM and reply not in ('APPROVE','REJECT'):
                     raise ValueError('invalid verdict')
                 print(model,round(time.monotonic()-start,2),'seconds, reported tokens:',tokens,flush=True)
-                payload=json.dumps({'choices':[{'message':{'content':reply}}]}).encode()
+                payload=json.dumps({'model':model,'usage':{'total_tokens':tokens},'choices':[{'message':{'content':reply}}]}).encode()
                 self.send_response(200)
                 self.send_header('Content-Length',str(len(payload)))
                 self.end_headers()
@@ -124,7 +126,8 @@ def run():
             thread=threading.Thread(target=server.serve_forever,daemon=True)
             thread.start()
             try:
-                policy={'objective':OBJECTIVE,'file':'example.fn','requests':'3',
+                pins=f'coder @openai-local {LUNA}\nadvisor @openai-local {HELIUM}\n'
+                policy={'models':pins,'objective':OBJECTIVE,'file':'example.fn','requests':'3',
                         'lead':'echo "Keep the package. Replace the return value. Check and review."',
                         'coder':f'@openai-local {LUNA} {server.server_port}',
                         'advisor':f'@openai-local {HELIUM} {server.server_port}',
@@ -140,6 +143,7 @@ def run():
                 if (calls!=[LUNA,HELIUM] or status['phase']!='merged' or
                     status['requests']!=3 or output.strip()!=BEFORE.replace(' 0 ',' 42 ')):
                     raise RuntimeError('acceptance failed')
+                print(sp.check_output([ROOT/'goshcoder','usage'],cwd=work,text=True))
                 print('PASS: two live CLI replies, verified source, independent approval, local merge')
             finally:
                 server.shutdown()
