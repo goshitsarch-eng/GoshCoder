@@ -54,3 +54,5 @@ fn digest(value String) String {
     const encoded = bytes.EncodeBase64URL(hash) else { return "" }
     encoded
 }
+
+extern c fn detachInput() i32 as gc_detach_input

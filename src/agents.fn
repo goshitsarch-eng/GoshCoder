@@ -1,0 +1,51 @@
+package gosh.coder
+import std.process
+import std.text
+
+// Deny by default. Each process can read only its input and system runtime.
+const sandbox = "(version 1)\n(deny default)\n(allow process-exec (literal \"/bin/bash\") (literal \"/bin/cat\") (literal \"/bin/sleep\") (literal \"/usr/bin/grep\"))\n(allow process-fork)\n(allow file-read* (subpath \"/System/Library\") (subpath \"/usr/lib\") (subpath \"/bin\") (literal \"/usr/bin/grep\") (literal (param \"INPUT\")) (literal \"/dev/null\"))\n(allow sysctl-read)\n(allow file-read* (subpath \"/System/Volumes/Preboot/Cryptexes/OS/usr/lib\") (literal \"/\") (literal \"/dev/urandom\") (literal \"/dev/random\"))\n"
+
+fn dispatch(role String, input String, seq u64) outcome {
+    const root = process.WorkingDirectory() else { return failed() }
+    const path = f"${root}/mission/input-${seq}"
+    if !write(path, input) return failed()
+    const program = read("policy/" + role)
+    if program == "" return failed()
+    const result = execute("/usr/bin/sandbox-exec", [
+        "-D", "INPUT=" + path, "-p", sandbox,
+        "/bin/bash", "--noprofile", "--norc", "-c", text.Copy(program), "goshcoder", text.Copy(path)
+    ], 5000)
+    if !write(f"mission/output-${seq}",result.body) return failed()
+    result
+}
+
+fn reserve(s state, phase String) bool {
+    if s.attempts >= limit() {
+        print("Request budget exhausted")
+        return false
+    }
+    record(s,phase,s.object,"reserved")
+}
+
+fn plan(s state) bool {
+    if !reserve(s,"planning") return false
+    const result = dispatch("lead",read("policy/objective"),s.seq + 1)
+    if result.code != 0 || text.Trim(result.body) == "" {
+        return recordNext("planning","blocked","-","lead-failed")
+    }
+    const planText = read("policy/objective") + "\n" + result.body
+    if !write("mission/plan",planText) return false
+    recordNext("planning","planned",digest(planText),"awaiting-authorization")
+}
+
+fn code(s state) bool {
+    if !reserve(s,"coding") return false
+    const context = read("mission/plan") + "\nBASE\n" + read("mission/original") +
+        "\nLAST PROPOSAL\n" + read("mission/source") + "\nFEEDBACK\n" + read("mission/feedback")
+    const result = dispatch("coder",context,s.seq + 1)
+    if result.code != 0 || result.body == "" {
+        return recordNext("coding","revision","-",f"coder-exit-${result.code}")
+    }
+    if !write("mission/source",result.body) return false
+    recordNext("coding","generated",digest(result.body),"proposal")
+}

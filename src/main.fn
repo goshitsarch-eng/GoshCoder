@@ -1,14 +1,68 @@
 package gosh.coder
+import std.text
+
+fn step(s state) bool {
+    match s.phase {
+        "setup": plan(s)
+        "authorized" | "revision": code(s)
+        "generated": testSource(s)
+        "verified": review(s)
+        "approved": checkpoint(s)
+        "coding" | "testing" | "reviewing": record(s,"revision","-","interrupted")
+        "planning": record(s,"blocked","-","interrupted")
+        "saving": saveRef(s)
+        "checkpoint" | "merging": publishLocal(s)
+        _: false
+    }
+}
+
+fn control(cmd String) i32 {
+    for i in 0..400 {
+        const s = replay(cmd == "history") else { print("Invalid or missing mission journal") return 4 }
+        if cmd == "status" || cmd == "history" {
+            print(f"${s.phase}  base ${s.base}  requests ${s.attempts}/${limit()}  event ${s.seq}")
+            return 0
+        }
+        if s.phase == "merged" {
+            if current() != s.object return 6
+            if cmd == "run" return 0
+            return 1
+        }
+        if exists("mission/stop") && s.phase != "merging" {
+            if s.phase != "cancelled" { discard record(s,"cancelled","-","operator") }
+            return 5
+        }
+        if s.phase == "cancelled" || s.phase == "blocked" || s.phase == "diverged" return 5
+        if s.policy != fingerprint() { print("Policy changed. Execution refused.") return 6 }
+        if cmd == "authorize" {
+            if s.phase != "planned" || digest(read("mission/plan")) != s.object return 1
+            if record(s,"authorized",s.object,"operator-local-main") return 0
+            return 1
+        }
+        if cmd != "step" && cmd != "run" && cmd != "merge" return 2
+        if cmd == "merge" && s.phase != "checkpoint" && s.phase != "merging" return 1
+        if s.phase == "planned" { print("Inspect plan before authorize") return 7 }
+        if !step(s) { print(f"Stopped at ${s.phase}") return 1 }
+        if cmd != "run" return 0
+    }
+    8
+}
 
 fn main(args [String]) i32 {
-    if len(args) != 1 { print("goshcoder setup | status | history") return 2 }
+    if len(args) != 1 {
+        print("goshcoder setup | step | authorize | run | merge | cancel | status | history")
+        return 2
+    }
+    if args[0] == "cancel" {
+        if exists("mission/head") && write("mission/stop","stop") return 0
+        return 1
+    }
+    if detachInput() != 1 return 3
     if lockWorkspace() != 1 { print("Workspace busy") return 3 }
     if args[0] == "setup" {
         if setup() return 0
         print("Setup refused. Check bare repository, main, scope and policy.")
         return 1
     }
-    const s = replay(args[0] == "history") else { print("Invalid or missing mission journal") return 4 }
-    print(f"${s.phase}  ${s.base}  requests ${s.attempts}")
-    0
+    control(args[0])
 }

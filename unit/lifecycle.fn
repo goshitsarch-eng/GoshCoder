@@ -1,0 +1,26 @@
+package gosh.coder
+
+test "only pending integration can complete" {
+    for phase in ["empty","planned","authorized","coding","generated","testing","verified",
+        "reviewing","approved","saving","checkpoint","revision","cancelled","diverged"] {
+        expect(!allowed(phase,"merged"))
+    }
+    expect(allowed("merging","merged"))
+}
+test "recovery does not grant authority" {
+    expect(allowed("testing","revision"))
+    expect(allowed("reviewing","revision"))
+    expect(!allowed("revision","verified"))
+    expect(!allowed("revision","approved"))
+    expect(!allowed("revision","merging"))
+}
+test "reserve external role calls only" {
+    expect(reserves("planning"))
+    expect(reserves("coding"))
+    expect(reserves("reviewing"))
+    expect(!reserves("testing"))
+}
+test "source and verdict use distinct digests" {
+    expect(digest("1") != digest("2"))
+    expect(digest("1") != "")
+}

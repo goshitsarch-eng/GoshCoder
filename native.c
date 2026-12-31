@@ -8,3 +8,12 @@ int gc_lock(void) {
     if (fd < 0) return 0;
     return flock(fd, LOCK_EX | LOCK_NB) == 0;
 }
+
+int gc_detach_input(void) {
+    int fd = open("/dev/null", O_RDONLY);
+    if (fd < 0) return 0;
+    if (fd == STDIN_FILENO) return 1;
+    int ok = dup2(fd, STDIN_FILENO) >= 0;
+    close(fd);
+    return ok;
+}
