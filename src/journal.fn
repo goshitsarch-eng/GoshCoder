@@ -67,7 +67,30 @@ fn replay(history bool) Option<state> {
     const head = split.Fields(read("mission/head"))
     if len(head) != 2 return .None
     const count = parse.U64(head[0]) else { return .None }
-    if count < 1 || count > 10000 || exists(f"mission/events/${count + 1}") return .None
+    if count < 1 || count > 10000 return .None
+    if exists(f"mission/events/${count + 1}") return .None
+    const s = fold(count,history) else { return .None }
+    if s.chain != head[1] return .None
+    .Some(s)
+}
+
+// A crash may leave precisely one complete event ahead of the published head.
+// Never truncate or reinterpret an incomplete event.
+fn reconcile() bool {
+    const head = split.Fields(read("mission/head"))
+    if len(head) != 2 return false
+    const count = parse.U64(head[0]) else { return false }
+    if count < 1 || count >= 10000 return false
+    if exists(f"mission/events/${count + 2}") return false
+    const old = fold(count,false) else { return false }
+    if old.chain != head[1] || old.policy != fingerprint() return false
+    const next = fold(count + 1,false) else { return false }
+    if !write("mission/head", f"${next.seq} ${next.chain}") return false
+    print(f"Recovered event ${next.seq}  ${next.phase}")
+    true
+}
+
+fn fold(count u64, history bool) Option<state> {
     var s = initial()
     for i in 0..count {
         const entry = read(f"mission/events/${i + 1}")
@@ -88,7 +111,6 @@ fn replay(history bool) Option<state> {
         s.chain = text.Copy(pair[1])
         if reserves(s.phase) { s.attempts += 1 }
     }
-    if s.chain != head[1] return .None
     .Some(s)
 }
 

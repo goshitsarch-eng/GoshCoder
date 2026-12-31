@@ -63,6 +63,11 @@ fn main(args [String]) i32 {
     }
     if detachInput() != 1 return 3
     if lockWorkspace() != 1 { print("Workspace busy") return 3 }
+    if args[0] == "recover" {
+        if reconcile() return 0
+        print("No single complete unpublished event to recover")
+        return 4
+    }
     if args[0] == "setup" {
         if setup() return 0
         print("Setup refused. Check bare repository, main, scope and policy.")

@@ -15,7 +15,8 @@ fn limit() u64 {
 }
 fn fingerprint() String {
     const root = process.WorkingDirectory() else { return "" }
-    var data = digest(root)
+    if !validCaps() return ""
+    var data = digest(root + digest(read("policy/caps")))
     for name in ["objective","file","requests","lead","coder","advisor","verify"] {
         const content = read("policy/" + name)
         if text.Trim(content) == "" return ""
@@ -24,11 +25,19 @@ fn fingerprint() String {
     data
 }
 
-fn current() String { git(["rev-parse","--verify",target]) }
+fn current() String {
+    if execute("/usr/bin/git",["symbolic-ref","-q",target],5000).code != 1 return ""
+    git(["rev-parse","--verify",target])
+}
+
+fn offlineTarget() bool {
+    const remotes = execute("/usr/bin/git",["remote"],5000)
+    remotes.code == 0 && remotes.body == ""
+}
 
 fn setup() bool {
     if exists("mission") || git(["rev-parse","--is-bare-repository"]) != "true" return false
-    if git(["remote"]) != "" || limit() < 3 return false
+    if !offlineTarget() || limit() < 3 return false
     const coder = split.Fields(read("policy/coder"))
     const advisor = split.Fields(read("policy/advisor"))
     if len(coder) == 3 && len(advisor) == 3 && text.StartsWith(coder[0],"@") &&

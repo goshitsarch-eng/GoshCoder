@@ -246,6 +246,47 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
         self.start(lead="printf '\\033[2Jexample'")
         self.assertNotIn('\x1b',self.call('plan'))
 
+    def test_caps(self):
+        self.start(coder='echo 40',caps='coder 1\nsandbox 4')
+        self.call('run',False)
+        self.assertIn('requests 2/6',self.call('status'))
+        self.unchanged()
+
+    def test_group_cap(self):
+        self.start(caps='sandbox 2')
+        self.call('run',False)
+        self.assertIn('verified',self.call('status'))
+        self.unchanged()
+
+    def test_torn_head(self):
+        self.start()
+        old=(self.m/'head').read_bytes()
+        self.steps(1)
+        before=(self.m/'events/5').read_text().splitlines()[1]
+        (self.m/'head').write_text('5 '+before)
+        self.call('run',False)
+        self.assertIn('Recovered event 6',self.call('recover'))
+        self.assertIn('generated',self.call('status'))
+        self.call('recover',False)
+        self.call('run')
+
+    def test_checkpoint_interruption(self):
+        self.start()
+        self.steps(4)
+        (self.m/'events/12').unlink()
+        before=(self.m/'events/11').read_text().splitlines()[1]
+        (self.m/'head').write_text('11 '+before)
+        self.call('run')
+        self.assertIn('merged',self.call('status'))
+
+    def test_symbolic_branch(self):
+        self.start()
+        self.steps(4)
+        self.git('update-ref','refs/heads/other',self.base)
+        self.git('symbolic-ref','refs/heads/main','refs/heads/other')
+        self.call('run',False)
+        self.assertEqual(self.git('rev-parse','other'),self.base)
+
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'
     unittest.main(verbosity=2)

@@ -31,7 +31,7 @@ fn saveRef(s state) bool {
     const present = git(["rev-parse","--verify","refs/gosh/checkpoint"])
     if present != s.object {
         if present != "" return false
-        if !checkedGit(["update-ref","refs/gosh/checkpoint",text.Copy(s.object),""]) return false
+        if !checkedGit(["update-ref","--no-deref","refs/gosh/checkpoint",text.Copy(s.object),""]) return false
     }
     record(s,"checkpoint",s.object,"local")
 }
@@ -40,12 +40,12 @@ fn integrate(s state, permit reviewed) bool {
     const oid = mergeObject(permit)
     if s.phase != "merging" || oid != s.object || current() != s.base return false
     if fingerprint() != s.policy || exists("mission/stop") return false
-    checkedGit(["update-ref",target,text.Copy(oid),text.Copy(s.base)])
+    checkedGit(["update-ref","--no-deref",target,text.Copy(oid),text.Copy(s.base)])
 }
 
 fn publishLocal(s state) bool {
     const oid = text.Copy(s.object)
-    if git(["rev-parse","refs/gosh/checkpoint"]) != oid || git(["remote"]) != "" return false
+    if git(["rev-parse","refs/gosh/checkpoint"]) != oid || !offlineTarget() return false
     const source = read("mission/source")
     const proof = approval(source)
     if git(["log","-1","--format=%s",text.Copy(oid)]) != "Verified assignment " + proof return false

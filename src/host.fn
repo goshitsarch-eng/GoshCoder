@@ -22,6 +22,11 @@ fn execute(program String, args [String], deadline u64) outcome {
     }
     const created = process.Open(program, $options) else { return failed() }
     var cmd = created
+    if program == "/usr/bin/git" {
+        cmd.AddArgument("--no-replace-objects") else { return failed() }
+        cmd.AddArgument("-c") else { return failed() }
+        cmd.AddArgument("core.hooksPath=/dev/null") else { return failed() }
+    }
     for arg in args {
         cmd.AddArgument(arg) else { return failed() }
     }

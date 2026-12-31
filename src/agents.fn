@@ -22,7 +22,7 @@ fn dispatch(role String, input String, seq u64) outcome {
 }
 
 fn reserve(s state, phase String) bool {
-    if s.attempts >= limit() {
+    if !withinBudget(s,phase) {
         print("Request budget exhausted")
         return false
     }

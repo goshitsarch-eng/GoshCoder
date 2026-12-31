@@ -1,0 +1,61 @@
+package gosh.coder
+import std.text
+import std.split
+import std.parse
+
+fn roleOf(phase String) String {
+    match phase {
+        "planning": "lead"
+        "coding": "coder"
+        "reviewing": "advisor"
+        _: ""
+    }
+}
+fn billingGroup(role String) String {
+    const fields = split.Fields(read("policy/" + role))
+    if len(fields) > 0 && text.StartsWith(fields[0],"@") return text.Copy(fields[0])
+    "sandbox"
+}
+fn validCaps() bool {
+    if !exists("policy/caps") return true
+    const config = read("policy/caps")
+    if text.Trim(config) == "" return false
+    for line in split.Lines(config) {
+        if text.Trim(line) == "" continue
+        const fields = split.Fields(line)
+        if len(fields) != 2 return false
+        const amount = parse.U64(fields[1]) else { return false }
+        if amount > limit() return false
+        match fields[0] {
+            "lead" | "coder" | "advisor" | "@openai-local" | "@ollama" | "sandbox": { continue }
+            _: { return false }
+        }
+    }
+    true
+}
+
+fn withinBudget(s state, phase String) bool {
+    if s.attempts >= limit() return false
+    const config = read("policy/caps")
+    if !exists("policy/caps") return true
+    if !validCaps() return false
+    const role = roleOf(phase)
+    const group = billingGroup(role)
+    for line in split.Lines(config) {
+        if text.Trim(line) == "" continue
+        const fields = split.Fields(line)
+        if len(fields) != 2 return false
+        if fields[0] != group && fields[0] != role continue
+        const cap = parse.U64(fields[1]) else { return false }
+        var spent u64 = 0
+        for i in 0..s.seq {
+            const row = split.Fields(read(f"mission/events/${i + 1}"))
+            if len(row) < 7 return false
+            if !reserves(row[1]) continue
+            const used = roleOf(row[1])
+            if fields[0] == used || fields[0] == billingGroup(used) { spent += 1 }
+        }
+        if spent >= cap return false
+    }
+    true
+}
