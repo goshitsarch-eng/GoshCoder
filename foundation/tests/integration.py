@@ -513,6 +513,59 @@ fi""",
             finally:
                 if ui.poll() is None: ui.kill()
 
+    def test_cancel_pending_ref_lock(self):
+        self.start()
+        self.steps(4)
+        lock=self.root/'refs/heads/main.lock'
+        lock.parent.mkdir(exist_ok=True,parents=True)
+        lock.touch()
+        try:
+            self.call('merge',False)
+            self.assertIn('merging',self.call('status'))
+        finally:
+            lock.unlink()
+        self.call('cancel')
+        self.call('run',False)
+        self.assertIn('cancelled',self.call('status'))
+        self.unchanged()
+        self.call('archive')
+
+    def test_stop_after_branch_update_reconciles(self):
+        self.start()
+        self.call('run')
+        oid=self.git('rev-parse','main')
+        (self.m/'events/14').unlink()
+        previous=(self.m/'events/13').read_text().splitlines()[1]
+        (self.m/'head').write_text('13 '+previous)
+        self.call('cancel')
+        self.call('run')
+        self.assertIn('merged',self.call('status'))
+        self.assertEqual(self.git('rev-parse','main'),oid)
+
+    def test_merged_cannot_be_cancelled(self):
+        self.start()
+        self.call('run')
+        self.call('cancel',False)
+        self.assertFalse((self.m/'stop').exists())
+        self.assertIn('merged',self.call('status'))
+
+    def test_explicit_merge_reports_divergence(self):
+        self.start()
+        self.steps(4)
+        other=self.git('-c','user.name=Test','-c','user.email=t@invalid',
+                       'commit-tree','main^{tree}','-m','operator')
+        self.git('update-ref','refs/heads/main',other,self.base)
+        self.call('merge',False)
+        self.assertIn('diverged',self.call('status'))
+        self.assertEqual(self.git('rev-parse','main'),other)
+
+    def test_unrecognized_command_does_not_record_cancellation(self):
+        self.start()
+        self.call('cancel')
+        head=(self.m/'head').read_bytes()
+        self.call('invalid',False)
+        self.assertEqual((self.m/'head').read_bytes(),head)
+
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'
     unittest.main(verbosity=2)

@@ -74,7 +74,12 @@ fn publishLocal(s state) bool {
         }
         if !integrate(s, permit) return false
     }
-    if current() != oid return record(s, "diverged", oid, "target-changed")
+    if current() != oid {
+        if !record(s, "diverged", oid, "target-changed") {
+            print("Cannot record target divergence")
+        }
+        return false
+    }
     record(s, "merged", oid, "local-main")
 }
 

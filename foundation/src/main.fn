@@ -18,22 +18,38 @@ fn step(s state) bool {
     }
 }
 
+fn terminalPhase(phase String) bool {
+    phase == "merged" || phase == "cancelled" || phase == "blocked" || phase == "diverged"
+}
+
+fn requestStop() i32 {
+    const s = replay(false) else { return 4 }
+    if terminalPhase(s.phase) return 1
+    if write("mission/stop", s.id) return 0
+    4
+}
+
 fn preflight(s state, cmd String) i32 {
     if s.phase == "merged" {
         if current() != s.object return 6
         if cmd == "run" return 0
         return 1
     }
-    if exists("mission/stop") && s.phase != "merging" {
-        if s.phase != "cancelled" { discard record(s, "cancelled", "-", "operator") }
+    if terminalPhase(s.phase) return 5
+    // Once main moved we must reconcile the actual ref, even after a late stop.
+    if exists("mission/stop") && (s.phase != "merging" || current() == s.base) {
+        if !record(s, "cancelled", "-", "operator") return 4
         return 5
     }
-    if s.phase == "cancelled" || s.phase == "blocked" || s.phase == "diverged" return 5
     if s.policy != fingerprint() { print("Policy changed. Execution refused.") return 6 }
     - 1
 }
 
 fn control(cmd String) i32 {
+    match cmd {
+        "step" | "run" | "merge" | "authorize" | "status" | "history": {}
+        _: { return 2 }
+    }
     for i in 0..400 {
         const s = replay(cmd == "history") else {
             print("Invalid or missing mission journal")
@@ -51,7 +67,6 @@ fn control(cmd String) i32 {
             if record(s, "authorized", s.object, "operator-local-main") return 0
             return 1
         }
-        if cmd != "step" && cmd != "run" && cmd != "merge" return 2
         if cmd == "merge" && s.phase != "checkpoint" && s.phase != "merging" return 1
         if s.phase == "planned" { print("Inspect plan before authorize") return 7 }
         if !step(s) { print(f"Stopped at ${s.phase}") return 1 }
@@ -69,10 +84,7 @@ fn main(args [String]) i32 {
     for panel in ["overview", "plan", "diff", "verify", "review", "events", "config", "activity"] {
         if args[0] == panel return inspect(panel)
     }
-    if args[0] == "cancel" {
-        if exists("mission/head") && write("mission/stop", "stop") return 0
-        return 1
-    }
+    if args[0] == "cancel" return requestStop()
     if detachInput() != 1 return 3
     if lockWorkspace() != 1 { print("Workspace busy") return 3 }
     maintenance(args)
