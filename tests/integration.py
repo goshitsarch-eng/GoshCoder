@@ -376,7 +376,8 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
 
     def test_arbitration(self):
         self.start(coder='if grep -q "SECOND OPINION" "$1"; then echo 42; else echo 41; fi',
-                   verify='grep -Eq "^4[12]$" "$1"',arbitrator='echo APPROVE')
+                   verify='grep -Eq "^4[12]$" "$1"',arbitrator='echo APPROVE',
+                   advisor='grep -qx 42 "$1" && echo APPROVE || echo REVISE')
         self.call('run')
         log=self.call('history')
         self.assertIn('opinion-recorded',log)
