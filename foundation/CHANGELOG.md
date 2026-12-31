@@ -1,5 +1,7 @@
 # Unreleased
 
+- Added Debian ARM64 isolation, seven more local wire formats, catalog lookup and a live rejection fixture.
+- Added micro-USD reservation limits, usage warnings, operator receipts and install/resume checks.
 - Added evidence freshness labels to Tests and Review and matching booleans to `status --json`.
 - Added nested assignments and optional base-commit references. Refuse a checked-out main branch and changes outside assignment paths.
 - Fixed cancellation around ref updates, command validation and divergence exit status. Reject verifier reuse at setup.

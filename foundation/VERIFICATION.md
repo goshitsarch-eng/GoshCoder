@@ -16,6 +16,27 @@ Use Foundation 1.7.10 on macOS arm64. Run `make test` for the compiler check, fo
 
 Cases include happy path, failed verification followed by repair, rejected review, scope and policy mutation, stale combined content, process timeout, cancellation, divergent Git, concurrent control, native binary replacement, failed reservations, archive, numeric-only import, PTY interaction and local HTTP decoding. A process crash and power loss are different failure modes. Recovery tests simulate interrupted persistence by changing fixture files.
 
+## Platform checkpoint at 5a7830d
+
+**Release decision — hold.** The local paths passed. Direct vendor credentials and billing, general external-agent confinement, a sustained live soak, Windows isolation, independent security review and release packaging remain open. No tag or release was created.
+
+Foundation 1.7.10, C backend. Each platform passed check, format, lint, 8 unit cases, platform and positive compile probes, 6 expected compile failures, 61 mission cases, 8 finance cases, 11 protocol cases and 4 offline client cases. These include a denied connection to a host listener and failed cross-event receipt reuse. Two isolated builds matched the tested binary per platform.
+
+| Runtime | Mission suite | SHA-256 |
+|---|---:|---|
+| macOS 27.3 ARM64 | 46.214 s | `13647d6d5d0ebd38c90f384d1e853b4bdc8e4f406cdd7e40e8c51eac3f7d62fe` |
+| Debian 13 ARM64 VM, bubblewrap 0.12.0 | 15.643 s | `363d6588909092245cca17dc3f5b9d23e0bf45e7b8e2cf08c8dd7d46e0362cea` |
+
+The Debian run used QEMU with hardware virtualization, a non-root user, no host filesystem share and no external network device during tests. After the initial package setup failed, a retry installed the prerequisites. The Linux port needed POSIX feature declarations, explicit user namespace selection and event-specific sandbox input names. The original interruption cases then passed unchanged. The macOS platform and worker probes still warn about a 28.0 object linked for 27.3. Workloads overlapped, so these timings cannot rank the platforms.
+
+On macOS use `make local-acceptance` for the constituent offline checks and `make audit` for historical indexes. Use `make linux-test` on Debian ARM64 for the isolated build, tests, installation and reproducibility check. Both platforms passed private install and verified resume. On macOS, `python3 tests/install.py PATH_TO_PREVIOUS_BINARY` also passed replacing a rebuilt d3ee927 at the verified state. Only this upgrade path was tested. The stress test completed 12 missions at concurrency four in 2.28 s. At b5ee519 the 180-second offline TUI soak completed 188 missions, 376 frames, 5,024 KiB peak UI RSS and a final Git integrity check.
+
+The native resolver matched 1,748 historical entries across 53 provider keys and rejected two absent lookups. Historical IDs include removed and retired routes. The full sweep ran before receipt reporting, followed by one entry per key on the final build. Local HTTP fixtures exercise message structure, pinning and usage, without authenticating to those services.
+
+### Subscription checks
+
+Two disposable macOS runs used only gpt-6-luna and gemini-helium-low at low effort. The first completed in two model replies (16,433 reported tokens). The four-reply negative control deliberately requested 41 first. The compiler accepted that valid program, the independent Advisor rejected the incorrect result and the engine preserved main. A fresh Coder proposal returned 42 and passed a second compiler check and review before local integration (32,656 reported tokens across the four calls). These runs predate the final receipt changes. Costs and comparative pricing were unavailable. No actual dollar charge was inferred from token counts.
+
 ## Integrated checkout at 535c39e
 
 Run from `foundation/`. Foundation 1.7.10 on macOS arm64 passed check, format, lint, 7 unit cases, the platform probe, positive compile, 6 expected compile failures, 60 integration cases (34.174 s) and 4 offline client cases. The platform probe linked with a deployment target warning (28.0 object, 27.3 link). Two isolated C-backend builds and the tested executable matched SHA-256 `af3549918cb53e530fdb66009022bb0e50e2b6efdd4068cc996e42808a46147c`. The repository Rust workflow does not run these checks.

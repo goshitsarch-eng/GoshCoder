@@ -16,13 +16,53 @@ Create policy/ outside tracked source in a fresh bare clone. Restrict the direct
 
 Use relative Git paths up to 1,024 bytes and 32 components. Each component accepts up to 255 ASCII letters, digits, dots, underscores or hyphens. Leading dots or hyphens and trailing dots are reserved. References must be distinct from both assignments and each other. Review the names in `plan` before authorization. Workers, Advisor and optional Arbitrator receive the referenced base contents. The verifier receives only the candidate.
 
-Use a distinct verification command or binary. Model adapters cannot verify code. Ordinary entries run as Bash fragments under a macOS sandbox. Read the context file using `"$1"`. Allowlisted children include cat, grep and sleep. The deadline is five seconds. Captured text and files are bounded at 1 MiB. Output beyond the bound can stop the operation. Programs must handle exact text, including newlines.
+Use a distinct verification command or binary. Model adapters cannot verify code. Ordinary entries run as confined Bash fragments using macOS sandbox-exec or Debian ARM64 bubblewrap. Read the context file using `"$1"`. Allowlisted children include cat, grep and sleep. The deadline is five seconds. Captured text and files are bounded at 1 MiB. Output beyond the bound can stop the operation. Programs must handle exact text, including newlines.
 
 ## Local model adapters
 
 Replace a role entry with `@ollama MODEL PORT` for /api/chat or `@openai-local MODEL PORT` for /v1/chat/completions. Supply an explicit model and a port between 1024 and 65535. Use separate Coder and Advisor models. Names cannot establish actual model independence.
 
-The controller uses a non-streaming POST to 127.0.0.1 via system curl. Use only dedicated trusted local servers with no external forwarding or billing. Model calls send the full role context. They time out after 60 seconds. Protocol fixtures cover both response shapes. Live subscription coverage is limited to the separate synthetic test below. Streaming, pricing and capability discovery remain unverified. There is no automatic provider switch. Model syntax is unavailable for verification.
+The controller uses a non-streaming POST to 127.0.0.1 via system curl. Use only dedicated trusted local servers with no external forwarding or billing. Model calls send the full role context. They time out after 60 seconds. Local fixtures exercise all nine formats below. Live subscription coverage is limited to the separate synthetic test below. Streaming, pricing and capability discovery remain unverified. There is no automatic provider switch. Model syntax is unavailable for verification.
+
+### Additional loopback protocols
+
+Each adapter uses `ADAPTER MODEL PORT`. The seven extended adapters require policy/models. A loopback gateway must return the exact model in a top-level `model` field, including on protocols that normally omit it. An optional fourth pin field binds the provider, as in `coder @responses-local worker openai`. The gateway must then echo that provider in `provider`. The engine sends it in X-GoshCoder-Provider. No fallback is attempted.
+
+| Adapter | Local endpoint |
+|---|---|
+| @ollama | /api/chat |
+| @openai-local | /v1/chat/completions |
+| @responses-local | /v1/responses |
+| @azure-local | /openai/v1/responses |
+| @anthropic-local | /v1/messages |
+| @google-local | /v1beta/models/MODEL:generateContent |
+| @vertex-local | /v1/publishers/google/models/MODEL:generateContent |
+| @bedrock-local | /model/MODEL/converse |
+| @mistral-local | /v1/conversations |
+
+Extended adapters read one text result. The local gateway owns protocol-specific authentication, regional routing and required vendor headers. These are offline-tested subsets. No direct cloud authentication, general tool execution, streaming or provider discovery is enabled.
+
+Run `./goshcoder catalog ../data amazon-bedrock anthropic.claude-opus-5` from foundation/ for historical metadata. Lookups apply the generated catalog, overrides, extras and retirements, exclude removed login routes and require exact provider and model IDs. Prices describe the historical snapshot. Catalog lookup cannot authorize spending or indicate current availability.
+
+## Financial reservations
+
+Optional policy/finance uses integer millionths of a US dollar. The following example reserves at most $0.01 for a Coder attempt and $0.005 for an Advisor attempt.
+
+```text
+mission 30000
+lead 0 0
+coder 10000 20000
+advisor 5000 10000
+@responses-local 20000
+provider.openai 20000
+warn 80
+```
+
+Include a row for every enabled role giving the per-attempt reservation and total cap. Mission cap is required. Adapter and provider caps are optional. Use the provider row only with a corresponding fourth model pin. Warning percentage is optional (1–100). Values up to 10¹² micro-USD are accepted. Enter zero only for a known zero-cost operation. Request caps apply independently.
+
+Before dispatch, the controller journals the full reservation and sends X-GoshCoder-Max-MicroUSD to the local endpoint. An interrupted or failed call retains its reservation. This bounds the controller ledger. A server can ignore that header. Use only trusted unmetered fixtures until enforceable upstream billing limits exist.
+
+After the mission reaches a terminal state, inspect `usage`. Record an operator-confirmed amount once per reservation using `goshcoder settle EVENT MICROUSD`. Receipts reference the mission and event digest and are archived with the mission. A charge above the reservation is recorded and flagged. No receipt can authorize more work. `status --json` reports `reservedMicrousd` separately from `actualMicrousd`. Actual stays null until every reservation has a valid receipt. The legacy cost field stays null. No invoice retrieval or shared account balance is implemented.
 
 ## Legacy import
 
@@ -71,4 +111,6 @@ The opt-in test requires an existing Codex ChatGPT sign-in and Antigravity login
 GC_LIVE_TEST=luna-helium python3 tests/live/fixture.py
 ```
 
-A short-lived loopback fixture invokes Codex CLI with gpt-6-luna and Antigravity CLI with gemini-helium-low. Both use low effort. It accepts one Coder and one Advisor request, checks each against the engine's request file and sends only a fixed synthetic task, validated source and a verification result. It cannot relay arbitrary repository data. The Advisor decides whether the literal matches the task. The engine alone updates a temporary main branch. Vendor sessions can retain data under vendor settings. No API key is accepted by the fixture.
+For a four-call rejection and repair run, set `GC_LIVE_TEST=luna-helium-recovery` instead. It requests a controlled incorrect initial result, checks the real rejection and unchanged target, then retries with the original objective.
+
+A short-lived loopback fixture invokes Codex CLI with gpt-6-luna and Antigravity CLI with gemini-helium-low. Both use low effort. Each round accepts one Coder and one Advisor request, checks each against the engine's request file and sends only a fixed synthetic task, validated source and a verification result. It cannot relay arbitrary repository data. The Advisor decides whether the literal matches the task. The engine alone updates a temporary main branch. Vendor sessions can retain data under vendor settings. No API key is accepted by the fixture.
