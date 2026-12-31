@@ -15,6 +15,10 @@ struct outcome {
 fn failed() outcome { outcome { code = -1 body = "" } }
 
 fn execute(program String, args [String], deadline u64) outcome {
+    captureOutput(program, args, deadline, false)
+}
+
+fn captureOutput(program String, args [String], deadline u64, combine bool) outcome {
     const options = process.Options {
         WorkingDirectory = .None
         InheritEnvironment = false
@@ -22,10 +26,9 @@ fn execute(program String, args [String], deadline u64) outcome {
     }
     const created = process.Open(program, $options) else { return failed() }
     var cmd = created
-    if program == "/usr/bin/git" {
-        cmd.AddArgument("--no-replace-objects") else { return failed() }
-        cmd.AddArgument("-c") else { return failed() }
-        cmd.AddArgument("core.hooksPath=/dev/null") else { return failed() }
+    if !gitOptions(&cmd, program) return failed()
+    if combine {
+        cmd.MergeStderr() else { return failed() }
     }
     for arg in args {
         cmd.AddArgument(arg) else { return failed() }
@@ -61,3 +64,12 @@ fn digest(value String) String {
 }
 
 extern c fn detachInput() i32 as gc_detach_input
+
+fn gitOptions(&cmd process.Command, program String) bool {
+    if program == "/usr/bin/git" {
+        cmd.AddArgument("--no-replace-objects") else { return false }
+        cmd.AddArgument("-c") else { return false }
+        cmd.AddArgument("core.hooksPath=/dev/null") else { return false }
+    }
+    true
+}

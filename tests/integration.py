@@ -390,6 +390,29 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
         self.call('setup',False)
         self.unchanged()
 
+    def test_compiler_recovery(self):
+        import hashlib
+        default=Path.home()/'.local/opt/foundation-1.7.10-macos-aarch64/bin/foundationc'
+        compiler=Path(os.environ.get('FOUNDATIONC_NATIVE',default if default.is_file()
+                                     else shutil.which('foundationc'))).resolve()
+        with compiler.open('rb') as stream:
+            digest=hashlib.file_digest(stream,'sha256').hexdigest()
+        self.start(file='example.fn',verify=f'@foundation-check {compiler} {digest}',
+            objective='Return 42 from main. Only edit example.fn.',
+            lead='echo "Change the return value and compile."',
+            coder=r"""echo package sample.code
+if grep -q 'error\[FDN' "$1"; then
+  echo 'fn main() i32 { 42 }'
+else
+  echo 'fn main() i32 { "invalid" }'
+fi""",
+            advisor="""grep -Fq 'fn main() i32 { 42 }' "$1" && echo APPROVE""")
+        self.call('run')
+        self.assertIn('verification-exit-1',self.call('history'))
+        self.assertIn('error[FDN',(self.m/'output-7').read_text())
+        self.assertIn('exit=0',self.call('verify'))
+        self.assertIn('fn main() i32 { 42 }',self.git('show','main:example.fn'))
+
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'
     unittest.main(verbosity=2)

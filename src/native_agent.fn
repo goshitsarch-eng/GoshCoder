@@ -1,6 +1,7 @@
 package gosh.coder
 import std.bytes
 import std.fs
+import std.split
 import std.process
 import std.sha2
 import std.text
@@ -36,4 +37,21 @@ fn nativeCall(role String, path String) outcome {
             "-D", "INPUT=" + path, "-D", "PROGRAM=" + binary,
             "-p", nativeProfile(), text.Copy(binary), text.Copy(path)
         ], 5000)
+}
+
+// Run the selected compiler in check-only mode. Never execute candidate code.
+fn checkFoundation(config String, path String, role String, input String) outcome {
+    if role != "verify" || paired() || !text.EndsWith(scope(), ".fn") return failed()
+    const parts = split.Fields(config)
+    if len(parts) != 3 || parts[0] != "@foundation-check" return failed()
+    const compiler = fs.Canonicalize(parts[1]) else { return failed() }
+    if compiler != parts[1] || text.ByteLen(parts[2]) != 64 return failed()
+    const sum = execute("/usr/bin/shasum", ["-a", "256", text.Copy(compiler)], 15000)
+    if sum.code != 0 || !text.StartsWith(sum.body, parts[2] + " ") return failed()
+    const source = path + ".fn"
+    if !write(source, input) return failed()
+    return captureOutput("/usr/bin/sandbox-exec", [
+            "-D", "INPUT=" + source, "-D", "PROGRAM=" + compiler, "-p", nativeProfile(),
+            text.Copy(compiler), "check", text.Copy(source)
+        ], 15000, true)
 }

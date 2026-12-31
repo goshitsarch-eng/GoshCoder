@@ -20,7 +20,9 @@ fn dispatch(role String, input String, seq u64) outcome {
     if !write(path, input) return failed()
     const program = read("policy/" + role)
     if program == "" return failed()
-    const result = if text.Trim(program) == "@native" {
+    const result = if text.StartsWith(text.Trim(program), "@foundation-check ") {
+        checkFoundation(program, path, role, input)
+    } else if text.Trim(program) == "@native" {
         nativeCall(role, path)
     } else if text.StartsWith(text.Trim(program), "@") {
         modelCall(role, program, input, seq)
