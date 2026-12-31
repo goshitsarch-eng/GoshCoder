@@ -12,13 +12,15 @@ struct state {
     base String
     policy String
     attempts u64
+    verificationHash String
+    approvalHash String
     chain String
     object String
 }
 
 fn initial() state {
     state { id = "" seq = 0 phase = "empty" base = "" policy = ""
-        attempts = 0 chain = "-" object = "-" }
+        attempts = 0 verificationHash = "" approvalHash = "" chain = "-" object = "-" }
 }
 
 fn allowed(before String, after String) bool {
@@ -108,6 +110,7 @@ fn fold(count u64, history bool) Option<state> {
         if fields[1] == "setup" && digest(read("mission/original")) != fields[4] return .None
         if fields[1] == "planned" && digest(read("mission/plan")) != fields[4] return .None
         if fields[1] == "authorized" && fields[4] != s.object return .None
+        rememberEvidence(&s, fields[1], fields[4])
         if history { print(pair[0]) }
         if i == 0 { s.id = text.Copy(pair[1]) }
         s.seq = i + 1
@@ -140,4 +143,13 @@ fn archive() bool {
     fs.Rename("mission", dest) else { return false }
     print(dest)
     true
+}
+
+fn rememberEvidence(&s state, phase String, object String) void {
+    if phase == "verified" { s.verificationHash = text.Copy(object) }
+    if phase == "approved" { s.approvalHash = text.Copy(object) }
+    if phase == "revision" || phase == "cancelled" || phase == "diverged" {
+        s.verificationHash = ""
+        s.approvalHash = ""
+    }
 }

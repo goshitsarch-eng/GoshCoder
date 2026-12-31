@@ -48,6 +48,45 @@ class Mission(unittest.TestCase):
         self.assertEqual((self.m/'test').stat().st_mode&0o077,0)
         self.call('run')
 
+    def gates(self,verified,approved):
+        import json
+        data=json.loads(sp.check_output([APP,'status','--json'],cwd=self.root))
+        self.assertIs(data['verificationCurrent'],verified)
+        self.assertIs(data['approvalCurrent'],approved)
+
+    def test_current_evidence(self):
+        self.start()
+        self.gates(False,False)
+        self.steps(2)
+        self.gates(True,False)
+        self.steps(1)
+        self.gates(True,True)
+        self.steps(1)
+        self.gates(True,True)
+        (self.m/'review').write_text('APPROVE changed')
+        self.gates(True,False)
+        self.assertIn('No current approval',self.call('review'))
+        (self.m/'test').write_text('exit=0')
+        self.gates(False,False)
+        self.assertIn('No current verification',self.call('verify'))
+        self.call('merge',False)
+        self.unchanged()
+
+    def test_revision_clears_evidence(self):
+        self.start(advisor='echo REVISE')
+        self.steps(3)
+        self.gates(False,False)
+        self.assertIn('No current verification',self.call('verify'))
+        self.steps(1)
+        self.gates(False,False)
+
+    def test_policy_invalidates_report(self):
+        self.start()
+        self.steps(3)
+        (self.root/'policy/requests').write_text('90')
+        self.gates(False,False)
+        self.assertIn('No current approval',self.call('review'))
+
     def test_revision(self):
         self.start(coder='if grep -q "exit=1" "$1"; then echo 42; else echo 12; fi')
         self.call('run')

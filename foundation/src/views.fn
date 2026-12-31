@@ -38,8 +38,14 @@ fn timeline(s state) String {
 fn section(s state, name String) String {
     match name {
         "plan": read("mission/plan")
-        "verify": read("mission/test")
-        "review": read("mission/review")
+        "verify": {
+            const label = reportLabel(verificationCurrent(s), "verification")
+            label + "\nLast report\n" + read("mission/test")
+        }
+        "review": {
+            const label = reportLabel(approvalCurrent(s), "approval")
+            label + "\nLast review\n" + read("mission/review")
+        }
         "events": timeline(s)
         "usage": usageText(s)
         "activity": latest(s)
@@ -200,7 +206,9 @@ fn specialistLabel() String {
 
 fn nextAction(s state) String {
     if fingerprint() != s.policy return "Policy changed. Dispatch disabled."
-    if exists("mission/stop") && s.phase != "merged" return "Stop requested"
+    if s.approvalHash != "" && !approvalCurrent(s) return "Approval evidence changed."
+    if s.verificationHash != "" && !verificationCurrent(s) return "Verification evidence changed."
+    if exists("mission/stop") && !terminalPhase(s.phase) return "Stop requested"
     match s.phase {
         "planned": "Waiting for operator authorization"
         "revision": "Revision required. Inspect tests and review."
@@ -210,4 +218,9 @@ fn nextAction(s state) String {
         "blocked": "Blocked. Inspect agent activity."
         _: "Inspect events for the current operation."
     }
+}
+
+fn reportLabel(valid bool, kind String) String {
+    if valid return "Current " + kind
+    "No current " + kind
 }

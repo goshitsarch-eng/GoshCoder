@@ -40,9 +40,12 @@ fn latest(s state) String {
 fn statusJson() i32 {
     const s = replay(false) else { return 4 }
     const valid = if fingerprint() == s.policy { "true" } else { "false" }
+    const tested = if verificationCurrent(s) { "true" } else { "false" }
+    const approved = if approvalCurrent(s) { "true" } else { "false" }
     const data = "{\"mission\":" + quote(s.id) + ",\"phase\":" + quote(s.phase) +
         ",\"base\":" + quote(s.base) + ",\"target\":\"main\",\"head\":" + quote(current()) +
         f",\"event\":${s.seq},\"requests\":${s.attempts},\"limit\":${limit()}" +
+        ",\"verificationCurrent\":" + tested + ",\"approvalCurrent\":" + approved +
         ",\"cost\":null,\"policyMatches\":" + valid + "}"
     print(data)
     0

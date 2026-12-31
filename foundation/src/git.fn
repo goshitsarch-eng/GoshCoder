@@ -53,12 +53,7 @@ fn publishLocal(s state) bool {
     if git(["rev-parse", "refs/gosh/checkpoints/" + s.id]) != oid || !offlineTarget() return false
     const source = read("mission/source")
     const proof = approval(source)
-    const subject = git(["log", "-1", "--format=%s", text.Copy(oid)])
-    if subject != "Verified assignment " + proof return false
-    if git(["rev-parse", oid + "^"]) != s.base return false
-    if !scopedChange(s.base, oid) return false
-    const stored = originals(oid) else { return false }
-    if stored != source return false
+    if !matchesCheckpoint(s, oid, source, proof) return false
     if s.phase == "checkpoint" {
         if !record(s, "merging", oid, proof) return false
         const pending = replay(false) else { return false }
@@ -90,4 +85,14 @@ fn stage(file String, path String, source String) bool {
     const stored = execute("/usr/bin/git", ["cat-file", "blob", text.Copy(blob)], 15000)
     if stored.code != 0 || stored.body != source return false
     checkedGit(["update-index", "--cacheinfo", "100644", text.Copy(blob), text.Copy(file)])
+}
+
+fn matchesCheckpoint(s state, oid String, source String, proof String) bool {
+    const subject = git(["log", "-1", "--format=%s", text.Copy(oid)])
+    if !approvalCurrent(s) return false
+    if subject != "Verified assignment " + proof return false
+    if git(["rev-parse", oid + "^"]) != s.base return false
+    if !scopedChange(s.base, oid) return false
+    const stored = originals(oid) else { return false }
+    stored == source
 }

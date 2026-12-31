@@ -10,6 +10,16 @@ fn approval(source String) String {
     digest(evidence(source) + digest(read("mission/review")))
 }
 
+fn verificationCurrent(s state) bool {
+    if s.verificationHash == "" || fingerprint() != s.policy return false
+    s.verificationHash == evidence(read("mission/source"))
+}
+
+fn approvalCurrent(s state) bool {
+    if s.approvalHash == "" || !verificationCurrent(s) return false
+    s.approvalHash == approval(read("mission/source"))
+}
+
 fn testSource(s state) bool {
     const source = read("mission/source")
     if source == "" || digest(source) != s.object return false
