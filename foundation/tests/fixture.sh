@@ -12,7 +12,8 @@ printf 'Reference-Number-42\n' > "$dir/src/docs/Reference.txt"
 ln -s ../solution.txt "$dir/src/docs/link"
 git -C "$dir/src" add Sources Tests docs solution.txt other.txt example.fn
 git -C "$dir/src" -c user.name=Fixture -c user.email=test@example.invalid commit -qm base
-git clone -q --bare "$dir/src" "$dir/work"
+# Transfer reachable objects only. A local copy can race Git maintenance.
+git clone -q --bare --no-local "$dir/src" "$dir/work"
 git -C "$dir/work" remote remove origin
 cp -R tests/policy "$dir/work/"
 echo "$dir/work"
