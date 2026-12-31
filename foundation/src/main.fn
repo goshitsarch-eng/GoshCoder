@@ -77,11 +77,16 @@ fn control(cmd String) i32 {
 
 fn main(args [String]) i32 {
     if (len(args) == 3 || len(args) == 4) && args[0] == "import" return migrate(args)
-    if len(args) == 0 return help()
+    if len(args) == 0 {
+        const interactive = dashboard(false)
+        if interactive == 2 return help()
+        return interactive
+    }
+    if len(args) == 3 && args[1] == "--at" return boundCommand(args[0], args[2])
     if len(args) == 3 && args[0] == "settle" return settle(args[1], args[2])
     const result = query(args)
     if result >= 0 return result
-    if args[0] == "tui" return dashboard()
+    if args[0] == "tui" || args[0] == "wizard" return dashboard(args[0] == "wizard")
     for panel in ["overview", "plan", "diff", "verify", "review", "events", "config", "activity"] {
         if args[0] == panel return inspect(panel)
     }

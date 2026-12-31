@@ -1,0 +1,273 @@
+package gosh.coder
+import std.text
+import std.split
+import std.io
+
+// All values coming from the repository pass through cell(). Only the renderer
+// supplies escape sequences. UI glyphs outside those values occupy one cell.
+const amber = "1;38;2;255;177;86"
+const aqua = "1;38;2;94;218;228"
+const faint = "22;38;2;142;166;178"
+const light = "22;38;2;224;234;239"
+const good = "22;38;2;123;222;160"
+const bad = "22;38;2;255;134;133"
+const edge = "22;38;2;58;91;102"
+const baseBg = "48;2;13;17;21"
+const panelBg = "48;2;21;28;34"
+const focusBg = "48;2;24;72;81"
+
+fn paint(c String, code String) String { c + code + "m" }
+
+fn cell(value String, width u64) String {
+    if width == 0 return ""
+    if text.ByteLen(value) > width && width > 3 return safe(value, width - 3) + "..."
+    const clean = safe(value, width)
+    clean + text.Repeat(" ", width - text.ByteLen(clean))
+}
+
+fn pos(c String, row u64) String { c + f"${row};1H" }
+
+fn bar(c String, width u64, title String) String {
+    const cap = if width > 8 { width - 8 } else { 0 }
+    const label = safe(title, cap)
+    paint(c, edge) + "── " + paint(c, amber) + label + paint(c, edge) + " " +
+        text.Repeat("─", width - 4 - text.ByteLen(label))
+}
+
+fn brand(c String) String {
+    paint(c, amber) + "  GOSH" + paint(c, aqua) + "CODER"
+}
+
+fn shade(line String) String {
+    if line == "GET STARTED" || line == "WORKSPACE" return faint
+    if line == "ASSIGNMENT" || line == "RECENT ACTIVITY" || line == "NEXT STEP" return faint
+    if text.Contains(line, "verification-exit-") return bad
+    if text.StartsWith(line, "+") || text.Contains(line, "   approved ") return good
+    if text.StartsWith(line, "-") || text.StartsWith(line, "No current") return bad
+    if text.StartsWith(line, "@@") || text.StartsWith(line, "Current ") return aqua
+    if text.StartsWith(line, "Waiting for") || text.Contains(line, "   revision   ") return amber
+    light
+}
+
+fn sidebar(s state) String {
+    const test = if verificationCurrent(s) { "Passed" } else { "No current pass" }
+    const review = if approvalCurrent(s) { "Approved" } else { "No approval" }
+    const main = if s.phase == "merged" { "Integrated" } else { "Local only" }
+    var usage = f"${s.attempts} of ${limit()} reserved"
+    if fingerprint() != s.policy { usage = "Policy changed" }
+    const lead = identity("lead")
+    const coder = identity("coder")
+    const advisor = identity("advisor")
+    "ENGINEERING TEAM\n\nCoder\n" + coder + "\n\nAdvisor\n" + advisor +
+        "\n\nEngineering Lead\n" + lead + "\n\nMISSION\n" +
+        f"State      ${s.phase}\nTests      ${test}\nReview     ${review}\n" +
+        f"Git        ${main}\n\nREQUEST BUDGET\n${usage}\n" +
+        "\nWORKSPACE\nmain  /  local\n" + assignmentScope()
+}
+
+fn gauge(c String, used u64, cap u64, width u64) String {
+    if cap == 0 || used > cap return cell("  Limit unavailable", width)
+    const n = (width - 4) * used / cap
+    const tone = if used == cap { amber } else { good }
+    "  " + paint(c, tone) + text.Repeat("━", n) + paint(c, edge) +
+        text.Repeat("━", width - 4 - n) + "  "
+}
+
+fn sideRow(c String, lines [String], i u64, s state, width u64) String {
+    const start = paint(c, panelBg)
+    if i == 19 return start + gauge(c, s.attempts, limit(), width)
+    if i >= u64.From(len(lines)) return start + cell("", width)
+    const value = text.Copy(lines[usize.From(i)])
+    const color = match i {
+        0 | 11 | 17 | 20: amber
+        2 | 5 | 8: faint
+        12: aqua
+        13 | 14: if text.EndsWith(value, "Passed") || text.EndsWith(value, "Approved") { good }
+        else { light }
+        _: light
+    }
+    start + paint(c, color) + cell("  " + value, width)
+}
+
+fn menuRow(c String, n u64, width u64, selected bool) String {
+    const bg = if selected { focusBg } else { baseBg }
+    const fg = if selected { aqua } else { light }
+    const marker = if selected { "  > /" } else { "    /" }
+    paint(c, bg) + paint(c, fg) + cell(marker + pageName(n), 18) +
+        paint(c, light) + cell(menuHint(n), width - 18)
+}
+
+fn paletteLines(ui screen, c String, width u64, rows u64) String {
+    if ui.mode != "menu" return ""
+    var content = ""
+    var count u64 = 0
+    const total = commandCount
+    const skip = if ui.menu >= rows - 1 { ui.menu + 2 - rows } else { 0 }
+    for n in 0..total {
+        if !matches(n, ui.input) continue
+        if ui.input == "" && n < skip continue
+        if count >= rows - 1 break
+        if rows > 19 && n == 11 && ui.input == "" {
+            content += paint(c, faint) + cell("  MISSION CONTROLS", width) + "\n"
+            count += 1
+        }
+        content += menuRow(c, n, width, ui.menu == n) + "\n"
+        count += 1
+    }
+    if count == 0 return paint(c, faint) + cell("  No match. Backspace to edit.", width)
+    content
+}
+
+fn helpText() String {
+    "DASHBOARD\n\n1  Overview      2  Plan          3  Diff\n" +
+        "4  Tests         5  Review        6  Event log\n" +
+        "7  Config        8  Activity      9  Usage\n\n" +
+        "/  Commands      w  Team setup    b  Sidebar\n" +
+        "j/k  Scroll      g  Top           r  Refresh\n" +
+        "Tab  Next view   Shift+Tab  Previous view\n\n" +
+        "Use /start, /step, /authorize and /run.\n" +
+        "The dashboard follows the mission journal.\n\nPress any key to return."
+}
+
+fn panelText(ui screen, s state) String {
+    if ui.mode == "help" return helpText()
+    if ui.mode == "action" return actionText(ui, s)
+    if ui.mode == "menu" return ""
+    if s.id == "" {
+        if exists("mission") return "Journal unavailable. Inspect the workspace before recovery."
+        return "GET STARTED\n\n" +
+            "1   /setup       Configure your engineering team\n" +
+            "2   /start       Initialize the local workspace\n" +
+            "3   /step        Ask the Lead for a plan\n" +
+            "4   /authorize   Review and approve the plan\n" +
+            "5   /run         Work through verification and review\n\n" +
+            "WORKSPACE\nUse a disposable bare repository without remotes.\n" +
+            "Journal unavailable. No active mission."
+    }
+    if ui.page == 0 return overviewText(s)
+    if ui.page == 5 return eventRows(s, 1)
+    section(s, pageName(ui.page))
+}
+
+fn lowerBar(ui screen, c String, width u64, top u64, total u64) String {
+    const posn = f"${top}/${total}"
+    var hint = "  Tab next    j/k scroll    w team    b sidebar    ? help    " + posn
+    if width < 86 { hint = "  j/k scroll  w team  ? help  " + posn }
+    if ui.mode == "menu" { hint = "  Up/down select   Enter open" }
+    if ui.mode == "action" { hint = "  j/k scroll    Esc cancel" }
+    const quit = if ui.mode == "menu" || ui.mode == "action" { "Esc   " } else { "q quit" }
+    const prompt = promptText(ui)
+    pos(c, ui.height - 1) + paint(c, panelBg) + paint(c, aqua) + cell(prompt, width) +
+        pos(c, ui.height) + paint(c, baseBg) + paint(c, faint) + cell(hint, width - 9) +
+        paint(c, aqua) + quit
+}
+
+fn mainPanel(ui screen, c String, s state, width u64) String {
+    const side u64 = if ui.side && width >= 102 && s.id != "" { 33 } else { 0 }
+    const left = width - side
+    const rows = ui.height - 6
+    const title = pageName(ui.page)
+    const phase = if s.id == "" { "idle" } else { text.Copy(s.phase) }
+    const status = f"  ${phase}   |   ${s.attempts}/${limit()} requests   |   main"
+    var frame = brand(c) + paint(c, faint) + cell("   /   FOUNDATION", width - 24) +
+        paint(c, aqua) + "  LOCAL ONLY"
+    frame += pos(c, 2) + paint(c, aqua) + cell(status, width)
+    const heading = if ui.mode == "menu" { "COMMANDS" }
+    else if ui.mode == "help" { "SHORTCUTS" }
+    else if ui.mode == "action" { "CONFIRM" } else { text.Upper(title) }
+    frame += pos(c, 3) + bar(c, left, heading)
+    const lines = split.Lines(wrapped(panelText(ui, s), left - 2))
+    const count = u64.From(len(lines))
+    const top = if ui.offset < count || count == 0 { ui.offset } else { count - 1 }
+    const rail = if side > 0 { sidebar(s) } else { "" }
+    const info = split.Lines(rail)
+    const menu = split.Lines(paletteLines(ui, c, left, rows))
+    for i in 0..rows {
+        const n = top + i
+        frame += pos(c, i + 4) + paint(c, baseBg)
+        if ui.mode == "menu" && i < u64.From(len(menu)) {
+            frame += menu[usize.From(i)]
+        } else if n < u64.From(len(lines)) {
+            const line = text.Copy(lines[usize.From(n)])
+            frame += paint(c, shade(line)) + cell("  " + line, left)
+        }
+        if side > 0 {
+            frame += c + f"${left + 1}G" + sideRow(c, info, i, s, side)
+        }
+    }
+    frame + lowerBar(ui, c, width, top, count)
+}
+
+fn redraw(ui screen, esc String) void {
+    const c = esc + "["
+    const start = paint(c, baseBg) + c + "H" + c + "2J"
+    if ui.width < 42 || ui.height < 12 {
+        discard io.WriteStdoutText(start + safe("Enlarge terminal to 42 x 12. q quit", ui.width))
+        return
+    }
+    const width = ui.width - 1
+    const panel = match ui.mode {
+        "home" | "menu" | "help" | "action": {
+            const s = replay(false) else { discard io.WriteStdoutText(start +
+                    mainPanel(ui, c, initial(), width) + paint(c, "0")) return }
+            mainPanel(ui, c, s, width)
+        }
+        _: wizardPanel(ui, c, width)
+    }
+    discard io.WriteStdoutText(start + panel + paint(c, "0"))
+}
+
+
+fn promptText(ui screen) String {
+    if ui.mode == "menu" return "  /" + ui.input + "_"
+    if ui.mode == "action" return "  Ctrl+Y confirm    Esc cancel"
+    if ui.notice != "" return "  " + ui.notice
+    if ui.busy return "  Controller running    /cancel to request a stop"
+    if ui.width < 74 return "  /  Commands    1-9  Views"
+    "  /  Search commands     1-9  Views     F3  Team setup"
+}
+
+fn eventRows(s state, first u64) String {
+    var result = ""
+    for i in first..s.seq + 1 {
+        const fields = split.Fields(read(f"mission/events/${i}"))
+        if len(fields) < 7 return "Incomplete journal"
+        const detail = match fields[1] {
+            "setup": "Local workspace ready"
+            "saving" | "merging": safe(fields[6], 12)
+            _: text.Copy(fields[6])
+        }
+        result += cell(f"${i}", 4) + "   " + cell(fields[1], 15) + detail + "\n"
+    }
+    result
+}
+
+fn overviewText(s state) String {
+    const first u64 = if s.seq > 5 { s.seq - 4 } else { 1 }
+    "ASSIGNMENT\n" + text.Trim(read("policy/objective")) + "\n\n" +
+        fieldLabel("File", assignmentScope()) + "\n" +
+        fieldLabel("Base commit", safe(s.base, 12)) + "\n" +
+        fieldLabel("Mission", safe(s.id, 12)) + "\n\nNEXT STEP\n" +
+        nextAction(s) + "\n\nRECENT ACTIVITY\n" + eventRows(s, first)
+}
+
+
+// Wrap long lines in evidence and approval views rather than hiding their ends.
+fn wrapped(value String, width u64) String {
+    var builder = text.NewBuilder()
+    var column u64 = 0
+    for i in 0..text.ByteLen(value) {
+        const byte = text.ByteAt(value, i) else { return "Unable to read panel" }
+        if column == width && byte != 10 {
+            const newline = builder.WriteCodePoint(10) else { return "Panel too large" }
+            if !newline return "Panel too large"
+            column = 0
+        }
+        const ch = if byte == 10 || byte >= 32 && byte < 127 { byte } else { 63 }
+        const ok = builder.WriteCodePoint(ch) else { return "Panel too large" }
+        if !ok return "Panel too large"
+        column = if byte == 10 { 0 } else { column + 1 }
+    }
+    const result = builder.Finish() else { return "Unable to display panel" }
+    result
+}

@@ -52,7 +52,9 @@ fn section(s state, name String) String {
         "diff": {
             if !exists("mission/source") return "No proposal"
             const result = execute("/usr/bin/diff",
-                ["-u", "mission/original", "mission/source"], 3000)
+                ["-u", "-L", "Base / " + assignmentScope(),
+                    "-L", "Proposal / " + assignmentScope(),
+                    "mission/original", "mission/source"], 3000)
             if result.code != 0 && result.code != 1 return "Diff unavailable"
             text.Copy(result.body)
         }
@@ -76,40 +78,8 @@ fn inspect(name String) i32 {
     0
 }
 
-fn render(page u64, offset u64, width u64, height u64, esc String) void {
-    const pages = ["overview", "plan", "diff", "verify", "review", "events",
-        "config", "activity", "usage"]
-    const index = usize.From(page)
-    const title = text.Copy(pages[index])
-    const csi = esc + "["
-    var frame = csi + "H" + csi + "2J" + csi + "1;36m" +
-        safe("  GoshCoder   /   " + title, width) + csi + "0m\r\n"
-    const snapshot = replay(false) else {
-        discard io.WriteStdoutText(frame + "Journal unavailable   r refresh   q quit")
-        return
-    }
-    const statusLine = f"  ${snapshot.phase}   |   ${snapshot.attempts}/${limit()} requests | main"
-    frame += safe(statusLine, width) + "\r\n"
-    const nav = "  1 Home  2 Plan  3 Diff  4 Tests  5 Review  6 Log  7 Config  8 Chat  9 Usage"
-    frame += csi + "2m" + safe(nav, width) + csi + "0m\r\n\r\n"
-    const lines = split.Lines(section(snapshot, title))
-    var count u64 = 0
-    for line in lines {
-        if count >= offset && count + 6 < height + offset {
-            const color = if page == 2 && text.StartsWith(line, "+") { "32m" }
-            else if page == 2 && text.StartsWith(line, "-") { "31m" } else { "0m" }
-            frame += csi + color + safe("  " + line, width) + csi + "0m\r\n"
-        }
-        count += 1
-    }
-    const footer = f"  j/k scroll   1-9 view   r refresh   q quit   ${offset}/${count}"
-    frame += csi + "36m" + safe(footer, width) + csi + "0m"
-    discard io.WriteStdoutText(frame)
-}
-
-
 struct keyEvent {
-    key u64
+    data String
     width u64
     height u64
 }
@@ -117,7 +87,7 @@ struct keyEvent {
 task readKeys($input own terminal.Reader, $out Sender<keyEvent>) void {
     var reader = input
     while true {
-        const pending = spawn terminal.Read($reader, 64)
+        const pending = spawn terminal.Read($reader, 1024)
         const result = $pending.wait()
         const terminal.ReadOutcome { Reader as nextReader Value } = result
         reader = nextReader
@@ -125,62 +95,111 @@ task readKeys($input own terminal.Reader, $out Sender<keyEvent>) void {
         const change = match event {
             EOF: { return }
             Resize(size): keyEvent {
-                key = 0 width = u64.From(size.Columns) height = u64.From(size.Rows)
+                data = "" width = u64.From(size.Columns) height = u64.From(size.Rows)
             }
             Data(keys): {
-                const n = keys.Len() else { return }
-                if n == 0 continue
-                const key = keys.At(n - 1) else { return }
-                keyEvent { key = u64.From(key) width = 0 height = 0 }
+                const value = keys.Text() else { continue }
+                keyEvent { data = value width = 0 height = 0 }
             }
         }
-        const quit = quitting(change.key)
-        const delivered = out.send(change)
+        const delivered = out.send($change)
         delivered else { return }
-        if quit return
     }
 }
 
-fn quitting(key u64) bool {
-    key == 113 || key == 3 || key == 4
+fn specialKey(n u64) u64 {
+    match n {
+        65: upKey
+        66: downKey
+        67: rightKey
+        68: leftKey
+        90: backTab
+        81: sideKey
+        82: teamKey
+        _: 999
+    }
 }
 
-task display($keys Receiver<keyEvent>, size terminal.Size, $esc String) void {
+// A paste or bundled key sequence must not confirm a just-opened dialog.
+fn visibleInput(ui screen, data String) bool {
+    const first = text.ByteAt(data, 0) else { return false }
+    if ui.width < 42 || ui.height < 12 return first == 3 || first == 4 || first == 113
+    if text.ByteLen(data) == 1 return true
+    !text.Contains(data, keyText(25)) && !text.Contains(data, keyText(19))
+}
+
+fn acceptKeys(&ui screen, data String) bool {
+    if !visibleInput(ui, data) return false
+    if ui.width < 42 || ui.height < 12 return !ui.busy
+    var i u64 = 0
+    while i < text.ByteLen(data) {
+        const key = text.ByteAt(data, i) else { return false }
+        i += 1
+        const code = if key == 27 { escapeKey(data, i) } else { 0 }
+        if code != 0 { i += 2 }
+        const decoded = if code == 0 { key } else { code }
+        if handleKey(&ui, decoded) return true
+        if ui.queued != "" return false
+    }
+    false
+}
+
+fn escapeKey(data String, i u64) u64 {
+    const prefix = text.ByteAt(data, i) else { return 0 }
+    if prefix != 91 && prefix != 79 return 0
+    const code = text.ByteAt(data, i + 1) else { return 0 }
+    specialKey(code)
+}
+
+fn updateScreen(&ui screen, event keyEvent) bool {
+    if event.data != "" return acceptKeys(&ui, event.data)
+    ui.width = event.width
+    ui.height = event.height
+    false
+}
+
+task display($keys Receiver<keyEvent>, size terminal.Size, $esc String, wizard bool) screen {
+    const pool = worker.NewPool(1)
+    const Channel { sender receiver } = channel<String>(1)
+    var results = receiver
     var inbox = keys
-    var width = u64.From(size.Columns)
-    var height = u64.From(size.Rows)
-    var page u64 = 0
-    var offset u64 = 0
+    var ui = newScreen(u64.From(size.Columns), u64.From(size.Rows), wizard)
     var last = ""
     var dirty = true
     while true {
+        if ui.queued != "" {
+            const cmd = replace ui.queued with ""
+            if cmd == "cancel" {
+                ui.notice = invokeCli(cmd, ui.token)
+            } else {
+                ui.busy = true
+                pool.Start(spawn commandJob($cmd, text.Copy(ui.token), sender.clone()))
+            }
+        }
         const head = read("mission/head")
         if dirty || last != head {
             last = text.Copy(head)
-            render(page, offset, width, height, esc)
+            redraw(ui, esc)
             dirty = false
         }
         select {
             const event = inbox.receive(): {
                 dirty = true
-                const key = event.key
-                if quitting(key) return
-                if key == 0 { width = event.width height = event.height }
-                if key >= 49 && key <= 57 { page = key - 49 offset = 0 }
-                if key == 106 || key == 66 { offset += 1 }
-                if (key == 107 || key == 65) && offset > 0 { offset -= 1 }
-                if key == 103 { offset = 0 }
+                if updateScreen(&ui, event) return ui
+            }
+            const note = results.receive(): {
+                ui.busy = false
+                ui.notice = note
+                dirty = true
             }
             timeout 350.milliseconds: { continue }
-            else error: {
-                discard error
-                return
-            }
+            else error: { discard error return ui }
         }
     }
+    ui
 }
 
-fn dashboard() i32 {
+fn dashboard(wizard bool) i32 {
     const opened = terminal.Open() else { return 2 }
     const terminal.Terminal { Size Reader Controller } = opened
     var controller = Controller
@@ -192,11 +211,16 @@ fn dashboard() i32 {
     const Channel { sender receiver } = channel<keyEvent>(32)
     const pool = worker.NewPool(1)
     pool.Start(spawn readKeys($Reader, $sender))
-    const watch = spawn display($receiver, Size, text.Copy(esc))
-    $watch.wait()
-    pool.Shutdown()
+    const watch = spawn display($receiver, Size, text.Copy(esc), wizard)
+    const ui = $watch.wait()
     discard io.WriteStdoutText(esc + "[?25h" + esc + "[?1049l")
     discard controller.Close()
+    pool.Shutdown()
+    if ui.save {
+        const issue = saveDraft(ui.form)
+        if issue != "" { print(issue) return 1 }
+        print("Policy saved. Run goshcoder setup, then step and inspect plan.")
+    }
     0
 }
 fn specialistLabel() String {
@@ -210,7 +234,12 @@ fn nextAction(s state) String {
     if s.verificationHash != "" && !verificationCurrent(s) return "Verification evidence changed."
     if exists("mission/stop") && !terminalPhase(s.phase) return "Stop requested"
     match s.phase {
-        "planned": "Waiting for operator authorization"
+        "setup": "Use /step to request a plan."
+        "planned": "Waiting for operator authorization. Inspect /plan first."
+        "authorized": "Use /step to generate a proposal or /run to continue."
+        "generated": "Verification required. Use /step to run the check."
+        "verified": "Independent review required. Use /step to continue."
+        "checkpoint": "Inspect /diff before requesting /merge."
         "revision": "Revision required. Inspect tests and review."
         "diverged": "Target changed. Preserve the checkpoint."
         "approved": "Review approved. Local checkpoint pending."

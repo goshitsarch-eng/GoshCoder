@@ -56,3 +56,18 @@ test "refusals and partial output cannot become review decisions" {
         "\"content\":[{\"type\":\"text\",\"text\":\"APPROVE\"}]}"
     expect(wireReply("@anthropic-local", stop) == "")
 }
+
+test "terminal wraps without accepting control bytes" {
+    expect(wrapped("123456789", 4) == "1234\n5678\n9")
+    expect(wrapped("abcd\nef", 4) == "abcd\nef")
+    expect(wrapped("abc" + keyText(27) + "X", 8) == "abc?X")
+    expect(cell("longer", 5) == "lo...")
+}
+
+test "wizard routes require known loopback adapters and valid ports" {
+    expect(routeValid("@ollama quick 11434"))
+    expect(routeValid("@openai-local vendor/model 8080"))
+    expect(!routeValid("@other quick 11434"))
+    expect(!routeValid("@ollama quick 65536"))
+    expect(!routeValid("@google-local ../model 8080"))
+}

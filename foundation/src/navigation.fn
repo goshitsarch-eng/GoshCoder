@@ -1,0 +1,294 @@
+package gosh.coder
+import std.text
+import std.split
+import std.parse
+
+const upKey u64 = 301
+const downKey u64 = 302
+const leftKey u64 = 303
+const rightKey u64 = 304
+const backTab u64 = 305
+const sideKey u64 = 306
+const teamKey u64 = 307
+
+const commandCount u64 = 17
+
+struct screen {
+    busy bool
+    queued String
+    token String
+    width u64
+    height u64
+    page u64
+    offset u64
+    mode String
+    menu u64
+    stepNo u64
+    field u64
+    provider u64
+    input String
+    notice String
+    side bool
+    form draft
+    save bool
+}
+
+fn newScreen(width u64, height u64, wizard bool) screen {
+    const mode = if wizard { "wizard" } else { "home" }
+    screen {
+        busy = false queued = "" token = ""
+        width = width height = height page = 0 offset = 0 mode = mode
+        menu = 0 stepNo = 0 field = 0 provider = 0 input = "" notice = ""
+        side = true form = newDraft() save = false
+    }
+}
+
+fn pageName(n u64) String {
+    const names = ["overview", "plan", "diff", "verify", "review", "events",
+        "config", "activity", "usage", "setup", "help", "start", "step", "authorize",
+        "run", "merge", "cancel"]
+    text.Copy(names[usize.From(n)])
+}
+
+fn menuHint(n u64) String {
+    const hints = ["Mission and progress", "Scope and acceptance", "Inspect proposed changes",
+        "Compiler and test output", "Independent findings", "Lifecycle history",
+        "Team and permissions", "Latest input and response", "Requests, tokens and costs",
+        "Open the team wizard", "Keyboard shortcuts", "Initialize a mission using policy/",
+        "Advance one operation", "Approve plan and local integration",
+        "Continue until a gate or completion", "Integrate a checked checkpoint",
+        "Stop at the next controller boundary"]
+    text.Copy(hints[usize.From(n)])
+}
+
+fn stepName(n u64) String {
+    const names = ["Coder", "Advisor", "Engineering Lead", "Mission authorization",
+        "Budgets", "Git permissions", "Review and audits", "Fallback models", "Review and save"]
+    text.Copy(names[usize.From(n)])
+}
+
+fn previous(n u64, count u64) u64 {
+    if n == 0 return count - 1
+    n - 1
+}
+
+fn erase(value String) String {
+    if value == "" return ""
+    const shorter = text.Slice(value, 0, text.ByteLen(value) - 1) else { return "" }
+    shorter
+}
+
+fn keyText(key u64) String {
+    var result = text.NewBuilder()
+    const ok = result.WriteCodePoint(key) else { return "" }
+    if !ok return ""
+    const value = result.Finish() else { return "" }
+    value
+}
+
+fn typed(value String, key u64, max u64) String {
+    if key == 8 || key == 127 return erase(value)
+    if key == 21 return ""
+    if key >= 32 && key < 127 && text.ByteLen(value) < max return value + keyText(key)
+    text.Copy(value)
+}
+
+fn matches(n u64, query String) bool {
+    text.StartsWith(pageName(n), text.Lower(query))
+}
+
+fn findMenu(query String, start u64, down bool) u64 {
+    var index = start
+    for i in 0..commandCount {
+        if matches(index, query) return index
+        index = if down { (index + 1) % commandCount } else { previous(index, commandCount) }
+    }
+    0
+}
+
+fn openWizard(&ui screen) void {
+    if ui.busy { ui.mode = "home" ui.notice = "Controller busy" return }
+    ui.form = newDraft()
+    ui.mode = "wizard"
+    ui.stepNo = 0
+    ui.offset = 0
+    ui.field = 0
+    ui.input = ""
+}
+
+fn menuKey(&ui screen, key u64) void {
+    if key == 27 { ui.mode = "home" return }
+    if key == 13 || key == 10 {
+        if !matches(ui.menu, ui.input) return
+        if ui.menu > 10 { chooseCommand(&ui) return }
+        if ui.menu == 9 { openWizard(&ui) return }
+        if ui.menu == 10 { ui.mode = "help" ui.offset = 0 return }
+        ui.page = ui.menu
+        ui.offset = 0
+        ui.mode = "home"
+        return
+    }
+    if key == downKey || key == 9 {
+        ui.menu = findMenu(ui.input, (ui.menu + 1) % commandCount, true)
+    } else if key == upKey {
+        ui.menu = findMenu(ui.input, previous(ui.menu, commandCount), false)
+    } else {
+        ui.input = typed(ui.input, key, 24)
+        ui.menu = findMenu(ui.input, 0, true)
+    }
+}
+
+fn homeKey(&ui screen, key u64) void {
+    if key == 47 || key == 13 { ui.mode = "menu" ui.menu = 0 ui.input = "" return }
+    if key == 63 { ui.mode = "help" ui.offset = 0 return }
+    if key == sideKey || key == 98 { ui.side = !ui.side return }
+    if key == teamKey || key == 119 { openWizard(&ui) return }
+    if key >= 49 && key <= 57 { ui.page = key - 49 ui.offset = 0 }
+    if key == 9 || key == rightKey { ui.page = (ui.page + 1) % 9 ui.offset = 0 }
+    if key == backTab || key == leftKey { ui.page = previous(ui.page, 9) ui.offset = 0 }
+    if key == 106 || key == downKey { ui.offset += 1 }
+    if (key == 107 || key == upKey) && ui.offset > 0 { ui.offset -= 1 }
+    if key == 103 { ui.offset = 0 }
+}
+
+fn editField(&ui screen) void {
+    ui.input = ""
+    if ui.stepNo < 3 {
+        ui.mode = "picker"
+        ui.provider = 0
+        const parts = split.Fields(roleProgram(ui.form, ui.stepNo))
+        if len(parts) == 3 {
+            while ui.provider < 8 && adapterAt(ui.provider) != parts[0] { ui.provider += 1 }
+            if adapterAt(ui.provider) != parts[0] { ui.provider = 0 }
+        }
+        return
+    }
+    ui.mode = "edit"
+    if ui.stepNo == 3 {
+        ui.input = if ui.field == 0 { text.Copy(ui.form.file) }
+        else { safe(text.Trim(ui.form.objective), 512) }
+    }
+    if ui.stepNo == 4 { ui.input = text.Copy(ui.form.requests) }
+}
+
+fn pickKey(&ui screen, key u64) void {
+    if key == 27 { ui.mode = "wizard" return }
+    if key == upKey || key == 107 { ui.provider = previous(ui.provider, 9) }
+    if key == downKey || key == 106 { ui.provider = (ui.provider + 1) % 9 }
+    if key == 13 || key == 10 {
+        ui.mode = "edit"
+        const parts = split.Fields(roleProgram(ui.form, ui.stepNo))
+        if len(parts) == 3 && adapterAt(ui.provider) == parts[0] {
+            ui.input = parts[1] + " " + parts[2]
+        }
+    }
+}
+
+fn commitField(&ui screen) bool {
+    const value = text.Trim(ui.input)
+    if value == "" return false
+    match ui.stepNo {
+        0 | 1 | 2: { return setRoute(&ui, value) }
+        3: {
+            if ui.field == 0 {
+                if !validName(value) return false
+                ui.form.file = text.Copy(value)
+            } else { ui.form.objective = text.Copy(value) }
+        }
+        4: {
+            const n = parse.U64(value) else { return false }
+            if n < 3 || n > 100 return false
+            ui.form.requests = text.Copy(value)
+        }
+        6: {
+            if text.Contains(value, "'") return false
+            ui.form.verify = "[[ \"$(cat \"$1\")\" == '" + value + "' ]]"
+        }
+        _: { return false }
+    }
+    true
+}
+
+fn editorKey(&ui screen, key u64) void {
+    if key == 27 { ui.mode = "wizard" return }
+    if key == 13 || key == 10 {
+        if !commitField(&ui) { ui.notice = "Invalid value. Check the format below." return }
+        ui.mode = "wizard"
+        ui.notice = "Draft updated"
+        return
+    }
+    ui.input = typed(ui.input, key, 512)
+}
+
+fn enterStep(&ui screen) void {
+    if ui.stepNo == 8 {
+        ui.notice = reviewDraft(ui.form)
+        if ui.notice == "" { ui.mode = "confirm" }
+        return
+    }
+    if ui.stepNo == 5 || ui.stepNo == 7 { ui.stepNo += 1 return }
+    if ui.form.previous == "" { ui.notice = "Read only / use a fresh workspace" return }
+    editField(&ui)
+}
+
+fn wizardKey(&ui screen, key u64) void {
+    if key == 27 { ui.mode = "home" return }
+    if key == 13 || key == 10 { enterStep(&ui) return }
+    if ui.stepNo == 3 && (key == downKey || key == upKey || key == 106 || key == 107) {
+        ui.field = 1 - ui.field
+        return
+    }
+    ui.field = 0
+    ui.offset = 0
+    if key >= 49 && key <= 57 { ui.stepNo = key - 49 }
+    if key == 9 || key == rightKey || key == downKey { ui.stepNo = (ui.stepNo + 1) % 9 }
+    if key == backTab || key == leftKey || key == upKey { ui.stepNo = previous(ui.stepNo, 9) }
+}
+
+fn handleKey(&ui screen, key u64) bool {
+    ui.notice = ""
+    if exitKey(ui.mode, key) {
+        if ui.busy { ui.notice = "Controller busy. Use /cancel before quitting." return false }
+        return true
+    }
+    match ui.mode {
+        "action": { actionKey(&ui, key) }
+        "menu": { menuKey(&ui, key) }
+        "wizard": { wizardInput(&ui, key) }
+        "picker": { pickKey(&ui, key) }
+        "edit": { editorKey(&ui, key) }
+        "confirm": {
+            if key == 19 { ui.save = true return true }
+            ui.mode = "wizard"
+        }
+        "help": { ui.mode = "home" }
+        _: { homeKey(&ui, key) }
+    }
+    false
+}
+
+
+fn exitKey(mode String, key u64) bool {
+    if key == 3 || key == 4 return true
+    key == 113 && (mode == "home" || mode == "wizard" || mode == "help")
+}
+
+fn setRoute(&ui screen, value String) bool {
+    const route = adapterAt(ui.provider) + " " + value
+    if !routeValid(route) return false
+    match ui.stepNo {
+        0: { ui.form.coder = text.Copy(route) }
+        1: { ui.form.advisor = text.Copy(route) }
+        _: { ui.form.lead = text.Copy(route) }
+    }
+    true
+}
+
+fn wizardInput(&ui screen, key u64) void {
+    if ui.stepNo == 8 && key == 106 { ui.offset += 1 return }
+    if ui.stepNo == 8 && key == 107 {
+        if ui.offset > 0 { ui.offset -= 1 }
+        return
+    }
+    wizardKey(&ui, key)
+}

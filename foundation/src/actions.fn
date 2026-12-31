@@ -1,0 +1,101 @@
+package gosh.coder
+import std.process
+import std.text
+
+// A UI confirmation names the exact policy/base or journal head on screen.
+// The standalone command rechecks it under the normal controller lock.
+fn commandToken(cmd String) String {
+    if cmd == "setup" {
+        const base = current()
+        const policy = fingerprint()
+        if base == "" || policy == "" || exists("mission") return ""
+        return digest(base + policy)
+    }
+    const s = replay(false) else { return "" }
+    if cmd == "cancel" return text.Copy(s.id)
+    text.Copy(s.chain)
+}
+
+fn boundCommand(cmd String, token String) i32 {
+    match cmd {
+        "setup" | "step" | "run" | "authorize" | "merge" | "cancel": {}
+        _: { return 2 }
+    }
+    if token == "" || detachInput() != 1 return 2
+    if cmd != "cancel" && lockWorkspace() != 1 return 3
+    if commandToken(cmd) != token return 6
+    if cmd == "cancel" return requestStop()
+    maintenance([text.Copy(cmd)])
+}
+
+fn operationLabel(index u64) String {
+    if index == 11 return "setup"
+    pageName(index)
+}
+
+fn chooseCommand(&ui screen) void {
+    const cmd = operationLabel(ui.menu)
+    ui.mode = "home"
+    if ui.busy && cmd != "cancel" { ui.notice = "Controller busy. Use /cancel to stop." return }
+    const token = commandToken(cmd)
+    if token == "" { ui.notice = "Check your workspace, policy and mission." return }
+    ui.token = text.Copy(token)
+    ui.mode = "action"
+    ui.offset = 0
+}
+
+fn actionText(ui screen, s state) String {
+    const cmd = operationLabel(ui.menu)
+    const heading = "Confirm /" + pageName(ui.menu) + "\n" + menuHint(ui.menu) + "\n\n"
+    if ui.token != commandToken(cmd) return "Workspace changed. Press Esc and review again."
+    if cmd == "setup" return heading + assignmentScope() + "\n" + read("policy/objective")
+    if cmd == "authorize" {
+        if s.phase != "planned" return "A planned mission is required. Press Esc to return."
+        return heading + "Includes local integration into main.\n\n" + read("mission/plan")
+    }
+    if cmd == "cancel" return heading + "The current child may run until its deadline."
+    heading + "Target       main / local only\nState        " + s.phase +
+        "\nAssignment   " + assignmentScope() + "\n\nMay advance local main after approval."
+}
+
+fn actionKey(&ui screen, key u64) void {
+    if key == downKey || key == 106 { ui.offset += 1 return }
+    if key == upKey || key == 107 {
+        if ui.offset > 0 { ui.offset -= 1 }
+        return
+    }
+    ui.mode = "home"
+    ui.offset = 0
+    if key != 25 || ui.height < 12 || ui.width < 42 return
+    const cmd = operationLabel(ui.menu)
+    if commandToken(cmd) != ui.token {
+        ui.notice = "Workspace changed. Review the mission again."
+        return
+    }
+    ui.queued = text.Copy(cmd)
+}
+
+fn commandResult(cmd String, code i32) String {
+    const reason = match code {
+        0: "Done"
+        3: "Workspace busy"
+        4: "Check journal integrity"
+        5: "Mission stopped"
+        6: "Workspace or policy changed"
+        7: "Review /plan and choose /authorize"
+        _: "Refused or stopped. Inspect state and /events."
+    }
+    "/" + cmd + "    " + reason
+}
+
+fn invokeCli(cmd String, token String) String {
+    const app = process.Executable() else { return "Cannot locate controller." }
+    const result = execute(app, [text.Copy(cmd), "--at", text.Copy(token)], 7200000)
+    commandResult(cmd, result.code)
+}
+
+task commandJob($cmd String, $token String, $done Sender<String>) void {
+    const note = invokeCli(cmd, token)
+    const delivered = done.send($note)
+    delivered else { return }
+}

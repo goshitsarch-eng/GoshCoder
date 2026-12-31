@@ -1,0 +1,218 @@
+"""Interactive terminal checks against the real native binary."""
+import fcntl
+import os
+import pty
+import select
+import shutil
+import struct
+import subprocess as sp
+import termios
+import time
+import unittest
+from pathlib import Path
+
+APP = Path('goshcoder').resolve()
+
+
+class Terminal(unittest.TestCase):
+    def setUp(self):
+        self.root=Path(sp.check_output(['sh','tests/fixture.sh'],text=True).strip())
+        self.addCleanup(shutil.rmtree,self.root.parent)
+        self.policy=self.root/'policy'
+        self.master,self.slave=pty.openpty()
+        self.addCleanup(os.close,self.slave)
+        self.addCleanup(os.close,self.master)
+        self.resize(32,126)
+
+    def resize(self,rows,columns):
+        fcntl.ioctl(self.slave,termios.TIOCSWINSZ,struct.pack('HHHH',rows,columns,0,0))
+
+    def cli(self,cmd):
+        return sp.check_output([APP,cmd],cwd=self.root,timeout=8)
+
+    def start(self,cmd='tui'):
+        self.proc=sp.Popen([APP,cmd],cwd=self.root,stdin=self.slave,stdout=self.slave,stderr=self.slave)
+        self.addCleanup(self.stop)
+
+    def stop(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait(timeout=3)
+
+    def see(self,token,keys=b''):
+        if keys:
+            os.write(self.master,keys)
+        data=b''
+        end=time.monotonic()+4
+        while time.monotonic()<end:
+            if select.select([self.master],[],[],.1)[0]:
+                data+=os.read(self.master,65536)
+                if token in data:
+                    return data
+            if self.proc.poll() is not None:break
+        self.fail((token,data[-350:]))
+
+    def quit(self):
+        self.see(b'\x1b[?1049l',b'q')
+        self.assertEqual(self.proc.wait(timeout=4),0)
+
+    def test_narrow_summary(self):
+        self.resize(16,72)
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'Step 9/9',b'9')
+        self.see(b'Existing settings',b'j'*20)
+        self.quit()
+
+    def test_menu(self):
+        self.cli('setup')
+        self.start()
+        self.see(b'ENGINEERING TEAM')
+        self.see(b'COMMANDS',b'/')
+        self.see(b'USAGE',b'usage\r')
+        self.see(b'TEAM SETUP',b'/setup\r')
+        self.see(b'Read only',b'9')
+        self.see(b'USAGE',b'\x1b')
+        self.quit()
+
+    def test_cancel(self):
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'Step 2/9',b'\x1b[C')
+        self.see(b'Step 1/9',b'\x1b[D')
+        self.see(b'MODEL PROVIDER',b'\r')
+        self.see(b'TEAM SETUP',b'\x1b')
+        self.quit()
+        self.assertEqual((self.policy/'requests').read_text(),'6\n')
+        self.assertFalse((self.root/'mission').exists())
+    def test_edit_and_confirm(self):
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'Request cap',b'5\r')
+        self.see(b'Draft updated',b'\x158\r')
+        self.see(b'Ctrl+S',b'9\r')
+        self.assertEqual((self.policy/'requests').read_text(),'6\n')
+        self.see(b'Policy saved.',b'\x13')
+        self.assertEqual(self.proc.wait(timeout=3),0)
+        self.assertEqual((self.policy/'requests').read_text(),'8')
+        self.assertFalse((self.root/'mission').exists())
+        backups=list(self.root.glob('gosh-draft-*.previous'))
+        self.assertEqual(len(backups),1)
+        self.assertEqual((backups[0]/'requests').read_text(),'6\n')
+        for cmd in ['setup','step','authorize','run']:self.cli(cmd)
+        self.assertIn(b'merged',self.cli('status'))
+
+    def test_new_team(self):
+        self.policy.rename(self.root/'original-policy')
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        for k,model in [(b'1',b'quick'),(b'2',b'critic'),(b'3',b'planner')]:
+            self.see(b'MODEL PROVIDER',k+b'\r')
+            self.see(b'MODEL PORT',b'\r')
+            self.see(b'Draft updated',model+b' 11434\r')
+        self.see(b'Draft updated',b'4\rsolution.txt\r')
+        self.see(b'Draft updated',b'\x1b[B\rReturn exactly 42\r')
+        self.see(b'Draft updated',b'7\r42\r')
+        self.see(b'Ctrl+S',b'9\r')
+        self.see(b'Policy saved.',b'\x13')
+        self.assertEqual(self.proc.wait(timeout=3),0)
+        self.assertIn('coder @ollama quick',(self.policy/'models').read_text())
+        self.assertEqual((self.policy/'objective').read_text(),'Return exactly 42')
+        self.assertFalse((self.root/'mission').exists())
+        self.cli('setup')
+
+    def test_stale(self):
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'Ctrl+S',b'9\r')
+        (self.policy/'requests').write_text('7')
+        self.see(b'Workspace changed',b'\x13')
+        self.assertEqual(self.proc.wait(timeout=4),1)
+        self.assertEqual((self.policy/'requests').read_text(),'7')
+
+    def test_extra_policy(self):
+        (self.policy/'finance').write_text('mission 1')
+        self.start('wizard')
+        self.see(b'Read only')
+        self.see(b'Read only',b'9\r')
+        self.quit()
+        self.assertEqual((self.policy/'finance').read_text(),'mission 1')
+    def command(self,cmd):
+        self.see(b'Ctrl+Y confirm',b'/'+cmd.encode()+b'\r')
+        return self.see(b'    Done',b'\x19')
+
+    def test_guided_mission(self):
+        self.start()
+        self.see(b'Journal unavailable')
+        self.command('start')
+        self.command('step')
+        self.assertIn(b'planned',self.cli('status'))
+        self.see(b'Ctrl+Y confirm',b'/authorize\r')
+        self.see(b'q quit',b'\x1b')
+        self.assertIn(b'planned',self.cli('status'))
+        self.command('authorize')
+        self.command('run')
+        self.assertIn(b'merged',self.cli('status'))
+        self.quit()
+
+    def test_stale_confirmation(self):
+        self.cli('setup')
+        self.start()
+        self.see(b'ENGINEERING TEAM')
+        self.see(b'Ctrl+Y confirm',b'/step\r')
+        self.cli('step')
+        self.see(b'Workspace changed',b'\x19')
+        self.assertIn(b'planned',self.cli('status'))
+        self.quit()
+
+    def test_menu_stays_live_during_run(self):
+        (self.policy/'coder').write_text('sleep 2; echo 42')
+        for cmd in ['setup','step','authorize']:
+            self.cli(cmd)
+        self.start()
+        self.see(b'ENGINEERING TEAM')
+        self.see(b'Ctrl+Y confirm',b'/run\r')
+        self.see(b'  coding   |',b'\x19')
+        self.see(b'USAGE',b'9')
+        self.command('cancel')
+        self.see(b'  cancelled   |')
+        self.quit()
+
+
+    def test_save_confirmation_requires_own_keypress(self):
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'Step 1/9',b'9\r\x13')
+        self.quit()
+        self.assertFalse(list(self.root.glob('gosh-draft-*')))
+
+    def test_bounds_and_resize(self):
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'Invalid value',b'5\r\x15101\r')
+        self.see(b'Draft updated',b'\x1510\r')
+        self.resize(9,38)
+        self.see(b'Enlarge terminal',b'r')
+        self.resize(20,74)
+        self.see(b'Step 4/9',b'4')
+        self.quit()
+
+    def test_literal_check(self):
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'Invalid value',b"7\rno'quote\r")
+        self.see(b'Draft updated',b'\x1542\r')
+        self.see(b'Ctrl+S',b'9\r')
+        self.see(b'Policy saved.',b'\x13')
+        self.assertEqual(self.proc.wait(timeout=3),0)
+        for cmd in ['setup','step','authorize','run']:self.cli(cmd)
+        self.assertIn(b'merged',self.cli('status'))
+
+    def test_cli_tampered_head(self):
+        self.cli('setup')
+        result=sp.run([APP,'step','--at','stale'],cwd=self.root,timeout=4)
+        self.assertEqual(result.returncode,6)
+        self.assertIn(b'event 1',self.cli('status'))
+
+
+if __name__=='__main__': unittest.main()

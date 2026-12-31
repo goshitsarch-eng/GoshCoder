@@ -1,0 +1,167 @@
+package gosh.coder
+import std.fs
+import std.parse
+import std.split
+import std.text
+
+// The editor is a draft, never a mission state. Only simple, single-file
+// policies can be replaced. Other policies stay inspectable in the wizard.
+struct draft {
+    coder String
+    advisor String
+    lead String
+    file String
+    objective String
+    requests String
+    verify String
+    previous String
+    base String
+}
+
+fn simpleDirectory() bool {
+    const kind = fs.Kind("policy") else { return false }
+    match kind { Directory: {} _: { return false } }
+    const handle = fs.OpenDir("policy") else { return false }
+    var reader = handle
+    while true {
+        const found = reader.Next() else { return false }
+        const name = found else { return true }
+        match name {
+            "coder" | "lead" | "advisor" | "verify" | "file" | "objective" | "requests": {}
+            "models": {
+                for line in split.Lines(read("policy/models")) {
+                    if len(split.Fields(line)) > 3 return false
+                }
+            }
+            _: { return false }
+        }
+        const entry = fs.Kind("policy/" + name) else { return false }
+        match entry { File: {} _: { return false } }
+    }
+    false
+}
+
+fn policyVersion() String {
+    if exists("mission") return ""
+    const kind = fs.Kind("policy") else { return "" }
+    match kind { Missing: { return "new" } _: {} }
+    if !simpleDirectory() return ""
+    fingerprint()
+}
+
+fn newDraft() draft {
+    const bare = git(["rev-parse", "--is-bare-repository"]) == "true"
+    const version = if bare { policyVersion() } else { "" }
+    const base = if bare { current() } else { "" }
+    const amount = if version == "new" { "6" } else { text.Trim(read("policy/requests")) }
+    draft {
+        coder = read("policy/coder") advisor = read("policy/advisor")
+        lead = read("policy/lead") file = scope() objective = read("policy/objective")
+        requests = amount verify = read("policy/verify")
+        previous = version base = base
+    }
+}
+
+fn roleProgram(d draft, n u64) String {
+    match n {
+        0: text.Copy(d.coder)
+        1: text.Copy(d.advisor)
+        _: text.Copy(d.lead)
+    }
+}
+
+fn roleTitle(n u64) String {
+    match n { 0: "coder" 1: "advisor" _: "lead" }
+}
+
+fn adapterAt(n u64) String {
+    const names = ["@ollama", "@openai-local", "@responses-local", "@anthropic-local",
+        "@google-local", "@vertex-local", "@bedrock-local", "@mistral-local", "@azure-local"]
+    text.Copy(names[usize.From(n)])
+}
+
+fn routeValid(value String) bool {
+    const fields = split.Fields(value)
+    if len(fields) != 3 || !transportKnown(fields[0]) return false
+    if !validName(text.Replace(fields[1], ":", "_")) return false
+    if extended(fields[0]) && text.Contains(fields[1], "/") return false
+    const port = parse.U64(fields[2]) else { return false }
+    port >= 1024 && port <= 65535
+}
+
+fn shownRole(value String) String {
+    const spec = text.Trim(value)
+    if spec == "" return "Choose a local model"
+    if spec == "@native" return "Native executable"
+    if routeValid(spec) return spec
+    "Sandbox command"
+}
+
+fn roleKey(value String) String {
+    const spec = text.Trim(value)
+    if !routeValid(spec) return digest(spec)
+    const words = split.Fields(spec)
+    digest(words[1])
+}
+
+fn reviewDraft(d draft) String {
+    if d.previous == "" return "Read only / active mission or advanced policy"
+    if d.base == "" return "Open a bare repository with a local main branch"
+    if !validName(d.file) return "Step 4 / choose a valid file path"
+    if text.Trim(d.objective) == "" return "Step 4 / enter the objective"
+    const amount = parse.U64(d.requests) else { return "Step 5 / enter a request cap" }
+    if amount < 3 || amount > 100 return "Step 5 / choose 3 to 100 requests"
+    if text.Trim(d.verify) == "" return "Step 7 / set the expected output"
+    if roleKey(d.coder) == roleKey(d.advisor) return "Use different Coder and Advisor models"
+    const roles u64 = 3
+    for i in 0..roles {
+        const spec = text.Trim(roleProgram(d, i))
+        if spec == "" return "Choose a model for " + roleTitle(i)
+        if text.StartsWith(spec, "@") && !routeValid(spec) return "Invalid model or port"
+        if roleKey(spec) == roleKey(d.verify) return "Use a separate verifier"
+    }
+    ""
+}
+
+fn stageDraft(dir String, d draft) bool {
+    var pins = ""
+    const roles u64 = 3
+    for i in 0..roles {
+        const name = roleTitle(i)
+        const value = roleProgram(d, i)
+        if !write(dir + "/" + name, value) return false
+        if routeValid(value) {
+            const row = split.Fields(value)
+            pins += name + " " + row[0] + " " + row[1] + "\n"
+        }
+    }
+    if pins != "" && !write(dir + "/models", pins) return false
+    write(dir + "/objective", d.objective) && write(dir + "/file", d.file) &&
+        write(dir + "/verify", d.verify) && write(dir + "/requests", d.requests)
+}
+
+// Called once on exit. The process holds the same lock as the headless CLI.
+// Preserve the previous directory even if the final rename fails.
+fn saveDraft(d draft) String {
+    if reviewDraft(d) != "" || lockWorkspace() != 1 return "Save refused. Check policy or lock."
+    if policyVersion() != d.previous || current() != d.base return "Workspace changed."
+    if git(["rev-parse", "--is-bare-repository"]) != "true" || !offlineTarget() {
+        return "Use a bare target without remotes or a main checkout."
+    }
+    const blob = original(d.base, d.file) else { return "File missing or unsupported." }
+    discard blob
+    const dir = fs.CreateTempDirectory(".", "gosh-draft-") else { return "Cannot stage policy." }
+    if !stageDraft(dir, d) return "Write failed. Inspect " + dir
+    const backup = dir + ".previous"
+    if d.previous != "new" {
+        fs.Rename("policy", backup) else { return "Cannot preserve old policy." }
+    }
+    fs.Rename(dir, "policy") else {
+        if d.previous != "new" {
+            fs.Rename(backup, "policy") else { return "Restore policy from " + backup }
+        }
+        return "Save failed. Inspect " + dir
+    }
+    if d.previous != "new" { print("Previous policy saved in " + backup) }
+    ""
+}

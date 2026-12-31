@@ -1,0 +1,176 @@
+package gosh.coder
+import std.text
+import std.split
+
+fn fieldLabel(label String, value String) String {
+    cell(label, 19) + text.Trim(value)
+}
+
+fn roleLines(ui screen) String {
+    const value = roleProgram(ui.form, ui.stepNo)
+    const spec = shownRole(value)
+    const role = roleTitle(ui.stepNo)
+    const program = if routeValid(value) { "Loopback model" } else { "Local policy" }
+    fieldLabel("Model", spec) + "\n" + fieldLabel("Execution", program) +
+        "\n" + fieldLabel("Policy", "policy/" + role) + "\n\nRESPONSIBILITY\n" +
+        roleHelp(ui.stepNo) + "\n\n" +
+        "Enter selects a local provider, model and port.\nOnly use trusted unmetered endpoints."
+}
+
+fn summaryLines(d draft) String {
+    const problem = reviewDraft(d)
+    const validation = if problem == "" { "Ready for workspace checks" } else { text.Copy(problem) }
+    fieldLabel("Coder", shownRole(d.coder)) + "\n" +
+        fieldLabel("Advisor", shownRole(d.advisor)) + "\n" +
+        fieldLabel("Engineering Lead", shownRole(d.lead)) + "\n\n" +
+        fieldLabel("File", d.file) + "\n" + fieldLabel("Objective", d.objective) + "\n" +
+        fieldLabel("Request cap", d.requests) + "\n" +
+        fieldLabel("Target", "main / local only") + "\n" +
+        fieldLabel("Verification", verifyName(d)) + "\n\nVALIDATION\n" +
+        validation + "\n\nSave changes to policy/ only.\nExisting settings get a private backup."
+}
+
+fn verifyName(d draft) String {
+    if d.verify == "" return "Set expected text"
+    if text.StartsWith(d.verify, "[[ \"$(cat") return "Exact text / ignore final newlines"
+    if text.StartsWith(d.verify, "@foundation-check") return "Foundation compiler"
+    "Operator check / policy/verify"
+}
+
+fn wizardLines(ui screen, d draft) String {
+    match ui.stepNo {
+        0 | 1 | 2: roleLines(ui)
+        3: fieldLabel("File", d.file) + "\n" + fieldLabel("Objective", d.objective) +
+            "\n\nSCOPE\nOne existing regular file in main.\nOther paths are excluded." +
+            "\n\nUp/down chooses the field. Enter edits it.\nAuthorize the plan separately."
+        4: fieldLabel("Request cap", d.requests) +
+            "\n\nLIMITS\n3 to 100 calls including retries.\nReservations survive interruptions." +
+            "\n\nUse policy/finance for financial caps.\nEditing advanced policies is disabled."
+        5: fieldLabel("Target", "main") + "\n" + fieldLabel("Base", d.base) +
+            "\n\nLOCAL ONLY\nRequires a bare target with no remotes.\nNo checkout of main." +
+            "\n\nOnly the controller can integrate.\nA changed target stops the operation."
+        6: fieldLabel("Verification", verifyName(d)) +
+            "\n\nEVIDENCE\nThe engine checks the candidate, then\nrequests independent review." +
+            "\n\nEnter sets a literal text check.\nKeep existing checks by skipping this step."
+        7: fieldLabel("Automatic switch", "Off") +
+            "\n\nBILLING\nFailures never select a different provider.\n" +
+            "Retries use the approved request budget.\n\nStart a new mission to change routes."
+        _: summaryLines(d)
+    }
+}
+
+fn stepRail(ui screen, c String, i u64) String {
+    if i >= 9 return paint(c, panelBg) + cell("", 29)
+    const selected = ui.stepNo == i
+    const color = if selected { aqua } else if i < ui.stepNo { light } else { faint }
+    const marker = if selected { " > " } else { "   " }
+    const bg = if selected { focusBg } else { panelBg }
+    paint(c, bg) + paint(c, color) + cell(marker + f"${i + 1}. " + stepName(i), 29)
+}
+
+fn editHint(ui screen) String {
+    match ui.stepNo {
+        0 | 1 | 2: adapterAt(ui.provider) + " / MODEL PORT   e.g. worker 11434"
+        3: if ui.field == 0 { "Repository file / e.g. src/main.fn" } else { "Mission objective" }
+        4: "Request cap / 3 to 100"
+        _: "Expected text / one line, no single quotes"
+    }
+}
+
+fn wizardHint(ui screen) String {
+    if ui.notice != "" return text.Copy(ui.notice)
+    if ui.mode == "confirm" return "Ctrl+S save and exit  /  Esc cancel"
+    if ui.mode == "edit" return "Enter apply    Ctrl+U clear    Esc cancel"
+    if ui.mode == "picker" return "Up/down select    Enter choose    Esc back"
+    if ui.form.base == "" return "Open a bare repository with a local main branch."
+    if ui.form.previous == "" return "Read only  /  active mission or advanced policy"
+    if ui.stepNo == 8 return "Enter review save    j/k scroll    Esc discard"
+    if ui.width < 82 return "Enter edit   Tab next   Esc back"
+    "Enter edit    Tab next    Shift+Tab back    1-9 jump    Esc discard    q quit"
+}
+
+fn wizardRow(ui screen, c String, i u64, value String, width u64) String {
+    if ui.mode == "picker" {
+        if i >= 9 return paint(c, baseBg) + cell("", width)
+        const bg = if i == ui.provider { focusBg } else { baseBg }
+        const marker = if i == ui.provider { " > " } else { "   " }
+        const fg = if i == ui.provider { aqua } else { light }
+        return paint(c, bg) + paint(c, fg) + cell(marker + protocolLabel(i), 24) +
+            paint(c, faint) + cell(adapterAt(i), width - 24)
+    }
+    const selected = ui.stepNo != 8 && i == ui.field
+    const header = value != "" && text.Upper(value) == value
+    const bg = if selected { focusBg } else { baseBg }
+    const color = if selected { aqua } else if header { amber } else { light }
+    const marker = if selected { " > " } else { "   " }
+    paint(c, bg) + paint(c, color) + cell(marker + value, width)
+}
+
+fn wizardBody(ui screen, c String, left u64, width u64) String {
+    const body = wizardLines(ui, ui.form)
+    const content = if ui.stepNo == 3 { text.Copy(body) }
+    else { wrapped(body, width - left - 3) }
+    const lines = split.Lines(content)
+    const rows = ui.height - 7
+    var frame = ""
+    var skip u64 = 0
+    if ui.stepNo == 8 && u64.From(len(lines)) > rows {
+        const last = u64.From(len(lines)) - rows
+        skip = if ui.offset > last { last } else { ui.offset }
+    }
+    if ui.mode == "picker" && ui.provider >= rows { skip = ui.provider + 1 - rows }
+    for i in 0..rows {
+        frame += pos(c, i + 5)
+        if left > 0 { frame += stepRail(ui, c, i) + paint(c, baseBg) + " " }
+        const n = i + skip
+        const value = if n < u64.From(len(lines)) { text.Copy(lines[usize.From(n)]) } else { "" }
+        frame += wizardRow(ui, c, n, value, width - left)
+    }
+    frame
+}
+
+fn editBuffer(value String, width u64) String {
+    const n = text.ByteLen(value)
+    if n < width return value + "_"
+    const tail = text.Slice(value, n - width + 4, n) else { return "_" }
+    "..." + tail + "_"
+}
+
+fn wizardPanel(ui screen, c String, width u64) String {
+    const left u64 = if width >= 83 && ui.height >= 17 { 30 } else { 0 }
+    const scopeLabel = if ui.form.previous == "" { "READ ONLY" } else { "LOCAL DRAFT" }
+    var frame = brand(c) + paint(c, light) + "   TEAM SETUP   " + paint(c, aqua) +
+        "[" + scopeLabel + "]"
+    const name = stepName(ui.stepNo)
+    const heading = if ui.mode == "picker" { "MODEL PROVIDER" } else { text.Upper(name) }
+    frame += pos(c, 2) + paint(c, amber) + cell(f"  Step ${ui.stepNo + 1}/9   " + name, width)
+    frame += pos(c, 4)
+    if left > 0 { frame += bar(c, left - 1, "STEPS") + " " }
+    frame += bar(c, width - left, heading)
+    frame += wizardBody(ui, c, left, width)
+    const hint = if ui.mode == "edit" { editHint(ui) }
+    else if ui.mode == "confirm" { "Save local policy? This does not authorize a mission." }
+    else if ui.stepNo == 8 { reviewDraft(ui.form) }
+    else { "Next   " + stepName(ui.stepNo + 1) }
+    frame += pos(c, ui.height - 2) + paint(c, baseBg) + paint(c, amber) + cell("  " + hint, width)
+    if ui.mode == "edit" {
+        frame += pos(c, ui.height - 1) + paint(c, focusBg) + paint(c, light) +
+            cell("  " + editBuffer(ui.input, width - 3), width)
+    }
+    frame + pos(c, ui.height) + paint(c, panelBg) + paint(c, aqua) +
+        cell("  " + wizardHint(ui), width)
+}
+
+fn roleHelp(n u64) String {
+    match n {
+        0: "Proposes the replacement file and responds to review findings."
+        1: "Reviews the candidate against the plan and verification evidence."
+        _: "Plans the work before you authorize the assignment."
+    }
+}
+
+fn protocolLabel(n u64) String {
+    const names = ["Ollama", "OpenAI Chat", "OpenAI Responses", "Anthropic Messages",
+        "Google Gemini", "Google Vertex", "Amazon Bedrock", "Mistral", "Azure Responses"]
+    text.Copy(names[usize.From(n)])
+}

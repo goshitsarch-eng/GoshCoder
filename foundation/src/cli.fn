@@ -5,7 +5,7 @@ import std.text
 
 fn help() i32 {
     print("GoshCoder Foundation   |   Local engineering missions")
-    print("  Start     setup  step  plan  config  authorize")
+    print("  Start     wizard  setup  step  plan  config  authorize")
     print("  Control   run  step  cancel  recover  merge  archive")
     print("  Inspect   tui  overview  status [--json]  history  events")
     print("            diff  verify  review  usage  activity  transcript EVENT")

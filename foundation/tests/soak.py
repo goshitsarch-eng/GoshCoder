@@ -19,7 +19,7 @@ def soak(seconds):
             if not select.select([master],[],[],.2)[0]: continue
             data+=os.read(master,32768)
             for frame in data.split(b'\x1b[2J'):
-                if (b'GoshCoder   /   '+panel in frame and
+                if (b'FOUNDATION' in frame and panel.upper() in frame and
                     b'  '+phase+b'   |' in frame and b'q quit' in frame):
                     return
         raise RuntimeError('missing complete terminal panel '+panel.decode())
