@@ -9,7 +9,7 @@ fn safe(input String, width u64) String {
     var builder = text.NewBuilder()
     for i in 0..text.ByteLen(input) {
         if i >= width break
-        const n = text.ByteAt(input,i) else { break }
+        const n = text.ByteAt(input, i) else { break }
         const code = if n >= 32 && n < 127 { n } else { 63 }
         const ok = builder.WriteCodePoint(code) else { break }
         if !ok break
@@ -20,7 +20,7 @@ fn safe(input String, width u64) String {
 
 fn identity(role String) String {
     const config = text.Trim(read("policy/" + role))
-    if text.StartsWith(config,"@") return safe(config,100)
+    if text.StartsWith(config, "@") return safe(config, 100)
     "sandbox command"
 }
 
@@ -43,14 +43,16 @@ fn section(s state, name String) String {
         "activity": read(f"mission/input-${s.seq}") + "\n" + read("mission/feedback")
         "diff": {
             if !exists("mission/source") return "No proposal"
-            const result = execute("/usr/bin/diff",["-u","mission/original","mission/source"],3000)
+            const result = execute("/usr/bin/diff",
+                ["-u", "mission/original", "mission/source"], 3000)
             if result.code != 0 && result.code != 1 return "Diff unavailable"
             text.Copy(result.body)
         }
         "config": "Lead     " + identity("lead") + "\nCoder    " + identity("coder") +
             "\nAdvisor  " + identity("advisor") + "\nVerification    policy/verify" +
             "\nRequest cap     " + read("policy/requests") + "\nPolicy digest   " + s.policy
-        _: f"Mission     ${s.base}\nState       ${s.phase}\nEvent       ${s.seq}\n" +
+        _: f"Mission     ${s.id}\nBase        ${s.base}\n" +
+            f"State       ${s.phase}\nEvent       ${s.seq}\n" +
             f"Requests    ${s.attempts} / ${limit()}     Cost unknown\n" +
             "Target      main (local only)\nFile        " + scope() +
             "\n\n" + read("policy/objective") + "\n\n" + timeline(s)
@@ -59,33 +61,36 @@ fn section(s state, name String) String {
 
 fn inspect(name String) i32 {
     const s = replay(false) else { return 4 }
-    const body = section(s,name)
-    for line in split.Lines(body) { print(safe(line,1048576)) }
+    const body = section(s, name)
+    for line in split.Lines(body) { print(safe(line, 1048576)) }
     0
 }
 
 fn render(page u64, offset u64, width u64, height u64, esc String) void {
-    const pages = ["overview","plan","diff","verify","review","events","config","activity"]
+    const pages = ["overview", "plan", "diff", "verify", "review", "events", "config", "activity"]
     const index = usize.From(page)
     const title = text.Copy(pages[index])
     const csi = esc + "["
     var frame = csi + "H" + csi + "2J" + csi + "1;36m" +
-        safe("  GoshCoder   /   " + title,width) + csi + "0m\r\n"
+        safe("  GoshCoder   /   " + title, width) + csi + "0m\r\n"
     const snapshot = replay(false) else {
         discard io.WriteStdoutText(frame + "Journal unavailable   r refresh   q quit")
         return
     }
-    frame += safe(f"  ${snapshot.phase}   |   ${snapshot.attempts}/${limit()} requests   |   main",width) + "\r\n"
-    frame += csi + "2m" + safe("  1 Mission  2 Plan  3 Diff  4 Tests  5 Review  6 Events  7 Config  8 Activity",width) + csi + "0m\r\n\r\n"
-    const lines = split.Lines(section(snapshot,title))
+    const statusLine = f"  ${snapshot.phase}   |   ${snapshot.attempts}/${limit()} requests | main"
+    frame += safe(statusLine, width) + "\r\n"
+    const nav = "  1 Mission  2 Plan  3 Diff  4 Tests  5 Review  6 Events  7 Config  8 Activity"
+    frame += csi + "2m" + safe(nav, width) + csi + "0m\r\n\r\n"
+    const lines = split.Lines(section(snapshot, title))
     var count u64 = 0
     for line in lines {
         if count >= offset && count + 6 < height + offset {
-            frame += safe("  " + line,width) + "\r\n"
+            frame += safe("  " + line, width) + "\r\n"
         }
         count += 1
     }
-    frame += csi + "36m" + safe(f"  j/k scroll   1-8 view   r refresh   q quit   ${offset}/${count}",width) + csi + "0m"
+    const footer = f"  j/k scroll   1-8 view   r refresh   q quit   ${offset}/${count}"
+    frame += csi + "36m" + safe(footer, width) + csi + "0m"
     discard io.WriteStdoutText(frame)
 }
 
@@ -104,8 +109,8 @@ fn dashboard() i32 {
     const esc = builder.Finish() else { return 2 }
     discard io.WriteStdoutText(esc + "[?1049h" + esc + "[?25l")
     while true {
-        render(page,offset,width,height,esc)
-        const pending = spawn terminal.Read($reader,64)
+        render(page, offset, width, height, esc)
+        const pending = spawn terminal.Read($reader, 64)
         const terminal.ReadOutcome { Reader as nextReader Value } = $pending.wait()
         reader = nextReader
         const event = Value else { break }

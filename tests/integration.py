@@ -44,7 +44,7 @@ class Mission(unittest.TestCase):
         self.assertEqual(self.git('show','main:solution.txt'),'42')
         self.assertEqual(self.git('rev-parse','main^'),self.base)
         self.assertIn('requests 3/6',self.call('status'))
-        self.assertEqual(self.git('rev-parse','refs/gosh/checkpoint'),self.git('rev-parse','main'))
+        self.assertEqual(self.git('rev-parse','refs/gosh/checkpoints/'+self.call('status').split()[1]),self.git('rev-parse','main'))
         self.assertEqual((self.m/'test').stat().st_mode&0o077,0)
         self.call('run')
 
@@ -286,6 +286,34 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
         self.git('symbolic-ref','refs/heads/main','refs/heads/other')
         self.call('run',False)
         self.assertEqual(self.git('rev-parse','other'),self.base)
+
+    def test_archive(self):
+        self.start()
+        self.call('archive',False)
+        self.call('run')
+        old=self.call('status').split()[1]
+        self.call('archive')
+        self.assertTrue((self.root/'archive'/old/'events/14').is_file())
+        self.call('setup')
+        self.assertNotEqual(self.call('status').split()[1],old)
+
+    def test_import(self):
+        legacy=self.root/'old.json'
+        original='{"profiles":{"simple":{"budget":{"maxCalls":8},"auth":"do-not-export"}}}'
+        legacy.write_text(original)
+        (self.root/'policy/requests').unlink()
+        def invoke(*args):
+            return sp.run([APP,'import',legacy,'simple',*args],cwd=self.root,capture_output=True,text=True)
+        preview=invoke()
+        self.assertEqual(preview.returncode,0)
+        self.assertNotIn('do-not-export',preview.stdout)
+        self.assertFalse((self.root/'policy/requests').exists())
+        token=preview.stdout.split()[-1]
+        self.assertNotEqual(invoke('invalid').returncode,0)
+        self.assertEqual(invoke(token).returncode,0)
+        self.assertNotEqual(invoke(token).returncode,0)
+        self.assertEqual((self.root/'policy/requests').read_text(),'8\n')
+        self.assertEqual(legacy.read_text(),original)
 
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'

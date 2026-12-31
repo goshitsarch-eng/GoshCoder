@@ -1,0 +1,34 @@
+package gosh.coder
+import std.json
+import std.parse
+import std.text
+
+// Project exactly one numeric field. Never echo a legacy document or its errors.
+fn preview(path String, profile String) String {
+    const root = json.Parse(read(path)) else { return "" }
+    const profiles = property($root, "profiles")
+    const selected = property($profiles, profile)
+    const budget = property($selected, "budget")
+    const value = match property($budget, "maxCalls") {
+        Number(n): n
+        _: { return "" }
+    }
+    const calls = parse.U64(value) else { return "" }
+    if calls < 3 || calls > 100 return ""
+    f"${calls}"
+}
+
+fn migrate(args [String]) i32 {
+    if lockWorkspace() != 1 return 3
+    const calls = preview(args[1], args[2])
+    if calls == "" { print("No eligible maxCalls in profile") return 1 }
+    const token = digest("requests=" + calls)
+    if len(args) == 3 {
+        print(f"Mission request limit ${calls}. Only maxCalls will be imported.")
+        print(f"Preview token ${token}")
+        return 0
+    }
+    if token != args[3] || exists("mission") || exists("policy/requests") return 1
+    if write("policy/requests", calls + "\n") return 0
+    1
+}

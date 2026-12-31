@@ -1,5 +1,6 @@
 package gosh.coder
 import std.fs
+import std.random
 import std.split
 import std.text
 import std.parse
@@ -17,7 +18,7 @@ fn fingerprint() String {
     const root = process.WorkingDirectory() else { return "" }
     if !validCaps() return ""
     var data = digest(root + digest(read("policy/caps")))
-    for name in ["objective","file","requests","lead","coder","advisor","verify"] {
+    for name in ["objective", "file", "requests", "lead", "coder", "advisor", "verify"] {
         const content = read("policy/" + name)
         if text.Trim(content) == "" return ""
         data = digest(data + digest(content))
@@ -26,41 +27,49 @@ fn fingerprint() String {
 }
 
 fn current() String {
-    if execute("/usr/bin/git",["symbolic-ref","-q",target],5000).code != 1 return ""
-    git(["rev-parse","--verify",target])
+    if execute("/usr/bin/git", ["symbolic-ref", "-q", target], 5000).code != 1 return ""
+    git(["rev-parse", "--verify", target])
 }
 
 fn offlineTarget() bool {
-    const remotes = execute("/usr/bin/git",["remote"],5000)
+    const remotes = execute("/usr/bin/git", ["remote"], 5000)
     remotes.code == 0 && remotes.body == ""
 }
 
+fn validName(name String) bool {
+    if name == "" || text.StartsWith(name, ".") || text.StartsWith(name, "-") return false
+    for i in 0..text.ByteLen(name) {
+        const ch = text.ByteAt(name, i) else { return false }
+        const alnum = ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57
+        if !(alnum || ch == 46 || ch == 95 || ch == 45) return false
+    }
+    true
+}
+
 fn setup() bool {
-    if exists("mission") || git(["rev-parse","--is-bare-repository"]) != "true" return false
+    if exists("mission") || git(["rev-parse", "--is-bare-repository"]) != "true" return false
     if !offlineTarget() || limit() < 3 return false
     const coder = split.Fields(read("policy/coder"))
     const advisor = split.Fields(read("policy/advisor"))
-    if len(coder) == 3 && len(advisor) == 3 && text.StartsWith(coder[0],"@") &&
-        text.StartsWith(advisor[0],"@") && coder[1] == advisor[1] return false
+    if len(coder) == 3 && len(advisor) == 3 && text.StartsWith(coder[0], "@") &&
+        text.StartsWith(advisor[0], "@") && coder[1] == advisor[1] return false
     if text.Trim(read("policy/coder")) == text.Trim(read("policy/advisor")) return false
     const name = scope()
-    if name == "" || text.StartsWith(name,".") || text.StartsWith(name,"-") return false
-    for i in 0..text.ByteLen(name) {
-        const ch = text.ByteAt(name,i) else { return false }
-        if !(ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57 || ch == 46 || ch == 95 || ch == 45) return false
-    }
+    if !validName(name) return false
     const base = current()
     const policy = fingerprint()
     if base == "" || policy == "" return false
-    const entry = git(["ls-tree",text.Copy(base),"--",text.Copy(name)])
-    if !text.StartsWith(entry,"100644 blob ") return false
-    const source = execute("/usr/bin/git",["show",base + ":" + name],15000)
+    const entry = git(["ls-tree", text.Copy(base), "--", text.Copy(name)])
+    if !text.StartsWith(entry, "100644 blob ") return false
+    const source = execute("/usr/bin/git", ["show", base + ":" + name], 15000)
     if source.code != 0 return false
     fs.CreateDirectory("mission") else { return false }
     fs.CreateDirectory("mission/events") else { return false }
-    if !write("mission/original",source.body) return false
+    if !write("mission/original", source.body) return false
     var s = initial()
     s.base = text.Copy(base)
     s.policy = text.Copy(policy)
-    record(s,"setup",digest(source.body),"local-main")
+    const seed = random.FromSystem() else { return false }
+    var rng = seed
+    record(s, "setup", digest(source.body), f"local-main-${rng.Next()}")
 }

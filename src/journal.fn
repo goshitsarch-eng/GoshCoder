@@ -6,6 +6,7 @@ import std.parse
 import std.time
 
 struct state {
+    id String
     seq u64
     phase String
     base String
@@ -16,7 +17,8 @@ struct state {
 }
 
 fn initial() state {
-    state { seq = 0 phase = "empty" base = "" policy = "" attempts = 0 chain = "-" object = "-" }
+    state { id = "" seq = 0 phase = "empty" base = "" policy = ""
+        attempts = 0 chain = "-" object = "-" }
 }
 
 fn allowed(before String, after String) bool {
@@ -69,7 +71,7 @@ fn replay(history bool) Option<state> {
     const count = parse.U64(head[0]) else { return .None }
     if count < 1 || count > 10000 return .None
     if exists(f"mission/events/${count + 1}") return .None
-    const s = fold(count,history) else { return .None }
+    const s = fold(count, history) else { return .None }
     if s.chain != head[1] return .None
     .Some(s)
 }
@@ -82,9 +84,9 @@ fn reconcile() bool {
     const count = parse.U64(head[0]) else { return false }
     if count < 1 || count >= 10000 return false
     if exists(f"mission/events/${count + 2}") return false
-    const old = fold(count,false) else { return false }
+    const old = fold(count, false) else { return false }
     if old.chain != head[1] || old.policy != fingerprint() return false
-    const next = fold(count + 1,false) else { return false }
+    const next = fold(count + 1, false) else { return false }
     if !write("mission/head", f"${next.seq} ${next.chain}") return false
     print(f"Recovered event ${next.seq}  ${next.phase}")
     true
@@ -103,6 +105,7 @@ fn fold(count u64, history bool) Option<state> {
         if fields[1] == "planned" && digest(read("mission/plan")) != fields[4] return .None
         if fields[1] == "authorized" && fields[4] != s.object return .None
         if history { print(pair[0]) }
+        if i == 0 { s.id = text.Copy(pair[1]) }
         s.seq = i + 1
         s.phase = text.Copy(fields[1])
         s.base = text.Copy(fields[2])
@@ -117,6 +120,20 @@ fn fold(count u64, history bool) Option<state> {
 fn recordNext(expected String, phase String, object String, detail String) bool {
     const s = replay(false) else { return false }
     if s.phase != expected || s.policy != fingerprint() return false
-    if exists("mission/stop") return record(s,"cancelled","-","operator")
-    record(s,phase,object,detail)
+    if exists("mission/stop") return record(s, "cancelled", "-", "operator")
+    record(s, phase, object, detail)
+}
+
+fn archive() bool {
+    const s = replay(false) else { return false }
+    if s.phase != "merged" && s.phase != "cancelled" && s.phase != "blocked" &&
+        s.phase != "diverged" return false
+    if !exists("archive") {
+        fs.CreateDirectory("archive") else { return false }
+    }
+    const dest = "archive/" + s.id
+    if exists(dest) return false
+    fs.Rename("mission", dest) else { return false }
+    print(dest)
+    true
 }

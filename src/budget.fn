@@ -13,7 +13,7 @@ fn roleOf(phase String) String {
 }
 fn billingGroup(role String) String {
     const fields = split.Fields(read("policy/" + role))
-    if len(fields) > 0 && text.StartsWith(fields[0],"@") return text.Copy(fields[0])
+    if len(fields) > 0 && text.StartsWith(fields[0], "@") return text.Copy(fields[0])
     "sandbox"
 }
 fn validCaps() bool {
