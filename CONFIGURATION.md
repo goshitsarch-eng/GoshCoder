@@ -19,7 +19,7 @@ Ordinary entries run as Bash fragments under a macOS sandbox. Read the context f
 
 Replace a role entry with `@ollama MODEL PORT` for /api/chat or `@openai-local MODEL PORT` for /v1/chat/completions. Supply an explicit model and a port between 1024 and 65535. Use separate Coder and Advisor models. Names cannot establish actual model independence.
 
-The controller uses a non-streaming POST to 127.0.0.1 via system curl. Use only dedicated trusted local servers with no external forwarding or billing. Model calls send the full role context. They time out after 60 seconds. Protocol fixtures cover both response shapes. No live provider, subscription, streaming, price or capability discovery is verified. There is no automatic provider switch. Model syntax is unavailable for verification.
+The controller uses a non-streaming POST to 127.0.0.1 via system curl. Use only dedicated trusted local servers with no external forwarding or billing. Model calls send the full role context. They time out after 60 seconds. Protocol fixtures cover both response shapes. Live subscription coverage is limited to the separate synthetic test below. Streaming, pricing and capability discovery remain unverified. There is no automatic provider switch. Model syntax is unavailable for verification.
 
 ## Legacy import
 
@@ -46,3 +46,26 @@ Add policy/arbitrator with a distinct program or model. Include its calls in the
 For a single .fn assignment, policy/verify can contain `@foundation-check ABSOLUTE_COMPILER_PATH SHA256`. Use the canonical path to the native foundationc executable, with no spaces, and its lowercase SHA-256 from `shasum -a 256`. A wrapper script is unsuitable. Verify the compiler's provenance before pinning it.
 
 The engine checks the digest, then runs foundationc check against an isolated copy of the proposal under the native sandbox. This supports self-contained source without project dependencies. It does not run the proposal or test its behavior. Diagnostics enter the report and correction context. For the integration suite set FOUNDATIONC_NATIVE if your compiler is installed outside the default 1.7.10 macOS arm64 SDK and foundationc is a wrapper.
+
+## Model pins and usage
+
+To require an explicit model in every loopback reply, add policy/models before setup. Give each configured model role exactly one line containing the role, adapter and model, separated by spaces. For the opt-in test the pins are
+
+```text
+coder @openai-local gpt-6-luna
+advisor @openai-local gemini-helium-low
+```
+
+These lines restrict model selection. The role files still supply the endpoint ports. A missing pin, changed route, absent response identifier or mismatched identifier stops that dispatch. The controller never tries another provider. Without a pin file it accepts a missing model field for compatibility but still rejects an explicit mismatch. Model metadata is a server assertion, not attestation.
+
+Use `goshcoder usage` or panel 9. Request limits count reservations even after timeout. Token counts are optional reports from the server and may include cached or reasoning tokens. An unavailable count stays unknown. Per-dispatch token reports are derived data, never authorization or a currency ledger.
+
+## Subscription test
+
+The opt-in test requires an existing Codex ChatGPT sign-in and Antigravity login. It consumes account quota. Run only when authorized.
+
+```sh
+GC_LIVE_TEST=luna-helium python3 tests/live/fixture.py
+```
+
+A short-lived loopback fixture invokes Codex CLI with gpt-6-luna and Antigravity CLI with gemini-helium-low. Both use low effort. It accepts one Coder and one Advisor request, checks each against the engine's request file and sends only a fixed synthetic task, validated source and a verification result. It cannot relay arbitrary repository data. The Advisor decides whether the literal matches the task. The engine alone updates a temporary main branch. Vendor sessions can retain data under vendor settings. No API key is accepted by the fixture.

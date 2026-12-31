@@ -12,6 +12,9 @@
 | 54cce1f, e79dec3 | Paired workers, combined evidence, status JSON and transcripts |
 | 39e214a, 5bf364c | Optional arbitration and explicit rejection test |
 | d3bf2e0 | Pinned compiler gate and real diagnostic recovery |
+| ff344ac, 5e350f8, b0fbbea | Live subscription fixture, strict model matching, token usage and automatic terminal refresh |
+| 178ac2d | Offline adapter boundary tests and repeated mission soak |
+| 82fcea2, b960b63, 1f01b2a | Explicit terminal shutdown, killed-controller recovery and idle CPU and memory probes |
 
 **Current.** Partial implementation across phases 0 to 7. The verified scope is one or two local assignments with bounded revisions. [Parity](FEATURE-PARITY.md) and [verification](VERIFICATION.md) define the evidence. No release candidate.
 

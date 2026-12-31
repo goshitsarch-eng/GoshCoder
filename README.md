@@ -1,6 +1,6 @@
 # GoshCoder Foundation
 
-Terminal-only engineering controller for isolated local Git assignments. The current build handles one or two existing text files per mission. It can run sandboxed commands or query compatible loopback model servers. It has no release or production approval.
+Terminal-only engineering controller for isolated local Git assignments. The current build handles one or two existing text files per mission. It can run sandboxed commands or query compatible loopback model servers. An optional [subscription test](CONFIGURATION.md#subscription-test) exercises Codex and Antigravity on a synthetic assignment. It has no release or production approval.
 
 ## Build and try it
 
@@ -37,8 +37,8 @@ For a private install, copy the built goshcoder executable into a new directory 
 Run commands in the root of a trusted, disposable bare repository with a direct main branch, no remotes and a policy directory. Work in a fresh local clone. Do not remove remotes from an existing project. Use `tests/fixture.sh` as the layout example.
 
 - `step` advances one operation. `run` continues until a stop, authorization boundary or local integration. Authorization includes local fast-forward. To inspect a checkpoint first, use step through checkpoint, then merge.
-- `status`, `history`, `events`, `overview`, `plan`, `diff`, `verify`, `review`, `config` and `activity` inspect the record. Use `status --json` for automation and `transcript EVENT` for the corresponding input and reply. The verify command displays the last report. Only the controller runs tests. A report from a previous attempt may remain visible during revisions.
-- In `tui`, use 1 through 8 to switch panels, j/k or arrows to scroll, g to return to the top, r to refresh and q to quit. Run the controller separately. The dashboard is read-only and refreshes on input and resize.
+- `status`, `history`, `events`, `overview`, `plan`, `diff`, `verify`, `review`, `config`, `activity` and `usage` inspect the record. Use `status --json` for automation and `transcript EVENT` for the corresponding input and reply. The verify command displays the last report. Only the controller runs tests. A report from a previous attempt may remain visible during revisions.
+- In `tui`, use 1 through 9 to switch panels, j/k or arrows to scroll, g to return to the top, r to refresh and q to quit. Run the controller separately. The dashboard is read-only and refreshes on input, resize and journal changes.
 - `cancel` requests a stop at a controller boundary. The current child can run until its timeout. An already completed ref update cannot be undone by cancellation.
 - `archive` moves a terminal mission into archive/ under its ID. Checkpoint refs remain available. A new setup gets a fresh identity.
 

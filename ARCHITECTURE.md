@@ -19,3 +19,5 @@ The controller works on isolated file copies and private Git index. It never che
 The controller checks the candidate against the stored Git blob, constructs a tree from the recorded base and creates a single-parent commit. Saving and merging intent events precede the respective ref changes. A restart compares the expected object before acting again. The integration path checks the commit, parent, contents, evidence-bound subject and current main ref. The TUI has no transition callbacks.
 
 For paired assignments, a Foundation pool runs two disjoint worker calls after both reservations. The controller assembles one canonical JSON envelope. The aggregate passes through the same verification, review and integration checks as an individual file. A change to either stored component prevents staging.
+
+The terminal reader runs on a dedicated Foundation worker and delivers key and resize events to the renderer through a bounded channel. The renderer polls only the journal head every 350 ms when idle. It replays the ledger on a changed head or input. A quit key explicitly ends rendering before the worker joins and the terminal is restored.

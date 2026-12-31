@@ -8,11 +8,11 @@ The [2.4.3 source](https://github.com/goshitsarch-eng/GoshCoder/tree/v2.4.3) is 
 | Profiles and Ralph | auto_config, presets, ralph_runtime | Simplify six profiles into assignment policy. Keep finite iterations and exact restart | Partially implemented. Bounded revisions |
 | Advisor and arbitration | advisor_policy, advisor_runtime, runtime_integration_v236 | Preserve independent inputs, timeout isolation, escalation and no substitution by default | Partially implemented. Isolated review and advisory arbitration |
 | Direct models and gateways | providers, bedrock, google_auth, catalog, provider_usage | Restore Chat, Responses, Azure, Messages, Google, Vertex, Mistral and Converse separately. Pin provider and billing | Partially implemented. Two loopback protocols |
-| Installed agents | agents, agents_rpc, agents_acp, driven_agents | Preserve session and cancellation semantics behind external confinement | Partially implemented. Generic native executable |
-| Budgets and failover | failover, auto_config, provider_usage_v234 | Reserve before dispatch. Never infer free usage from missing costs | Partially implemented. Request caps |
+| Installed agents | agents, agents_rpc, agents_acp, driven_agents | Preserve session and cancellation semantics behind external confinement | Partially implemented. Generic native executable and fixed live CLI fixture |
+| Budgets and failover | failover, auto_config, provider_usage_v234 | Reserve before dispatch. Never infer free usage from missing costs | Partially implemented. Request caps, model pins and reported tokens |
 | Git | git_auto, v243_tests | Keep checkpoints and divergence guards. Separate publication authorization | Partially implemented. Local direct main only |
 | Jobs and context | background, compaction, summarizer, sessions, sessionlog | Preserve transcripts and bounded handover. Remove narrative authority | Partially implemented. Archive and transcripts |
-| Terminal and CLI | ui, line_editor, session_picker, activity, auto_ui | Preserve keyboard, scrollback and headless status from one record | Partially implemented. Eight panels and CLI |
+| Terminal and CLI | ui, line_editor, session_picker, activity, auto_ui | Preserve keyboard, scrollback and headless status from one record | Partially implemented. Nine panels and CLI |
 | Migration | config, auto_config, setup_wizard | Import allowlisted fields with preview. Drop credentials and inherited autonomy | Partially implemented. Profile maxCalls only |
 | Extensions | mcp_manager, aperture, omniroute, attachments, webaccess, export_html, resources | Reassess each tool against scope before enabling | Unsupported |
 | Desktop automation | computeruse | Exclude from terminal product | Unsupported |
