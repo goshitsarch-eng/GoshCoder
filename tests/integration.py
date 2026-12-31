@@ -374,6 +374,21 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
         self.assertIn(b'42',text)
         self.assertIn('APPROVE',self.call('activity'))
 
+    def test_arbitration(self):
+        self.start(coder='if grep -q "SECOND OPINION" "$1"; then echo 42; else echo 41; fi',
+                   verify='grep -Eq "^4[12]$" "$1"',arbitrator='echo APPROVE')
+        self.call('run')
+        log=self.call('history')
+        self.assertIn('opinion-recorded',log)
+        self.assertEqual(log.count(' verified '),2)
+        self.assertEqual(log.count(' reviewing '),2)
+        self.assertEqual(self.git('show','main:solution.txt'),'42')
+
+    def test_no_self_arbitration(self):
+        (self.root/'policy/arbitrator').write_bytes((self.root/'policy/advisor').read_bytes())
+        self.call('setup',False)
+        self.unchanged()
+
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'
     unittest.main(verbosity=2)

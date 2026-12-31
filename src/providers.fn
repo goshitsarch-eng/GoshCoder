@@ -48,6 +48,7 @@ fn instruction(role String) String {
     match role {
         "lead": "Plan this assignment. Include scope, acceptance, risks and dependencies."
         "coder" | "specialist": "Return only your complete replacement file. No markdown."
+        "arbitrator": "Assess the findings and suggest corrections. No authority to approve."
         "advisor": "Review independently. Reply APPROVE alone or give blocking findings."
         _: ""
     }

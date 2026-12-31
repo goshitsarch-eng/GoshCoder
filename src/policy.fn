@@ -18,6 +18,11 @@ fn fingerprint() String {
     const root = process.WorkingDirectory() else { return "" }
     if !validCaps() return ""
     var data = digest(root + digest(read("policy/caps")))
+    if exists("policy/arbitrator") {
+        const arbitration = arbitratorPolicy()
+        if arbitration == "" return ""
+        data = digest(data + arbitration)
+    }
     if paired() {
         const policies = pairedPolicy()
         if policies == "" return ""

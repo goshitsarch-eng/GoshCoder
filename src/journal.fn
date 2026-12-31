@@ -34,7 +34,9 @@ fn allowed(before String, after String) bool {
         "generated": after == "testing"
         "testing": after == "verified" || after == "revision"
         "verified": after == "reviewing"
-        "reviewing": after == "approved" || after == "revision"
+        "reviewing": after == "approved" || after == "revision" || after == "disputed"
+        "disputed": after == "arbitrating"
+        "arbitrating": after == "revision"
         "approved": after == "saving"
         "saving": after == "checkpoint"
         "checkpoint": after == "merging"
@@ -45,7 +47,7 @@ fn allowed(before String, after String) bool {
 
 fn reserves(phase String) bool {
     phase == "planning" || phase == "coding" ||
-        phase == "assisting" || phase == "reviewing"
+        phase == "assisting" || phase == "reviewing" || phase == "arbitrating"
 }
 
 fn exists(path String) bool {

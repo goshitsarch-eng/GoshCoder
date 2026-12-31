@@ -39,6 +39,9 @@ fn review(s state) bool {
     if !write("mission/review", result.body) return false
     if result.code != 0 || text.Trim(result.body) != "APPROVE" {
         if !write("mission/feedback", "review rejected\n" + result.body) return false
+        if result.code == 0 && exists("policy/arbitrator") {
+            return recordNext("reviewing", "disputed", dispute(source), "review-rejected")
+        }
         return recordNext("reviewing", "revision", "-", "review-rejected")
     }
     recordNext("reviewing", "approved", approval(source), "advisor")
