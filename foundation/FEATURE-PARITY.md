@@ -1,6 +1,6 @@
 # Historical parity
 
-The [2.4.3 source](https://github.com/goshitsarch-eng/GoshCoder/tree/v2.4.3) is the functional baseline. File names below refer to src. See audit/ for path hashes, public structure fields (before serde renaming), catalog layer counts including retirements and test declarations. Run python3 audit/index.py with sibling gc-references checkouts to regenerate. The index covers tracked files. Manual review sampled key paths and tests, not every line.
+The [2.4.3 source](https://github.com/goshitsarch-eng/GoshCoder/tree/v2.4.3) is the functional baseline. File names below refer to src. See audit/ for path hashes, public structure fields (before serde renaming), catalog layer counts including retirements and test declarations. Run `make audit` from foundation/ with all three Git tags present. It checks tag identities and regenerates the indexes from pinned Git objects. The index covers tracked files. Manual review sampled key paths and tests, not every line.
 
 | Area | Evidence | Decision | Foundation status |
 |---|---|---|---|

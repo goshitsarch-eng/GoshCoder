@@ -15,3 +15,8 @@ test: build
 
 reproduce:
 	sh tests/reproduce.sh
+
+.PHONY: audit
+audit:
+	python3 audit/index.py
+	git diff --exit-code -- audit/*.tsv
