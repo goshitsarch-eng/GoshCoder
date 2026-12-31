@@ -1,0 +1,10 @@
+package diagnostic.sample
+import std.text
+fn main() i32 {
+    var builder = text.NewBuilder()
+    const ok = builder.WriteCodePoint(65) else { return 2 }
+    if !ok return 2
+    const value = builder.Finish() else { return 2 }
+    print(value)
+    0
+}

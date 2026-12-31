@@ -16,6 +16,34 @@ Use Foundation 1.7.10 on macOS arm64. Run `make test` for the compiler check, fo
 
 Cases include happy path, failed verification followed by repair, rejected review, scope and policy mutation, stale combined content, process timeout, cancellation, divergent Git, concurrent control, native binary replacement, failed reservations, archive, numeric-only import, PTY interaction and local HTTP decoding. A process crash and power loss are different failure modes. Recovery tests simulate interrupted persistence by changing fixture files.
 
+## Stage 5 follow-up at 4e2136c
+
+**Release held.** Foundation 1.7.10 built both ARM64 packages. The new dashboard fits action messages at 42 columns and explains a denied second start. The checkout now includes package checks, a native CTest adapter and a regression for terminal input and restoration. Raw terminal sessions, screenshots and diagnostics stay private.
+
+| ARM64 runtime | Executable SHA-256 | Private archive SHA-256 |
+|---|---|---|
+| macOS 27.3.1 | `c6cdeedeb025e95cba5d77d05dc0894b513e0b0c54c73d0c1a96671c18f5f541` | `6ca4cc018760375a81397027dffae13c36b74126366a7200af0836037d0feef2` |
+| Debian 13 guest | `8c6a37f8bb9776fd30af5ee2715f85accbdba472a1ce45665aab1edcd8453dc6` | `6e77df689188cbfd208c261f0939ea83db8ffc8fa30f3b45593eeeb2bc60d5ca` |
+
+- `make local-acceptance` on macOS and `make linux-test` on Debian passed 10 units, platform and type probes including six compile failures, 61 mission, 24 terminal, 8 finance, 11 protocol and 4 client boundary cases each. Two Mac fixture clones raced Git maintenance. After switching to Git transport, 100 parallel fixture checks passed. All three CTest targets passed on each native build host. Each extracted package passed install, replacement and all 24 terminal tests.
+- The macOS executable and Debian package each passed 847 PTY route checks, 33 configuration cases and a save, restart, resize, integrate and reopen workflow. The Debian 120-second offline run completed 3,585 missions with 7,170 frame checks.
+- On macOS, `python3 tests/soak.py --seconds 7200` completed 17,112 offline missions and 34,224 frame checks in 7,208.882 seconds. Peak terminal RSS was 5,328 KiB. The slowest sampled event refresh took 2.964 ms. Shutdown restored the terminal and Git integrity checks passed.
+- Codex 0.180.0 with gpt-6-luna and Antigravity 1.6.7 with gemini-helium-low completed the subscription fixtures for normal integration and rejection followed by correction. Six replies reported 49,105 tokens. Both sandbox Lead steps omitted usage. Subscription cost is unknown.
+- Ghostty on the Mac produced 60 inspected captures from 42 by 12 to 183 by 54. The separate idle probe measured 5,040 KiB RSS and 1.18 ms median navigation on macOS, 2,280 KiB and 0.405 ms on Debian.
+- The Debian VTE run covered all 17 commands at three sizes on each of 45 simulated displays (nine resolutions, 100% to 200% text scale). All 2,759 screen and geometry checks passed. Every expected nonblank cell showed ink. Contact sheets and focused comparisons covered 144 Linux captures. The rest still need visual inspection.
+- The first harness started the binary before VTE finished setting terminal attributes. One of 40 launches buffered input until Enter. Starting after terminal initialization gave 100 clean launches. The compact dashboard now explains a duplicate start and shows one Escape hint on confirmation.
+- Orca 48.1 and AT-SPI 2.56.2 exposed terminal text during nine views. The speech log included dashboard and wizard output. Audio went to a null device. Spoken usability, VoiceOver, physical DPI changes, multi-monitor moves, a live endurance run and signed release acceptance remain open.
+
+### Debian allocator diagnostic
+
+Valgrind 3.24.0 found zero lost blocks and nine contexts with conditional reads of uninitialized data in Foundation's allocator during navigation. The [standalone probe](tests/probes/allocator.fn) reproduces two contexts with no application code. A separate Debian navigation run sampled 52,768 KiB RSS from 1.3 million through 2.1 million keypresses and after 20 idle seconds. The [SDK cache](https://github.com/brombin/foundation/blob/1322239f16fee566f07651af99befa6694cedd9f/runtime/src/core.c#L1776-L1809) checks a released block's marker. Keep the finding open until a corrected SDK passes both runs. No diagnostic was suppressed.
+
+```sh
+mkdir -p build
+foundationc build tests/probes/allocator.fn --backend c -o build/allocator
+valgrind --track-origins=yes --leak-check=full --error-exitcode=1 build/allocator
+```
+
 ## Stage 5 terminal audit at bb241b0
 
 The macOS ARM64 development build passed `make local-acceptance` using Foundation 1.7.10. The two clean builds and the running binary matched SHA-256 `0819171abf61c9ddf5bddaa37b5c48e7d6f65fae04a7ee91be42425c9f5c15df`. Replacement of the previous 4b93a4e binary preserved a verified mission. The SDK probes still emitted the deployment target warning recorded below.
@@ -24,7 +52,7 @@ The macOS ARM64 development build passed `make local-acceptance` using Foundatio
 - Separate PTY checks matched expected screen text on 77 routes at 11 sizes. Another 33 cases covered three-role pin persistence for nine protocols and field boundaries. The agents used disposable local data.
 - Ghostty 1.4.0 window captures covered 42 by 12, 72 by 16, 103 by 24 and 122 by 30 cells. Maximized and fullscreen launches measured 183 by 48 and 183 by 54. All used one Retina display. Screen captures and terminal logs remain local.
 - The 120-second terminal soak completed 277 offline missions and 554 frame checks. Peak terminal RSS was 5,328 KiB. The navigation probe measured a median 1.349 ms on this host.
-- Stage 5 remains incomplete. Repeat on Debian ARM64, other physical displays and scales, with assistive technology and live providers. No Foundation release package was tested.
+- At that checkpoint Stage 5 was incomplete. Repeat on Debian ARM64, other physical displays and scales, with assistive technology and live providers. No Foundation release package was tested.
 
 ## Interactive terminal at 96d0ec3
 

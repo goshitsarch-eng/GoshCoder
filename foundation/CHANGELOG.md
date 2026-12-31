@@ -6,6 +6,8 @@ GoshCoder Foundation is under development. The [terminal tour](README.md#follow-
 
 ## Changes
 
+- Fixed clipped mission messages and repeated Escape hints at minimum terminal width. Starting a second mission now points to the existing overview.
+- Added a PTY regression for single-key navigation and terminal restoration after exit.
 - Added reproducible private ARM64 archives, checksum files and installation checks on macOS and Debian 13.
 - Added an optional CMake and CTest adapter for native workers. The application and TUI still build with Foundation.
 - Changed the disposable Git fixture to transfer objects through Git to avoid copying temporary maintenance files.
