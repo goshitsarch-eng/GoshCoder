@@ -2,6 +2,8 @@
 
 **Development use only.** Use a fresh trusted bare clone, private policy files and non-sensitive test data. Restrict the whole working directory to its owner. Do not run with elevated privileges.
 
+The operator must inspect every context path before approval. Selected contents enter transcripts and may reach configured model servers. The controller checks for identical commands, model names or binary digests across relevant roles. Different identifiers cannot prove independent operators. Worktree checks are point-in-time checks. Keep other Git writers out of the disposable clone throughout a mission.
+
 ## Enforced in the tested path
 
 - The controller locks the repository directory, sets umask 077, detaches stdin, clears inherited command environments and disables Git hooks and replacement objects. No push command is exposed.

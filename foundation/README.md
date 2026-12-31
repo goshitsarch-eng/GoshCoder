@@ -4,6 +4,8 @@ Terminal-only engineering controller for isolated local Git assignments. The cur
 
 ## Build and try it
 
+From the GoshCoder checkout, run `cd foundation` first. The Rust project and historical release files remain at the repository root.
+
 Use a disposable repository with non-sensitive text. Tested on macOS arm64 with Foundation 1.7.10, Apple developer command line tools, sandbox-exec, curl, make and Python 3.11 or later. The compiler test needs the [native compiler path](CONFIGURATION.md#foundation-check). See [security limits](SECURITY-REVIEW.md) before using your own inputs.
 
 ```sh
@@ -34,12 +36,12 @@ For a private install, copy the built goshcoder executable into a new directory 
 
 ## Operate a mission
 
-Run commands in the root of a trusted, disposable bare repository with a direct main branch, no remotes and a policy directory. Work in a fresh local clone. Do not remove remotes from an existing project. Use `tests/fixture.sh` as the layout example.
+Run commands in the root of a trusted, disposable bare repository with a direct main branch, no remotes, no checkout of main and a private policy directory. Work in a fresh local clone. Do not remove remotes from an existing project. Use `tests/fixture.sh` as the layout example.
 
 - `step` advances one operation. `run` continues until a stop, authorization boundary or local integration. Authorization includes local fast-forward. To inspect a checkpoint first, use step through checkpoint, then merge.
-- `status`, `history`, `events`, `overview`, `plan`, `diff`, `verify`, `review`, `config`, `activity` and `usage` inspect the record. Use `status --json` for automation and `transcript EVENT` for the corresponding input and reply. The verify command displays the last report. Only the controller runs tests. A report from a previous attempt may remain visible during revisions.
+- `status`, `history`, `events`, `overview`, `plan`, `diff`, `verify`, `review`, `config`, `activity` and `usage` inspect the record. Use `status --json` for automation and `transcript EVENT` for the corresponding input and reply. The verify command displays the last report. Only the controller runs tests. The Tests and Review panels label retained reports that lack current evidence. In JSON, `verificationCurrent` and `approvalCurrent` check the recorded digests against the current proposal, reports and policy. Neither flag grants permission to merge.
 - In `tui`, use 1 through 9 to switch panels, j/k or arrows to scroll, g to return to the top, r to refresh and q to quit. Run the controller separately. The dashboard is read-only and refreshes on input, resize and journal changes.
-- `cancel` requests a stop at a controller boundary. The current child can run until its timeout. An already completed ref update cannot be undone by cancellation.
+- `cancel` requests a stop at a controller boundary. The current child can run until its timeout. If the branch has already moved to the checkpoint, resume to reconcile the journal. A terminal mission refuses cancellation. A divergent target causes `merge` to exit unsuccessfully.
 - `archive` moves a terminal mission into archive/ under its ID. Checkpoint refs remain available. A new setup gets a fresh identity.
 
 See [configuration and providers](CONFIGURATION.md), [recovery](VERIFICATION.md), [architecture](ARCHITECTURE.md), [compiler evidence](FOUNDATION-CAPABILITIES.md), [parity](FEATURE-PARITY.md) and [open work](ROADMAP.md).

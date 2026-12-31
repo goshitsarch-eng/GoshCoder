@@ -4,7 +4,7 @@ The [2.4.3 source](https://github.com/goshitsarch-eng/GoshCoder/tree/v2.4.3) is 
 
 | Area | Evidence | Decision | Foundation status |
 |---|---|---|---|
-| Auto, planning and scope | auto_runtime, planner_runtime, mission_scope, v243_tests | Preserve permanent parent identity and explicit revisions, remove competing phase writers | Partially implemented. Single or paired local tasks |
+| Auto, planning and scope | auto_runtime, planner_runtime, mission_scope, v243_tests | Preserve permanent parent identity and explicit revisions, remove competing phase writers | Partially implemented. Single or paired nested paths with up to 16 pinned read-only files |
 | Profiles and Ralph | auto_config, presets, ralph_runtime | Simplify six profiles into assignment policy. Keep finite iterations and exact restart | Partially implemented. Bounded revisions |
 | Advisor and arbitration | advisor_policy, advisor_runtime, runtime_integration_v236 | Preserve independent inputs, timeout isolation, escalation and no substitution by default | Partially implemented. Isolated review and advisory arbitration |
 | Direct models and gateways | providers, bedrock, google_auth, catalog, provider_usage | Restore Chat, Responses, Azure, Messages, Google, Vertex, Mistral and Converse separately. Pin provider and billing | Partially implemented. Two loopback protocols |

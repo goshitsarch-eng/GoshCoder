@@ -5,7 +5,8 @@ Create policy/ outside tracked source in a fresh bare clone. Restrict the direct
 | File | Meaning |
 |---|---|
 | objective | Requirements and acceptance criteria for the operator and Lead |
-| file | Existing root-level regular Git file, mode 100644. Lowercase ASCII letters, digits, dot, underscore or hyphen. No initial dot or hyphen |
+| file | Existing regular Git blob, mode 100644. Nested paths such as `Sources/Math/Result.fn` are allowed |
+| context | Optional list of 1–16 additional read-only paths, one per line. The quoted reference block must fit in 256 KiB |
 | requests | Mission cap from 3 through 100, including unsuccessful role dispatches |
 | caps | Optional lines such as `coder 3` or `sandbox 5`. Accepted groups include lead, coder, advisor, specialist, sandbox, @native, @ollama and @openai-local |
 | lead | Returns a plan proposal |
@@ -13,7 +14,9 @@ Create policy/ outside tracked source in a fresh bare clone. Restrict the direct
 | verify | Operator-owned check. Receives only proposed content. Exit zero means pass |
 | advisor | Receives plan, before and after text and engine evidence. Return only APPROVE on success, otherwise findings |
 
-Ordinary entries run as Bash fragments under a macOS sandbox. Read the context file using `"$1"`. Allowlisted children include cat, grep and sleep. The deadline is five seconds. Captured text and files are bounded at 1 MiB. Output beyond the bound can stop the operation. Programs must handle exact text, including newlines.
+Use relative Git paths up to 1,024 bytes and 32 components. Each component accepts up to 255 ASCII letters, digits, dots, underscores or hyphens. Leading dots or hyphens and trailing dots are reserved. References must be distinct from both assignments and each other. Review the names in `plan` before authorization. Workers, Advisor and optional Arbitrator receive the referenced base contents. The verifier receives only the candidate.
+
+Use a distinct verification command or binary. Model adapters cannot verify code. Ordinary entries run as Bash fragments under a macOS sandbox. Read the context file using `"$1"`. Allowlisted children include cat, grep and sleep. The deadline is five seconds. Captured text and files are bounded at 1 MiB. Output beyond the bound can stop the operation. Programs must handle exact text, including newlines.
 
 ## Local model adapters
 

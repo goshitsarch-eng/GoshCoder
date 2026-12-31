@@ -16,7 +16,21 @@ Use Foundation 1.7.10 on macOS arm64. Run `make test` for the compiler check, fo
 
 Cases include happy path, failed verification followed by repair, rejected review, scope and policy mutation, stale combined content, process timeout, cancellation, divergent Git, concurrent control, native binary replacement, failed reservations, archive, numeric-only import, PTY interaction and local HTTP decoding. A process crash and power loss are different failure modes. Recovery tests simulate interrupted persistence by changing fixture files.
 
-## Verified checkpoint
+## Integrated checkout at 535c39e
+
+Run from `foundation/`. Foundation 1.7.10 on macOS arm64 passed check, format, lint, 7 unit cases, the platform probe, positive compile, 6 expected compile failures, 60 integration cases (34.174 s) and 4 offline client cases. The platform probe linked with a deployment target warning (28.0 object, 27.3 link). Two isolated C-backend builds and the tested executable matched SHA-256 `af3549918cb53e530fdb66009022bb0e50e2b6efdd4068cc996e42808a46147c`. The repository Rust workflow does not run these checks.
+
+`make audit` reproduced all indexes for 191, 262 and 270 tracked files respectively. New regression tests exercise cancellation on either side of a ref update, divergence, linked worktrees, context limits, verifier identity and stale reports. No live provider requests in this run.
+
+| Local workload | Observation |
+|---|---|
+| tests/stress.py | 12 missions, 4 concurrent, 256 KiB each, 120 status checks in 1.71 s |
+| tests/measure.py | 99 failures in 1.099 s. Median status 2.92 ms initially and 5.41 ms at 202 events |
+| tests/terminal_metrics.py | 0.01 CPU s in 10 idle seconds, 4,816 KiB RSS, median navigation 0.426 ms |
+
+The final 60-second soak passed 148 missions and 296 frames in 60.164 s, with 5,024 KiB peak terminal RSS. At cab6e1a, `python3 tests/soak.py --seconds 120` passed 266 offline missions and 532 frames in 120.628 s. Peak terminal RSS was 4,960 KiB. These short local runs do not establish long-session reliability or a speedup against 2.4.3.
+
+## Earlier verified checkpoint
 
 Source and tests at b960b63, Apple Silicon, Darwin 27.3.0, Foundation 1.7.10. Commands ran locally on disposable data.
 
