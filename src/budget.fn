@@ -27,7 +27,8 @@ fn validCaps() bool {
         const amount = parse.U64(fields[1]) else { return false }
         if amount > limit() return false
         match fields[0] {
-            "lead" | "coder" | "advisor" | "@openai-local" | "@ollama" | "sandbox": { continue }
+            "lead" | "coder" | "advisor" | "@openai-local" | "@ollama": { continue }
+            "@native" | "sandbox": { continue }
             _: { return false }
         }
     }

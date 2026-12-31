@@ -315,6 +315,23 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
         self.assertEqual((self.root/'policy/requests').read_text(),'8\n')
         self.assertEqual(legacy.read_text(),original)
 
+    def test_native_agent(self):
+        source=self.root/'worker.fn'
+        shutil.copy('tests/probes/worker.fn',source)
+        sp.run(['foundationc','build','worker.fn','-o','policy/coder.bin'],
+               cwd=self.root,check=True)
+        self.start(coder='@native')
+        self.call('run')
+        self.assertEqual(self.git('show','main:solution.txt'),'42')
+
+    def test_native_swap(self):
+        binary=self.root/'policy/coder.bin'
+        shutil.copy('/bin/cat',binary)
+        self.start(coder='@native')
+        shutil.copy('/bin/echo',binary)
+        self.call('run',False)
+        self.unchanged()
+
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'
     unittest.main(verbosity=2)

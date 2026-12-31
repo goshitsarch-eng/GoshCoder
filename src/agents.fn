@@ -20,7 +20,9 @@ fn dispatch(role String, input String, seq u64) outcome {
     if !write(path, input) return failed()
     const program = read("policy/" + role)
     if program == "" return failed()
-    const result = if text.StartsWith(text.Trim(program), "@") {
+    const result = if text.Trim(program) == "@native" {
+        nativeCall(role, path)
+    } else if text.StartsWith(text.Trim(program), "@") {
         modelCall(role, program, input, seq)
     } else { execute("/usr/bin/sandbox-exec", [
                 "-D", "INPUT=" + path, "-p", confinement(),
@@ -45,7 +47,14 @@ fn plan(s state) bool {
     if result.code != 0 || text.Trim(result.body) == "" {
         return recordNext("planning", "blocked", "-", "lead-failed")
     }
-    const planText = read("policy/objective") + "\n" + result.body
+    const planText = read("policy/objective") + "\n" + result.body +
+        "\nAssignment     Replace " + scope() + " only" +
+        "\nExclusions     Other files, policy changes, remote publication" +
+        "\nDependency     " + s.base +
+        "\nVerification   policy/verify must exit zero on the exact replacement" +
+        "\nRisk           Local branch change, operator authorization required" +
+        f"\nBudget         ${limit()} total requests including retries" +
+        "\nCompletion     Independent approval, checkpoint, local main fast-forward"
     if !write("mission/plan", planText) return false
     recordNext("planning", "planned", digest(planText), "awaiting-authorization")
 }
