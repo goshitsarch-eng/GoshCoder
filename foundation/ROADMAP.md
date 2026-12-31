@@ -18,6 +18,7 @@
 | f306bdb, 7560d59 | Integrated both histories, corrected stop, unknown command and merge exit behavior |
 | cab6e1a, 50a2cb2, c2682fb | Nested scopes, pinned references, historical audit and verifier separation |
 | 535c39e | Evidence replay, checkpoint revalidation and report freshness |
+| 96d0ec3 | Interactive dashboard, command menu and local policy wizard tested on macOS ARM64 |
 
 **Current.** Partial implementation through platform testing. b5ee519 added provider formats, catalog resolution, spend reservations, live rejection recovery and Debian ARM64 isolation. 5a7830d added warnings and terminal reconciliation. The verified scope is one or two local assignments with bounded revisions. [Parity](FEATURE-PARITY.md) and [verification](VERIFICATION.md) define the evidence. No release candidate.
 

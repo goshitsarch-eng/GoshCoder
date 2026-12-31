@@ -6,6 +6,9 @@ GoshCoder Foundation is under development. The [terminal tour](README.md#follow-
 
 ## Changes
 
+- Added a native Foundation dashboard with team status, searchable commands and a nine-step local policy wizard.
+- Added confirmed mission controls, stale confirmation checks and keyboard tests in real terminals.
+
 - Added Debian ARM64 isolation, seven more local wire formats, catalog lookup and a live rejection fixture.
 - Added micro-USD reservation limits, usage warnings, operator receipts and install/resume checks.
 - Added evidence freshness labels to Tests and Review and matching booleans to `status --json`.

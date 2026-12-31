@@ -16,6 +16,14 @@ Use Foundation 1.7.10 on macOS arm64. Run `make test` for the compiler check, fo
 
 Cases include happy path, failed verification followed by repair, rejected review, scope and policy mutation, stale combined content, process timeout, cancellation, divergent Git, concurrent control, native binary replacement, failed reservations, archive, numeric-only import, PTY interaction and local HTTP decoding. A process crash and power loss are different failure modes. Recovery tests simulate interrupted persistence by changing fixture files.
 
+## Interactive terminal at 96d0ec3
+
+On macOS ARM64 with Foundation 1.7.10, `make test` passed 10 Foundation units, platform and compiler probes, 61 mission cases, 14 terminal cases, 8 financial cases, 11 protocol cases and 4 client boundary cases. The terminal suite covers resizing, command confirmation, stale state, wizard saves, cancellation and navigation during work. Some probe links warned about macOS 28.0 objects targeting 27.3.
+
+- `make reproduce` produced matching SHA-256 `6ac6ce88c101b119ba78e08f9e2d931884a34385fcf3363bc7caec4ccd50e6e0`.
+- `python3 tests/terminal_metrics.py` measured 0.01 CPU seconds over 10.01 idle seconds, 5,024 KiB RSS and 0.982 ms median navigation.
+- `python3 tests/soak.py --seconds 60` passed 150 offline missions and 300 frame checks in 60.381 seconds. Peak terminal RSS was 5,312 KiB. This run covered neither live providers nor Debian.
+
 ## Platform checkpoint at 5a7830d
 
 **Release on hold.** The local paths passed. Direct vendor credentials and billing, general external-agent confinement, a sustained live soak, Windows isolation, independent security review and release packaging remain open. No tag or release was created.

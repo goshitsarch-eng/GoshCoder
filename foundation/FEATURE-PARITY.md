@@ -12,7 +12,7 @@ The [2.4.3 source](https://github.com/goshitsarch-eng/GoshCoder/tree/v2.4.3) is 
 | Budgets and failover | failover, auto_config, provider_usage_v234 | Reserve before dispatch. Never infer free usage from missing costs | Partially implemented. Request caps, model and provider pins, micro-USD reservations, warnings and operator receipts. No automatic upstream billing or failover |
 | Git | git_auto, v243_tests | Keep checkpoints and divergence guards. Separate publication authorization | Partially implemented. Local direct main only |
 | Jobs and context | background, compaction, summarizer, sessions, sessionlog | Preserve transcripts and bounded handover. Remove narrative authority | Partially implemented. Archive and transcripts |
-| Terminal and CLI | ui, line_editor, session_picker, activity, auto_ui | Preserve keyboard, scrollback and headless status from one record | Partially implemented. Nine panels and CLI |
+| Terminal and CLI | ui, line_editor, session_picker, activity, auto_ui | Preserve keyboard, scrollback and headless status from one record | Partially implemented. Nine panels, team sidebar, local setup wizard, slash commands and CLI. No general chat editor |
 | Migration | config, auto_config, setup_wizard | Import allowlisted fields with preview. Drop credentials and inherited autonomy | Partially implemented. Profile maxCalls only |
 | Extensions | mcp_manager, aperture, omniroute, attachments, webaccess, export_html, resources | Reassess each tool against scope before enabling | Unsupported |
 | Desktop automation | computeruse | Exclude from terminal product | Unsupported |

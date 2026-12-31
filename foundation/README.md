@@ -47,9 +47,37 @@ For a private install, copy the built goshcoder executable into a new directory 
 
 On a disposable Debian 13 ARM64 host with Foundation 1.7.10, Bash, bubblewrap 0.12, unprivileged user namespaces, clang, GCC, Git, curl, shasum, Python 3 and make, run `make linux-test` as an ordinary user. This tests a private source copy and removes it. To keep a binary, copy the foundation directory into a fresh build directory, replace `target macos` with `target linux` in that copy of foundation.lock and run `make build`. The tested runtime uses Debian ARM64 library paths. Windows and other Linux targets remain unsupported.
 
+## Team setup
+
+To try the menus with scripted roles, start in the repository root after building. Use a fresh fixture so the wizard can edit its policy.
+
+```sh
+cd foundation
+app="$PWD/goshcoder"
+work=$(sh tests/fixture.sh)
+cd "$work"
+"$app" tui
+```
+
+Press `w` or `F3` for team setup, or launch `goshcoder wizard` directly. Move with Tab and Shift+Tab, or jump to a step with 1 through 9.
+
+![Nine-step team setup with the Coder selected](../docs/screenshots/foundation-wizard.png)
+
+1. Leave the three sandbox commands in place for the offline example. To use a trusted local server, press Enter on a role, select a protocol with the arrow keys and enter a model and port such as `worker 11434`. Ctrl+U clears a field. The picker lists loopback protocols. It does not sign in to vendors.
+2. Check the target file and objective on step 4 and the request limit on step 5. Git stays local and automatic fallback stays off. Keep the existing verifier on step 7 or supply expected text for a literal comparison that ignores final newlines.
+3. On step 9, scroll with j/k. Press Enter and then Ctrl+S to save and exit. Esc discards a draft from the step list. The wizard keeps the previous policy in a sibling `gosh-draft-*.previous` directory. Active missions and advanced policies open read-only.
+
+![Local provider picker with nine protocol options](../docs/screenshots/foundation-picker.png)
+
+Saving a policy grants no mission permission. Reopen `"$app" tui` and type `/` to search commands. Use arrows and Enter to choose one. The menu's `/setup` opens the wizard. The CLI's `goshcoder setup` initializes a mission, just like `/start`.
+
+![Command menu with inspection views and mission controls](../docs/screenshots/foundation-menu.png)
+
+For the offline example, choose `/start`, then `/step`. Inspect `/plan` before choosing `/authorize`, which includes local integration. Choose `/run` to continue. Confirm each action separately with Ctrl+Y or dismiss it with Esc. You can inspect views while work runs. Use `/cancel` to request a stop at the next controller boundary.
+
 ## Follow a mission
 
-These screenshots show a separate offline exercise captured from [build be548aa](https://github.com/goshitsarch-eng/GoshCoder/tree/be548aa/foundation) on macOS ARM64. The scripted Coder had to return the sum of 17 and 25 in `example.fn`. The engine ran the real Foundation compiler.
+These screenshots show a separate offline exercise captured from [build 96d0ec3](https://github.com/goshitsarch-eng/GoshCoder/tree/96d0ec3/foundation) on macOS ARM64. The scripted Coder had to return the sum of 17 and 25 in `example.fn`. The engine ran the real Foundation compiler.
 
 **1. Check the plan.** The Home panel shows the target, base commit and remaining authorization step. Press `2` for the Plan panel shown above. This mission allowed six requests, including retries.
 
@@ -69,7 +97,7 @@ Run commands in the root of a trusted, disposable bare repository with a direct 
 
 - `step` advances one operation. `run` continues until a stop, authorization boundary or local integration. Authorization includes local fast-forward. To inspect a checkpoint first, use step through checkpoint, then merge.
 - `status`, `history`, `events`, `overview`, `plan`, `diff`, `verify`, `review`, `config`, `activity` and `usage` inspect the record. Use `status --json` for automation and `transcript EVENT` for the corresponding input and reply. The verify command displays the last report. Only the controller runs tests. The Tests and Review panels label retained reports that lack current evidence. In JSON, `verificationCurrent` and `approvalCurrent` check the recorded digests against the current proposal, reports and policy. Neither flag grants permission to merge.
-- In `tui`, use 1 through 9 to switch panels, j/k or arrows to scroll, g to return to the top, r to refresh and q to quit. Run the controller separately. The dashboard is read-only and refreshes on input, resize and journal changes.
+- In `tui`, use 1 through 9 to switch panels, j/k or arrows to scroll, g to return to the top, r to refresh and q to quit. Press `?` for help and `b` to toggle the team sidebar on wide terminals. The dashboard refreshes on input, resize and journal changes.
 - `usage` shows financial reservations when configured. Use [financial reconciliation](CONFIGURATION.md#financial-reservations) before archival.
 - `cancel` requests a stop at a controller boundary. The current child can run until its timeout. If the branch has already moved to the checkpoint, resume to reconcile the journal. A terminal mission refuses cancellation. A divergent target causes `merge` to exit unsuccessfully.
 - `archive` moves a terminal mission into archive/ under its ID. Checkpoint refs remain available. A new setup gets a fresh identity.

@@ -5,7 +5,7 @@ GoshCoder coordinates a coding team in your terminal. The Engineering Lead plans
 | Choose a version | Where to start |
 | --- | --- |
 | **GoshCoder 3.0.2** · Released Rust application for Linux, macOS and Windows | [Install](#installation) · [Quick start](#quick-start) · [User guide](docs/guide.md) |
-| **GoshCoder Foundation** · Development build tested on macOS and Debian ARM64 | [Build and try it](foundation/README.md#build-and-try-it) · [Terminal tour](foundation/README.md#follow-a-mission) · [Security limits](foundation/SECURITY-REVIEW.md) |
+| **GoshCoder Foundation** · Development build tested on macOS and Debian ARM64 | [Build and try it](foundation/README.md#build-and-try-it) · [Team setup](foundation/README.md#team-setup) · [Terminal tour](foundation/README.md#follow-a-mission) · [Security limits](foundation/SECURITY-REVIEW.md) |
 
 ## GoshCoder Foundation
 
