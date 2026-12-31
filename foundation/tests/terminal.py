@@ -56,6 +56,24 @@ class Terminal(unittest.TestCase):
         self.see(b'\x1b[?1049l',b'q')
         self.assertEqual(self.proc.wait(timeout=4),0)
 
+    def test_single_key_mode_and_restore(self):
+        self.cli('setup')
+        self.cli('step')
+        original = termios.tcgetattr(self.slave)
+        flags = termios.ECHO | termios.ICANON | termios.ISIG
+        self.assertEqual(original[3] & flags, flags)
+        for cmd, initial, key, destination in (
+            ('tui', b'OVERVIEW', b'2', b'PLAN'),
+            ('wizard', b'Step 1/9', b'9', b'REVIEW AND SAVE'),
+        ):
+            with self.subTest(cmd=cmd):
+                self.start(cmd)
+                self.see(initial)
+                self.assertEqual(termios.tcgetattr(self.slave)[3] & flags, 0)
+                self.see(destination, key)
+                self.quit()
+                self.assertEqual(termios.tcgetattr(self.slave), original)
+
     def test_narrow_summary(self):
         self.resize(16,72)
         self.start('wizard')
