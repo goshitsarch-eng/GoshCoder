@@ -1,9 +1,16 @@
-.PHONY: build test
-build:
+.PHONY: build check test reproduce
+check:
 	foundationc check .
-	foundation build . --native native.c -o goshcoder
+	foundationc format --check .
+	foundationc lint .
+
+build: check
+	foundationc build . --backend c --native native.c -o goshcoder
 
 test: build
-	foundation test . --native native.c
+	foundation test . --backend c --native native.c
 	sh tests/probes/check.sh
 	python3 tests/integration.py
+
+reproduce:
+	sh tests/reproduce.sh
