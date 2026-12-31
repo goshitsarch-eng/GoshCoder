@@ -3,6 +3,7 @@ import std.text
 import std.split
 import std.io
 import std.terminal
+import foundation.worker
 
 // Keep terminal control sequences in the renderer. File contents are untrusted.
 fn safe(input String, width u64) String {
@@ -70,7 +71,8 @@ fn inspect(name String) i32 {
 }
 
 fn render(page u64, offset u64, width u64, height u64, esc String) void {
-    const pages = ["overview", "plan", "diff", "verify", "review", "events", "config", "activity"]
+    const pages = ["overview", "plan", "diff", "verify", "review", "events",
+        "config", "activity", "usage"]
     const index = usize.From(page)
     const title = text.Copy(pages[index])
     const csi = esc + "["
@@ -82,7 +84,7 @@ fn render(page u64, offset u64, width u64, height u64, esc String) void {
     }
     const statusLine = f"  ${snapshot.phase}   |   ${snapshot.attempts}/${limit()} requests | main"
     frame += safe(statusLine, width) + "\r\n"
-    const nav = "  1 Mission  2 Plan  3 Diff  4 Tests  5 Review  6 Events  7 Config  8 Activity"
+    const nav = "  1 Home  2 Plan  3 Diff  4 Tests  5 Review  6 Log  7 Config  8 Chat  9 Usage"
     frame += csi + "2m" + safe(nav, width) + csi + "0m\r\n\r\n"
     const lines = split.Lines(section(snapshot, title))
     var count u64 = 0
@@ -94,57 +96,97 @@ fn render(page u64, offset u64, width u64, height u64, esc String) void {
         }
         count += 1
     }
-    const footer = f"  j/k scroll   1-8 view   r refresh   q quit   ${offset}/${count}"
+    const footer = f"  j/k scroll   1-9 view   r refresh   q quit   ${offset}/${count}"
     frame += csi + "36m" + safe(footer, width) + csi + "0m"
     discard io.WriteStdoutText(frame)
+}
+
+
+struct keyEvent {
+    key u64
+    width u64
+    height u64
+}
+
+task readKeys($input own terminal.Reader, $out Sender<keyEvent>) void {
+    var reader = input
+    while true {
+        const pending = spawn terminal.Read($reader, 64)
+        const result = $pending.wait()
+        const terminal.ReadOutcome { Reader as nextReader Value } = result
+        reader = nextReader
+        const event = Value else { return }
+        const change = match event {
+            EOF: { return }
+            Resize(size): keyEvent {
+                key = 0 width = u64.From(size.Columns) height = u64.From(size.Rows)
+            }
+            Data(keys): {
+                const n = keys.Len() else { return }
+                if n == 0 continue
+                const key = keys.At(n - 1) else { return }
+                if key == 113 || key == 3 || key == 4 return
+                keyEvent { key = u64.From(key) width = 0 height = 0 }
+            }
+        }
+        const delivered = out.send(change)
+        delivered else { return }
+    }
+}
+
+task display($keys Receiver<keyEvent>, size terminal.Size, $esc String) void {
+    var inbox = keys
+    var width = u64.From(size.Columns)
+    var height = u64.From(size.Rows)
+    var page u64 = 0
+    var offset u64 = 0
+    var last = ""
+    var dirty = true
+    while true {
+        const head = read("mission/head")
+        if dirty || last != head {
+            last = text.Copy(head)
+            render(page, offset, width, height, esc)
+            dirty = false
+        }
+        select {
+            const event = inbox.receive(): {
+                dirty = true
+                const key = event.key
+                if key == 0 { width = event.width height = event.height }
+                if key >= 49 && key <= 57 { page = key - 49 offset = 0 }
+                if key == 106 || key == 66 { offset += 1 }
+                if (key == 107 || key == 65) && offset > 0 { offset -= 1 }
+                if key == 103 { offset = 0 }
+            }
+            timeout 350.milliseconds: { continue }
+            else error: {
+                discard error
+                return
+            }
+        }
+    }
 }
 
 fn dashboard() i32 {
     const opened = terminal.Open() else { return 2 }
     const terminal.Terminal { Size Reader Controller } = opened
-    var reader = Reader
     var controller = Controller
-    var width = u64.From(Size.Columns)
-    var height = u64.From(Size.Rows)
-    var page u64 = 0
-    var offset u64 = 0
     var builder = text.NewBuilder()
     const ok = builder.WriteCodePoint(27) else { return 2 }
     discard ok
     const esc = builder.Finish() else { return 2 }
     discard io.WriteStdoutText(esc + "[?1049h" + esc + "[?25l")
-    while true {
-        render(page, offset, width, height, esc)
-        const pending = spawn terminal.Read($reader, 64)
-        const terminal.ReadOutcome { Reader as nextReader Value } = $pending.wait()
-        reader = nextReader
-        const event = Value else { break }
-        const keys = match event {
-            EOF: { break }
-            Resize(size): {
-                width = u64.From(size.Columns)
-                height = u64.From(size.Rows)
-                continue
-            }
-            Data(data): data
-        }
-        const n = keys.Len() else { break }
-        if n == 0 continue
-        const key = keys.At(n - 1) else { break }
-        if key == 113 || key == 3 || key == 4 break
-        if key >= 49 && key <= 56 {
-            page = u64.From(key) - 49
-            offset = 0
-        }
-        if key == 106 || key == 66 { offset += 1 }
-        if (key == 107 || key == 65) && offset > 0 { offset -= 1 }
-        if key == 103 { offset = 0 }
-    }
+    const Channel { sender receiver } = channel<keyEvent>(32)
+    const pool = worker.NewPool(1)
+    pool.Start(spawn readKeys($Reader, $sender))
+    const watch = spawn display($receiver, Size, text.Copy(esc))
+    $watch.wait()
+    pool.Shutdown()
     discard io.WriteStdoutText(esc + "[?25h" + esc + "[?1049l")
     discard controller.Close()
     0
 }
-
 fn specialistLabel() String {
     if paired() return "\nSpecialist  " + identity("specialist")
     ""

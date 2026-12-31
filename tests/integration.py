@@ -230,6 +230,10 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
         with sp.Popen([APP,'tui'],cwd=self.root,stdin=slave,stdout=slave,stderr=slave) as child:
             try:
                 frame(b'authorized')
+                self.call('step')
+                frame(b'generated')  # No keystroke. Another process published a new event.
+                os.write(master,b'9')
+                frame(b'Missing reports 2')
                 os.write(master,b'2')
                 frame(b'assignment=solution.txt')
                 resize(18,72)
