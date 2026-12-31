@@ -11,6 +11,7 @@
 | 1acfe33, b8c3b4e | Build comparison and pinned native executable adapter |
 | 54cce1f, e79dec3 | Paired workers, combined evidence, status JSON and transcripts |
 | 39e214a, 5bf364c | Optional arbitration and explicit rejection test |
+| d3bf2e0 | Pinned compiler gate and real diagnostic recovery |
 
 **Current.** Partial implementation across phases 0 to 7. The verified scope is one or two local assignments with bounded revisions. [Parity](FEATURE-PARITY.md) and [verification](VERIFICATION.md) define the evidence. No release candidate.
 

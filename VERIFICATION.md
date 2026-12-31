@@ -18,16 +18,18 @@ Cases include happy path, failed verification followed by repair, rejected revie
 
 ## Verified checkpoint
 
-Source and tests at 5bf364c, Apple Silicon, Darwin 27.3.0, Foundation 1.7.10. Commands ran locally on disposable data.
+Source and tests at d3bf2e0, Apple Silicon, Darwin 27.3.0, Foundation 1.7.10. Commands ran locally on disposable data.
 
 | Check | Observed result |
 |---|---|
-| make test | check, format and lint passed. 4 Foundation unit tests, 1 platform run, 1 positive compile, 6 expected compile failures and 37 Python integration cases passed. Integration run took 28.231 s |
-| make reproduce | Both clean builds and the working binary had SHA-256 `5d825c19d9c419f64df8e887dd2baac1ac9c16977622c15234b907f7e1344c9b` |
-| python3 tests/stress.py | 12 missions at concurrency 4, 256 KiB proposals, 120 status reads, 3.47 s. Peak child RSS 8,863,744 bytes |
-| python3 tests/measure.py | 99 worker failures after one Lead call exhausted 100 requests in 3.029 s. 202 events. Median status launch over 20 samples rose from 8.11 ms to 13.00 ms. Peak child RSS 7,110,656 bytes |
-| python3 tests/compare.py PATH_TO_243 | Alternating 30 warm version launches per binary. Rust 2.4.3 median 10.192 ms, 30,269,392 bytes. Foundation median 9.448 ms, 564,728 bytes |
+| make test | check, format and lint passed. 4 Foundation unit tests, 1 platform run, 1 positive compile, 6 expected compile failures and 38 Python integration cases passed. Integration run took 36.310 s |
+| make reproduce | Both clean builds and the working binary had SHA-256 `c2cd116a645371bd8d83d170936d01d5533b0310e32613b124ba5a7f6c8c91e8` |
+| python3 tests/stress.py | 12 missions at concurrency 4, 256 KiB proposals, 120 status reads, 2.09 s. Peak child RSS 8,372,224 bytes |
+| python3 tests/measure.py | 99 worker failures after one Lead call exhausted 100 requests in 1.062 s. 202 events. Median status launch over 20 samples rose from 3.72 ms to 5.13 ms. Peak child RSS 7,176,192 bytes |
+| python3 tests/compare.py PATH_TO_243 | Alternating 30 warm version launches per binary. Rust 2.4.3 median 3.816 ms, 30,269,392 bytes. Foundation median 3.461 ms, 582,984 bytes |
 
 The comparison uses just --version. The two binaries implement different feature sets. Child RSS is a high-water mark across fixture processes. Neither measure establishes model overhead or end-to-end speed. No live model, sustained multi-hour soak, power-loss test, upgrade, signing, GoshCI package or second platform has passed acceptance.
 
 The first arbitration test used an error exit for a finding. It reached the request cap. The corrected fixture returns explicit findings with exit zero. The test now requires two verification passes and two review dispatches despite an APPROVE response from the Arbitrator.
+
+A private copy installed with mode 0755 in a fresh directory completed the fixture. The JSON view reported merged at event 14, Git returned 42 from main:solution.txt and git fsck succeeded. A separate integration test used a pinned Foundation compiler to reject and then check real source.

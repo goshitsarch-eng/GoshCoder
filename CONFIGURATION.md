@@ -40,3 +40,9 @@ For paired work the original and proposal are JSON objects keyed by filename. Ea
 ## Optional arbitration
 
 Add policy/arbitrator with a distinct program or model. Include its calls in the mission request limit. An optional `arbitrator N` line in policy/caps bounds second opinions. When the Advisor exits successfully with findings instead of APPROVE, the controller passes the original, proposal, evidence and findings to the Arbitrator. Its answer is feedback for the next implementation. The Arbitrator has no approval transition. An Advisor process error returns directly to revision.
+
+## Foundation check
+
+For a single .fn assignment, policy/verify can contain `@foundation-check ABSOLUTE_COMPILER_PATH SHA256`. Use the canonical path to the native foundationc executable, with no spaces, and its lowercase SHA-256 from `shasum -a 256`. A wrapper script is unsuitable. Verify the compiler's provenance before pinning it.
+
+The engine checks the digest, then runs foundationc check against an isolated copy of the proposal under the native sandbox. This supports self-contained source without project dependencies. It does not run the proposal or test its behavior. Diagnostics enter the report and correction context. For the integration suite set FOUNDATIONC_NATIVE if your compiler is installed outside the default 1.7.10 macOS arm64 SDK and foundationc is a wrapper.

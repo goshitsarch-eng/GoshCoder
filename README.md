@@ -4,7 +4,7 @@ Terminal-only engineering controller for isolated local Git assignments. The cur
 
 ## Build and try it
 
-Use a disposable repository with non-sensitive text. Tested on macOS arm64 with Foundation 1.7.10, Apple developer command line tools, sandbox-exec, curl, make and Python 3. See [security limits](SECURITY-REVIEW.md) before using your own inputs.
+Use a disposable repository with non-sensitive text. Tested on macOS arm64 with Foundation 1.7.10, Apple developer command line tools, sandbox-exec, curl, make and Python 3.11 or later. The compiler test needs the [native compiler path](CONFIGURATION.md#foundation-check). See [security limits](SECURITY-REVIEW.md) before using your own inputs.
 
 ```sh
 make test

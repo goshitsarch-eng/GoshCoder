@@ -21,3 +21,5 @@
 | Portability | The profiles depend on macOS sandbox-exec. No equivalent Linux or Windows isolation was tested. |
 
 Treat a stale policy, invalid journal or divergent branch as an operator incident. Preserve the directory. Never edit hashes, reset the target or delete records to resume.
+
+The compiler adapter trusts a locally installed native compiler after checking its configured digest. Protect that installation from replacement. The engine supplies the check-only command, disables candidate execution and does not grant access to other project files. The compiler can still consume resources or echo source in diagnostics.
