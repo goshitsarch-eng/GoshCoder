@@ -50,8 +50,12 @@ fn control(cmd String) i32 {
 
 fn main(args [String]) i32 {
     if len(args) != 1 {
-        print("goshcoder setup | step | authorize | run | merge | cancel | status | history")
+        print("goshcoder setup | step | authorize | run | merge | cancel | status | history | tui")
         return 2
+    }
+    if args[0] == "tui" return dashboard()
+    for panel in ["overview","plan","diff","verify","review","events","config","activity"] {
+        if args[0] == panel return inspect(panel)
     }
     if args[0] == "cancel" {
         if exists("mission/head") && write("mission/stop","stop") return 0

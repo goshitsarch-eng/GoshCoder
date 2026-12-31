@@ -1,0 +1,136 @@
+package gosh.coder
+import std.text
+import std.split
+import std.io
+import std.terminal
+
+// Keep terminal control sequences in the renderer. File contents are untrusted.
+fn safe(input String, width u64) String {
+    var builder = text.NewBuilder()
+    for i in 0..text.ByteLen(input) {
+        if i >= width break
+        const n = text.ByteAt(input,i) else { break }
+        const code = if n >= 32 && n < 127 { n } else { 63 }
+        const ok = builder.WriteCodePoint(code) else { break }
+        if !ok break
+    }
+    const value = builder.Finish() else { return "" }
+    value
+}
+
+fn identity(role String) String {
+    const config = text.Trim(read("policy/" + role))
+    if text.StartsWith(config,"@") return safe(config,100)
+    "sandbox command"
+}
+
+fn timeline(s state) String {
+    var body = ""
+    for i in 1..s.seq + 1 {
+        const row = split.Fields(read(f"mission/events/${i}"))
+        if len(row) < 7 return "Incomplete journal"
+        body += f"${i}   ${row[1]}   ${row[6]}   ${row[5]}\n"
+    }
+    body
+}
+
+fn section(s state, name String) String {
+    match name {
+        "plan": read("mission/plan")
+        "verify": read("mission/test")
+        "review": read("mission/review")
+        "events": timeline(s)
+        "activity": read(f"mission/input-${s.seq}") + "\n" + read("mission/feedback")
+        "diff": {
+            if !exists("mission/source") return "No proposal"
+            const result = execute("/usr/bin/diff",["-u","mission/original","mission/source"],3000)
+            if result.code != 0 && result.code != 1 return "Diff unavailable"
+            text.Copy(result.body)
+        }
+        "config": "Lead     " + identity("lead") + "\nCoder    " + identity("coder") +
+            "\nAdvisor  " + identity("advisor") + "\nVerification    policy/verify" +
+            "\nRequest cap     " + read("policy/requests") + "\nPolicy digest   " + s.policy
+        _: f"Mission     ${s.base}\nState       ${s.phase}\nEvent       ${s.seq}\n" +
+            f"Requests    ${s.attempts} / ${limit()}     Cost unknown\n" +
+            "Target      main (local only)\nFile        " + scope() +
+            "\n\n" + read("policy/objective") + "\n\n" + timeline(s)
+    }
+}
+
+fn inspect(name String) i32 {
+    const s = replay(false) else { return 4 }
+    const body = section(s,name)
+    for line in split.Lines(body) { print(safe(line,1048576)) }
+    0
+}
+
+fn render(page u64, offset u64, width u64, height u64, esc String) void {
+    const pages = ["overview","plan","diff","verify","review","events","config","activity"]
+    const index = usize.From(page)
+    const title = text.Copy(pages[index])
+    const csi = esc + "["
+    var frame = csi + "H" + csi + "2J" + csi + "1;36m" +
+        safe("  GoshCoder   /   " + title,width) + csi + "0m\r\n"
+    const snapshot = replay(false) else {
+        discard io.WriteStdoutText(frame + "Journal unavailable   r refresh   q quit")
+        return
+    }
+    frame += safe(f"  ${snapshot.phase}   |   ${snapshot.attempts}/${limit()} requests   |   main",width) + "\r\n"
+    frame += csi + "2m" + safe("  1 Mission  2 Plan  3 Diff  4 Tests  5 Review  6 Events  7 Config  8 Activity",width) + csi + "0m\r\n\r\n"
+    const lines = split.Lines(section(snapshot,title))
+    var count u64 = 0
+    for line in lines {
+        if count >= offset && count + 6 < height + offset {
+            frame += safe("  " + line,width) + "\r\n"
+        }
+        count += 1
+    }
+    frame += csi + "36m" + safe(f"  j/k scroll   1-8 view   r refresh   q quit   ${offset}/${count}",width) + csi + "0m"
+    discard io.WriteStdoutText(frame)
+}
+
+fn dashboard() i32 {
+    const opened = terminal.Open() else { return 2 }
+    const terminal.Terminal { Size Reader Controller } = opened
+    var reader = Reader
+    var controller = Controller
+    var width = u64.From(Size.Columns)
+    var height = u64.From(Size.Rows)
+    var page u64 = 0
+    var offset u64 = 0
+    var builder = text.NewBuilder()
+    const ok = builder.WriteCodePoint(27) else { return 2 }
+    discard ok
+    const esc = builder.Finish() else { return 2 }
+    discard io.WriteStdoutText(esc + "[?1049h" + esc + "[?25l")
+    while true {
+        render(page,offset,width,height,esc)
+        const pending = spawn terminal.Read($reader,64)
+        const terminal.ReadOutcome { Reader as nextReader Value } = $pending.wait()
+        reader = nextReader
+        const event = Value else { break }
+        const keys = match event {
+            EOF: { break }
+            Resize(size): {
+                width = u64.From(size.Columns)
+                height = u64.From(size.Rows)
+                continue
+            }
+            Data(data): data
+        }
+        const n = keys.Len() else { break }
+        if n == 0 continue
+        const key = keys.At(n - 1) else { break }
+        if key == 113 || key == 3 || key == 4 break
+        if key >= 49 && key <= 56 {
+            page = u64.From(key) - 49
+            offset = 0
+        }
+        if key == 106 || key == 66 { offset += 1 }
+        if (key == 107 || key == 65) && offset > 0 { offset -= 1 }
+        if key == 103 { offset = 0 }
+    }
+    discard io.WriteStdoutText(esc + "[?25h" + esc + "[?1049l")
+    discard controller.Close()
+    0
+}

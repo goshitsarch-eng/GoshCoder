@@ -211,6 +211,41 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
         self.assertIn('merged',self.call('status'))
         self.assertEqual(self.git('rev-parse','main^'),self.base)
 
+    def test_terminal(self):
+        import fcntl,pty,select,struct,termios
+        self.start()
+        master,slave=pty.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        def resize(rows,cols):
+            fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH",rows,cols,0,0))
+        def frame(fragment):
+            result=b''
+            deadline=time.monotonic()+3
+            while time.monotonic()<deadline and fragment not in result:
+                if select.select([master],[],[],.1)[0]:
+                    result+=os.read(master,8192)
+            self.assertIn(fragment,result)
+        resize(24,100)
+        with sp.Popen([APP,'tui'],cwd=self.root,stdin=slave,stdout=slave,stderr=slave) as child:
+            try:
+                frame(b'authorized')
+                os.write(master,b'2')
+                frame(b'assignment=solution.txt')
+                resize(18,72)
+                os.write(master,b'j')
+                frame(b'1/')
+                os.write(master,b'6')
+                frame(b'operator-local-main')
+                os.write(master,b'q')
+                self.assertEqual(child.wait(timeout=4),0)
+            finally:
+                if child.poll() is None: child.kill()
+
+    def test_untrusted_terminal_escape(self):
+        self.start(lead="printf '\\033[2Jexample'")
+        self.assertNotIn('\x1b',self.call('plan'))
+
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'
     unittest.main(verbosity=2)
