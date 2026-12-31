@@ -1,0 +1,42 @@
+# Local policy and providers
+
+Create policy/ outside tracked source in a fresh bare clone. Restrict the directory to its owner. Start from tests/policy. Use only non-sensitive fixtures. Setup pins the working directory and policy contents. A change requires a fresh assignment.
+
+| File | Meaning |
+|---|---|
+| objective | Requirements and acceptance criteria for the operator and Lead |
+| file | Existing root-level regular Git file, mode 100644. Lowercase ASCII letters, digits, dot, underscore or hyphen. No initial dot or hyphen |
+| requests | Mission cap from 3 through 100, including unsuccessful role dispatches |
+| caps | Optional lines such as `coder 3` or `sandbox 5`. Accepted groups include lead, coder, advisor, specialist, sandbox, @native, @ollama and @openai-local |
+| lead | Returns a plan proposal |
+| coder | Returns the full replacement file on stdout |
+| verify | Operator-owned check. Receives only proposed content. Exit zero means pass |
+| advisor | Receives plan, before and after text and engine evidence. Return only APPROVE on success, otherwise findings |
+
+Ordinary entries run as Bash fragments under a macOS sandbox. Read the context file using `"$1"`. Allowlisted children include cat, grep and sleep. The deadline is five seconds. Captured text and files are bounded at 1 MiB. Output beyond the bound can stop the operation. Programs must handle exact text, including newlines.
+
+## Local model adapters
+
+Replace a role entry with `@ollama MODEL PORT` for /api/chat or `@openai-local MODEL PORT` for /v1/chat/completions. Supply an explicit model and a port between 1024 and 65535. Use separate Coder and Advisor models. Names cannot establish actual model independence.
+
+The controller uses a non-streaming POST to 127.0.0.1 via system curl. Use only dedicated trusted local servers with no external forwarding or billing. Model calls send the full role context. They time out after 60 seconds. Protocol fixtures cover both response shapes. No live provider, subscription, streaming, price or capability discovery is verified. There is no automatic provider switch. Model syntax is unavailable for verification.
+
+## Legacy import
+
+Before setup, leave policy/requests absent. Run `goshcoder import /path/to/auto.json simple`. It reads profiles.simple.budget.maxCalls and prints an import token. Repeat with the token as the last argument to create the request limit. A changed limit needs a fresh preview. Existing limits and historical files are preserved. No other fields, including credentials, authorization and billing settings, are imported.
+
+## Native subprocesses
+
+Set a role file to `@native` and place its executable next to it, for example policy/coder.bin. Use an owner-controlled, non-symlink binary up to 32 MiB. The policy digest includes its SHA-256. The binary receives an absolute UTF-8 input filename as its sole argument. It returns UTF-8 stdout and an exit status within five seconds. It has no shell, process creation, network, project write access or home access under the native sandbox. The same interface supports an operator-provided verifier. See tests/probes/worker.fn for the contract.
+
+Installed subscription CLIs that require account state or network access cannot use this isolated adapter directly. Do not weaken the sandbox to run them.
+
+## Two assignments
+
+Add policy/second-file with another permitted filename and policy/specialist with a second worker command or adapter. Each worker receives the plan, source, prior proposal, feedback and its own assigned filename. Both calls are reserved before the pair starts. Allow at least four total requests.
+
+For paired work the original and proposal are JSON objects keyed by filename. Each worker returns just its own file contents. The controller builds the envelope, passes it to the verifier, and independently presents before and after envelopes to the Advisor. Write the verifier for this format. Both files enter one commit or neither does. A rejected pair reruns together.
+
+## Optional arbitration
+
+Add policy/arbitrator with a distinct program or model. Include its calls in the mission request limit. An optional `arbitrator N` line in policy/caps bounds second opinions. When the Advisor exits successfully with findings instead of APPROVE, the controller passes the original, proposal, evidence and findings to the Arbitrator. Its answer is feedback for the next implementation. The Arbitrator has no approval transition. An Advisor process error returns directly to revision.

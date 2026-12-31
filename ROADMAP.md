@@ -1,0 +1,19 @@
+# Engineering record
+
+| Checkpoint | Evidence |
+|---|---|
+| 089faa7 | Historical file, test, structure and catalog indexes |
+| 2c561f6 | Compiler and platform probes |
+| 81a6b2c | Local mission setup and checked replay |
+| 8fb67e0, c008839 | Offline roles, verification, local integration and negative tests |
+| 6581a06, 736adc4 | Loopback protocol adapters and terminal dashboard |
+| 6f43cb9, 62c2c55 | Recovery, caps, archival, package visibility and limited import |
+| 1acfe33, b8c3b4e | Build comparison and pinned native executable adapter |
+| 54cce1f, e79dec3 | Paired workers, combined evidence, status JSON and transcripts |
+| 39e214a, 5bf364c | Optional arbitration and explicit rejection test |
+
+**Current.** Partial implementation across phases 0 to 7. The verified scope is one or two local assignments with bounded revisions. [Parity](FEATURE-PARITY.md) and [verification](VERIFICATION.md) define the evidence. No release candidate.
+
+**Next.** Complete the manual source and standards audit. Expand paired root files to a scoped project manifest with a sandboxed build tree. Extend structured findings, arbitration, explicit plan revisions and independent reviewer identity. Test streamed cancellation, cost reservation and authorized provider switching before accepting live credentials. Finish session inspection, configuration migration, long-running tests and independent security review.
+
+**Release gates.** Resolve the [security blockers](SECURITY-REVIEW.md), exercise real subscriptions and live providers with an explicit spend policy, demonstrate equivalent enforcement on each target, then test GoshCI packaging, install and upgrade. Publication requires separate authorization.

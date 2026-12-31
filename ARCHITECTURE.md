@@ -9,3 +9,13 @@ One Foundation controller accepts requests. Lead plans, Coder proposes source an
 ## References
 
 Context7 plugin resolution and queries succeeded for /goshitsarch-eng/{goshengineering,goshsecurity,goshdocs,goshci,goshskills-library,goshui-gpui}. No separate identity or token status was returned. Checkouts in that order were 26aa78f, dafa9f1, 1ab861a, 8a0fb03, d58f201 and a2bd1c2. Use GoshDocs Playbook v7 and Editorial 2.0, plus Gosh-AI-Playbook-Bundle bf575a8. Apply keyboard access and visible status to the terminal. No GPUI dependency. Rust-specific build gates do not verify Foundation.
+
+## Running controller
+
+The Foundation entry point in src/main.fn calls one controller. src/journal.fn lists transitions, reconstructs counters from reservations and checks each SHA-256 link. A random setup nonce contributes to the first event hash, the persistent mission ID. mission/head holds the latest sequence and digest. Immutable numbered events and per-dispatch inputs and outputs are separate from the current report files. native.c supplies the POSIX lock, permission mask and detached stdin.
+
+The controller works on isolated file copies and private Git index. It never checks out the target. A Lead proposal plus pinned terms waits for operator authorization. The Coder's output becomes a candidate. The verifier sees that exact file. The Advisor receives a separately assembled context. Rejections return to revision. Interrupted role calls retain their reservation. No recovery path creates an approval.
+
+The controller checks the candidate against the stored Git blob, constructs a tree from the recorded base and creates a single-parent commit. Saving and merging intent events precede the respective ref changes. A restart compares the expected object before acting again. The integration path checks the commit, parent, contents, evidence-bound subject and current main ref. The TUI has no transition callbacks.
+
+For paired assignments, a Foundation pool runs two disjoint worker calls after both reservations. The controller assembles one canonical JSON envelope. The aggregate passes through the same verification, review and integration checks as an individual file. A change to either stored component prevents staging.
