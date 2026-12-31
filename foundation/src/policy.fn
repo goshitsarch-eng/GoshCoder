@@ -1,0 +1,121 @@
+package gosh.coder
+import std.fs
+import std.random
+import std.split
+import std.text
+import std.parse
+import std.process
+
+const target = "refs/heads/main"
+
+fn scope() String { text.Trim(read("policy/file")) }
+fn limit() u64 {
+    const n = parse.U64(text.Trim(read("policy/requests"))) else { return 0 }
+    if n > 100 return 0
+    n
+}
+fn fingerprint() String {
+    const root = process.WorkingDirectory() else { return "" }
+    if !validCaps() return ""
+    var data = digest(root + digest(read("policy/caps")))
+    if exists("policy/models") {
+        const pins = modelPolicy()
+        if pins == "" return ""
+        data = digest(data + pins)
+    }
+    if exists("policy/arbitrator") {
+        const arbitration = arbitratorPolicy()
+        if arbitration == "" return ""
+        data = digest(data + arbitration)
+    }
+    if paired() {
+        const policies = pairedPolicy()
+        if policies == "" return ""
+        data = digest(data + policies)
+    }
+    for name in ["objective", "file", "requests", "lead", "coder", "advisor", "verify"] {
+        const content = read("policy/" + name)
+        if text.Trim(content) == "" return ""
+        if text.Trim(content) == "@native" {
+            const program = programDigest(name)
+            if program == "" return ""
+            data = digest(data + program)
+        }
+        data = digest(data + digest(content))
+    }
+    data
+}
+
+fn current() String {
+    if execute("/usr/bin/git", ["symbolic-ref", "-q", target], 5000).code != 1 return ""
+    git(["rev-parse", "--verify", target])
+}
+
+fn offlineTarget() bool {
+    const remotes = execute("/usr/bin/git", ["remote"], 5000)
+    remotes.code == 0 && remotes.body == ""
+}
+
+fn validName(name String) bool {
+    if name == "" || text.StartsWith(name, ".") || text.StartsWith(name, "-") return false
+    for i in 0..text.ByteLen(name) {
+        const ch = text.ByteAt(name, i) else { return false }
+        const alnum = ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57
+        if !(alnum || ch == 46 || ch == 95 || ch == 45) return false
+    }
+    true
+}
+
+fn distinctRoles() bool {
+    const coder = split.Fields(read("policy/coder"))
+    const advisor = split.Fields(read("policy/advisor"))
+    if len(coder) == 3 && len(advisor) == 3 && text.StartsWith(coder[0], "@") &&
+        text.StartsWith(advisor[0], "@") && coder[1] == advisor[1] return false
+    if text.Trim(read("policy/coder")) == text.Trim(read("policy/advisor")) {
+        if text.Trim(read("policy/coder")) != "@native" return false
+        if programDigest("coder") == programDigest("advisor") return false
+    }
+    if text.Trim(read("policy/verify")) == "@native" &&
+        text.Trim(read("policy/coder")) == "@native" &&
+        programDigest("verify") == programDigest("coder") return false
+    true
+}
+
+fn setup() bool {
+    if exists("mission") || git(["rev-parse", "--is-bare-repository"]) != "true" return false
+    if !offlineTarget() || limit() < 3 return false
+    if !distinctRoles() return false
+    const name = scope()
+    if !validName(name) return false
+    const base = current()
+    const policy = fingerprint()
+    if base == "" || policy == "" return false
+    const source = originals(base) else { return false }
+    fs.CreateDirectory("mission") else { return false }
+    fs.CreateDirectory("mission/events") else { return false }
+    if !write("mission/original", source) return false
+    var s = initial()
+    s.base = text.Copy(base)
+    s.policy = text.Copy(policy)
+    const seed = random.FromSystem() else { return false }
+    var rng = seed
+    record(s, "setup", digest(source), f"local-main-${rng.Next()}")
+}
+
+fn pairedPolicy() String {
+    const name = secondary()
+    if !validName(name) || name == scope() return ""
+    const spec = text.Trim(read("policy/specialist"))
+    const advisor = text.Trim(read("policy/advisor"))
+    if spec == "" || spec == advisor return ""
+    const parts = split.Fields(spec)
+    const other = split.Fields(advisor)
+    if len(parts) == 3 && len(other) == 3 && text.StartsWith(parts[0], "@") &&
+        text.StartsWith(other[0], "@") && parts[1] == other[1] return ""
+    if spec == "@native" {
+        const hash = programDigest("specialist")
+        if hash == "" || hash == programDigest("verify") return ""
+        return digest(name + hash)
+    }
+    digest(name + digest(spec))
+}

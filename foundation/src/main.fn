@@ -1,0 +1,97 @@
+package gosh.coder
+import std.text
+
+fn step(s state) bool {
+    match s.phase {
+        "setup": plan(s)
+        "authorized" | "revision": code(s)
+        "generated": testSource(s)
+        "verified": review(s)
+        "disputed": arbitrate(s)
+        "arbitrating": record(s, "revision", "-", "interrupted")
+        "approved": checkpoint(s)
+        "coding" | "assisting" | "testing" | "reviewing": record(s, "revision", "-", "interrupted")
+        "planning": record(s, "blocked", "-", "interrupted")
+        "saving": saveRef(s)
+        "checkpoint" | "merging": publishLocal(s)
+        _: false
+    }
+}
+
+fn preflight(s state, cmd String) i32 {
+    if s.phase == "merged" {
+        if current() != s.object return 6
+        if cmd == "run" return 0
+        return 1
+    }
+    if exists("mission/stop") && s.phase != "merging" {
+        if s.phase != "cancelled" { discard record(s, "cancelled", "-", "operator") }
+        return 5
+    }
+    if s.phase == "cancelled" || s.phase == "blocked" || s.phase == "diverged" return 5
+    if s.policy != fingerprint() { print("Policy changed. Execution refused.") return 6 }
+    - 1
+}
+
+fn control(cmd String) i32 {
+    for i in 0..400 {
+        const s = replay(cmd == "history") else {
+            print("Invalid or missing mission journal")
+            return 4
+        }
+        if cmd == "status" || cmd == "history" {
+            print("Mission " + s.id)
+            print(f"${s.phase}  base ${s.base}  requests ${s.attempts}/${limit()}  event ${s.seq}")
+            return 0
+        }
+        const stop = preflight(s, cmd)
+        if stop >= 0 return stop
+        if cmd == "authorize" {
+            if s.phase != "planned" || digest(read("mission/plan")) != s.object return 1
+            if record(s, "authorized", s.object, "operator-local-main") return 0
+            return 1
+        }
+        if cmd != "step" && cmd != "run" && cmd != "merge" return 2
+        if cmd == "merge" && s.phase != "checkpoint" && s.phase != "merging" return 1
+        if s.phase == "planned" { print("Inspect plan before authorize") return 7 }
+        if !step(s) { print(f"Stopped at ${s.phase}") return 1 }
+        if cmd != "run" return 0
+    }
+    8
+}
+
+fn main(args [String]) i32 {
+    if (len(args) == 3 || len(args) == 4) && args[0] == "import" return migrate(args)
+    if len(args) == 0 return help()
+    const result = query(args)
+    if result >= 0 return result
+    if args[0] == "tui" return dashboard()
+    for panel in ["overview", "plan", "diff", "verify", "review", "events", "config", "activity"] {
+        if args[0] == panel return inspect(panel)
+    }
+    if args[0] == "cancel" {
+        if exists("mission/head") && write("mission/stop", "stop") return 0
+        return 1
+    }
+    if detachInput() != 1 return 3
+    if lockWorkspace() != 1 { print("Workspace busy") return 3 }
+    maintenance(args)
+}
+
+fn maintenance(args [String]) i32 {
+    if args[0] == "archive" {
+        if archive() return 0
+        return 1
+    }
+    if args[0] == "recover" {
+        if reconcile() return 0
+        print("No single complete unpublished event to recover")
+        return 4
+    }
+    if args[0] == "setup" {
+        if setup() return 0
+        print("Setup refused. Check bare repository, main, scope and policy.")
+        return 1
+    }
+    control(args[0])
+}

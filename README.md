@@ -1,5 +1,7 @@
 # GoshCoder
 
+> **[GoshCoder Foundation](foundation/README.md)** is the terminal-only successor under development. Its [build and test guide](foundation/README.md#build-and-try-it) covers the native macOS arm64 build and a disposable local mission. See the [feature comparison](foundation/FEATURE-PARITY.md) and [security limits](foundation/SECURITY-REVIEW.md) before trying it. The instructions below cover the released Rust application.
+
 GoshCoder is a terminal coding agent written in Rust. It combines direct access to model provider application programming interfaces (APIs) with the coding agents you already have installed, and it can run a three-model engineering team unattended: a Coder that does the work, an Advisor that reviews it, and an Engineering Lead that settles disputes and directs recovery, all scheduled by a deterministic Rust engine. It runs as a single binary on Linux, macOS, and Windows.
 
 ![GoshCoder 3.0 terminal interface showing the mission sidebar](docs/screenshots/tui-240-sidebar.png)

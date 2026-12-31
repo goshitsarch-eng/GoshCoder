@@ -1,0 +1,87 @@
+package gosh.coder
+import std.text
+
+fn checkedGit(args [String]) bool {
+    execute("/usr/bin/git", args, 15000).code == 0
+}
+
+fn checkpoint(s state) bool {
+    const source = read("mission/source")
+    if s.phase != "approved" || source == "" || approval(source) != s.object return false
+    if current() != s.base || read("mission/original") == source return false
+    if !checkedGit(["read-tree", text.Copy(s.base)]) return false
+    if paired() {
+        const first = read("mission/first")
+        const second = read("mission/second")
+        if first == "" || second == "" || bundle(first, second) != source return false
+        if !stage(scope(), "mission/first", first) return false
+        if !stage(secondary(), "mission/second", second) return false
+    } else {
+        if !stage(scope(), "mission/source", source) return false
+    }
+    const tree = git(["write-tree"])
+    if tree == "" return false
+    const commit = git(["-c", "user.name=GoshCoder", "-c", "user.email=engine@localhost",
+            "commit-tree", text.Copy(tree), "-p", text.Copy(s.base), "-m",
+            "Verified assignment " + s.object])
+    if commit == "" return false
+    if !record(s, "saving", commit, s.object) return false
+    const pending = replay(false) else { return false }
+    saveRef(pending)
+}
+
+fn saveRef(s state) bool {
+    if s.phase != "saving" return false
+    const present = git(["rev-parse", "--verify", "refs/gosh/checkpoints/" + s.id])
+    if present != s.object {
+        if present != "" return false
+        if !checkedGit(["update-ref", "--no-deref", "refs/gosh/checkpoints/" + s.id,
+                text.Copy(s.object), ""]) return false
+    }
+    record(s, "checkpoint", s.object, "local")
+}
+
+fn integrate(s state, permit reviewed) bool {
+    const oid = mergeObject(permit)
+    if s.phase != "merging" || oid != s.object || current() != s.base return false
+    if fingerprint() != s.policy || exists("mission/stop") return false
+    checkedGit(["update-ref", "--no-deref", target, text.Copy(oid), text.Copy(s.base)])
+}
+
+fn publishLocal(s state) bool {
+    const oid = text.Copy(s.object)
+    if git(["rev-parse", "refs/gosh/checkpoints/" + s.id]) != oid || !offlineTarget() return false
+    const source = read("mission/source")
+    const proof = approval(source)
+    const subject = git(["log", "-1", "--format=%s", text.Copy(oid)])
+    if subject != "Verified assignment " + proof return false
+    if git(["rev-parse", oid + "^"]) != s.base return false
+    const stored = originals(oid) else { return false }
+    if stored != source return false
+    if s.phase == "checkpoint" {
+        if !record(s, "merging", oid, proof) return false
+        const pending = replay(false) else { return false }
+        return publishLocal(pending)
+    }
+    if s.phase != "merging" return false
+    if current() == s.base {
+        const permit = reviewed {
+            tested = verified {
+                source = candidate { oid = text.Copy(oid) }
+                evidence = evidence(source)
+            }
+            verdict = text.Copy(proof)
+        }
+        if !integrate(s, permit) return false
+    }
+    if current() != oid return record(s, "diverged", oid, "target-changed")
+    record(s, "merged", oid, "local-main")
+}
+
+fn stage(file String, path String, source String) bool {
+    const blob = git(["hash-object", "-w", "--no-filters", text.Copy(path)])
+    if blob == "" return false
+    const stored = execute("/usr/bin/git", ["cat-file", "blob", text.Copy(blob)], 15000)
+    if stored.code != 0 || stored.body != source return false
+    checkedGit(["update-index", "--cacheinfo", "100644", text.Copy(blob), text.Copy(file)])
+}

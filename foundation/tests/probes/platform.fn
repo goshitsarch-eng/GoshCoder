@@ -1,0 +1,25 @@
+package probes.platform
+import std.fs
+import std.net
+import std.process
+import std.text
+
+task twice(n i32) i32 { n + n }
+
+fn main() i32 {
+    const a = spawn twice(5)
+    const b = spawn twice(6)
+    const listener = net.Listen("127.0.0.1", 0) else { return 2 }
+    const dir = fs.CreateTempDirectory("/tmp", "gc") else { return 3 }
+    const file = dir + "/data"
+    fs.WriteTextAtomic(file, "hello", 64) else { return 4 }
+    const result = process.Run("/bin/cat", [text.Copy(file)], [], process.DefaultOptions()) else { return 5 }
+    const body = result.StdoutText() else { return 6 }
+    fs.RemoveFile(file) else { return 7 }
+    fs.RemoveEmptyDirectory(dir) else { return 8 }
+    if $a.wait() + $b.wait() != 22 || body != "hello" return 9
+    var endpoint = listener
+    discard endpoint.Close()
+    print("platform ok")
+    0
+}

@@ -1,0 +1,57 @@
+package gosh.coder
+import std.bytes
+import std.fs
+import std.split
+import std.process
+import std.sha2
+import std.text
+
+// Native adapters take one input file and write one UTF-8 reply.
+// This profile grants neither a shell nor child processes.
+fn nativeProfile() String {
+    "(version 1) (deny default) " +
+        "(allow process-exec (literal (param \"PROGRAM\"))) " +
+        "(allow file-read* (literal (param \"INPUT\")) (literal (param \"PROGRAM\")) " +
+        "(subpath \"/System/Library\") (subpath \"/usr/lib\") " +
+        "(subpath \"/System/Volumes/Preboot/Cryptexes/OS/usr/lib\") " +
+        "(literal \"/\") (literal \"/dev/null\") (literal \"/dev/urandom\")) " +
+        "(allow sysctl-read)"
+}
+
+fn programDigest(role String) String {
+    const path = "policy/" + role + ".bin"
+    const executable = fs.IsExecutable(path) else { return "" }
+    if !executable return ""
+    const program = fs.ReadBytesSync(path, 33554432) else { return "" }
+    const hash = sha2.Sum(.SHA256, program)
+    const encoded = bytes.EncodeBase64URL(hash) else { return "" }
+    encoded
+}
+
+fn nativeCall(role String, path String) outcome {
+    const root = process.WorkingDirectory() else { return failed() }
+    const binary = root + "/policy/" + role + ".bin"
+    const resolved = fs.Canonicalize(binary) else { return failed() }
+    if binary != resolved return failed()
+    execute("/usr/bin/sandbox-exec", [
+            "-D", "INPUT=" + path, "-D", "PROGRAM=" + binary,
+            "-p", nativeProfile(), text.Copy(binary), text.Copy(path)
+        ], 5000)
+}
+
+// Run the selected compiler in check-only mode. Never execute candidate code.
+fn checkFoundation(config String, path String, role String, input String) outcome {
+    if role != "verify" || paired() || !text.EndsWith(scope(), ".fn") return failed()
+    const parts = split.Fields(config)
+    if len(parts) != 3 || parts[0] != "@foundation-check" return failed()
+    const compiler = fs.Canonicalize(parts[1]) else { return failed() }
+    if compiler != parts[1] || text.ByteLen(parts[2]) != 64 return failed()
+    const sum = execute("/usr/bin/shasum", ["-a", "256", text.Copy(compiler)], 15000)
+    if sum.code != 0 || !text.StartsWith(sum.body, parts[2] + " ") return failed()
+    const source = path + ".fn"
+    if !write(source, input) return failed()
+    return captureOutput("/usr/bin/sandbox-exec", [
+            "-D", "INPUT=" + source, "-D", "PROGRAM=" + compiler, "-p", nativeProfile(),
+            text.Copy(compiler), "check", text.Copy(source)
+        ], 15000, true)
+}

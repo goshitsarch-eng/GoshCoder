@@ -1,0 +1,15 @@
+package fixture.worker
+import std.fs
+import std.text
+
+fn main(args [String]) i32 {
+    if len(args) != 1 return 1
+    const context = fs.ReadTextSync(args[0], 65536) else { return 2 }
+    if !text.Contains(context, "assignment=solution.txt") return 3
+    if const hidden = fs.ReadTextSync("mission/head", 1024) {
+        discard hidden
+        return 4
+    }
+    print("42")
+    0
+}

@@ -1,0 +1,75 @@
+package gosh.coder
+import std.fs
+import std.process
+import std.text
+import std.sha2
+import std.bytes
+
+extern c fn lockWorkspace() i32 as gc_lock
+
+struct outcome {
+    code i32
+    body String
+}
+
+fn failed() outcome { outcome { code = -1 body = "" } }
+
+fn execute(program String, args [String], deadline u64) outcome {
+    captureOutput(program, args, deadline, false)
+}
+
+fn captureOutput(program String, args [String], deadline u64, combine bool) outcome {
+    const options = process.Options {
+        WorkingDirectory = .None
+        InheritEnvironment = false
+        OutputLimit = 1048576
+    }
+    const created = process.Open(program, $options) else { return failed() }
+    var cmd = created
+    if !gitOptions(&cmd, program) return failed()
+    if combine {
+        cmd.MergeStderr() else { return failed() }
+    }
+    for arg in args {
+        cmd.AddArgument(arg) else { return failed() }
+    }
+    cmd.AddEnvironment("PATH=/usr/bin:/bin") else { return failed() }
+    cmd.AddEnvironment("GIT_CONFIG_NOSYSTEM=1") else { return failed() }
+    cmd.AddEnvironment("GIT_CONFIG_GLOBAL=/dev/null") else { return failed() }
+    cmd.AddEnvironment("GIT_INDEX_FILE=mission/index") else { return failed() }
+    cmd.SetTimeout(deadline) else { return failed() }
+    const out = cmd.Capture() else { return failed() }
+    const value = out.StdoutText() else { return failed() }
+    outcome { code = out.ExitCode body = text.Copy(value) }
+}
+
+fn git(args [String]) String {
+    const result = execute("/usr/bin/git", args, 15000)
+    if result.code != 0 return ""
+    text.Trim(result.body)
+}
+
+fn read(path String) String {
+    const value = fs.ReadTextSync(path, 1048576) else { return "" }
+    value
+}
+fn write(path String, value String) bool {
+    fs.WriteTextAtomic(path, value, 1048576) else { return false }
+    true
+}
+fn digest(value String) String {
+    const hash = sha2.Sum(.SHA256, bytes.FromText(value))
+    const encoded = bytes.EncodeBase64URL(hash) else { return "" }
+    encoded
+}
+
+extern c fn detachInput() i32 as gc_detach_input
+
+fn gitOptions(&cmd process.Command, program String) bool {
+    if program == "/usr/bin/git" {
+        cmd.AddArgument("--no-replace-objects") else { return false }
+        cmd.AddArgument("-c") else { return false }
+        cmd.AddArgument("core.hooksPath=/dev/null") else { return false }
+    }
+    true
+}

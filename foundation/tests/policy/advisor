@@ -1,0 +1,1 @@
+grep -qx 42 "$1" && echo APPROVE

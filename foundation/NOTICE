@@ -1,0 +1,141 @@
+GoshCoder — attribution notices
+===============================
+
+GoshCoder is a Rust reimplementation derived from pi. It is not an original
+work: the design, wire protocols, session format, tool surface, resource
+conventions and credential layout are all pi's. GoshCoder's own licence is in
+LICENSE; this file records the upstream copyrights it is built on.
+
+GoshCoder is not affiliated with, sponsored by, or endorsed by any of the
+projects or authors named below.
+
+
+Upstream: pi
+------------
+
+pi — https://github.com/earendil-works/pi
+Copyright (c) 2025 Mario Zechner
+MIT License (reproduced in full at the end of this file)
+
+Everything in this repository is derived from pi unless stated otherwise.
+Ported files name the pi source path they were written against in a comment at
+the top, and document where GoshCoder's behaviour deviates.
+
+
+Natively adapted extensions
+---------------------------
+
+pi loads extensions as TypeScript modules at runtime. GoshCoder has no plugin
+host, so a selected few are reimplemented as Rust built-ins. Each is an
+adaptation, not a repackaging: no upstream code, generated web asset or npm
+dependency is bundled.
+
+pi-web-access — Web Search
+  Nico Bailon — https://github.com/nicobailon/pi-web-access
+  Copyright (c) 2025 Nico Bailon — MIT License
+
+@plannotator/pi-extension — Planner
+  backnotprop — https://github.com/backnotprop/plannotator
+  Copyright 2025-2026 backnotprop
+  "Dual-licensed under Apache 2.0 or MIT at your option" — GoshCoder exercises
+  the MIT option, reproduced below.
+  GoshCoder bundles none of Plannotator's generated web assets or npm
+  dependencies; the browser reviewer is a dependency-free stdlib server.
+
+@tmustier/pi-ralph-wiggum — Ralph loops
+  Thomas Mustier — https://github.com/tmustier/pi-extensions
+  MIT License
+  The upstream package credits the ralph-loop plugin as prior art:
+  https://github.com/anthropics/claude-plugins-official/tree/main/plugins/ralph-loop
+
+pi-claude-code-tui — Claude Code appearance
+  Phoobobo — https://pi.dev/packages/pi-claude-code-tui
+  Copyright (c) 2026 Phoobobo — MIT License
+
+omniroute-agent-extension — OmniRoute
+  Oscar Andrea / md-riaz —
+  https://github.com/md-riaz/omniroute-agent-extension
+  Copyright (c) 2026 Oscar Andrea — MIT License
+  Adapted from version 3.2.3 (the prompt-tool adapter from its 2.0.1). The
+  repository was named omniroute-pi-ext-integration when the adaptation was
+  first written; the old path survives only as a GitHub rename redirect.
+
+@narumitw/pi-btw — BTW side threads
+  narumiruna —
+  https://github.com/narumiruna/pi-extensions/tree/main/packages/pi-btw
+  Copyright (c) 2026 narumiruna — MIT License
+
+@aliou/pi-ts-aperture — Aperture (Tailscale)
+  Aliou Diallo — https://github.com/aliou/pi-ts-aperture
+  MIT License, declared in the package manifest of version 0.21.1, the
+  version adapted; the repository publishes no separate licence file, so
+  the MIT text below applies per that declaration.
+  Tailscale and Aperture are products of Tailscale Inc.; the adaptation
+  talks to a user-operated Aperture gateway and bundles nothing of
+  Tailscale's.
+
+@avifen/computer-use-linux (formerly @agent-sh/computer-use-linux) — Desktop control / Screenshots
+  Avi Fenesh (agent-sh) — https://github.com/agent-sh/computer-use-linux
+  Copyright (c) 2026 Avi Fenesh — MIT License
+  Adapted from version 0.7.67 (first adapted from 0.4.10). The adaptation
+  covers the package's Pi extension (binary discovery, the forwarded
+  environment, result conversion, tool search), the MCP client it bundles,
+  and the bundled skill's operating procedure, for the computer-use-linux
+  server. The Rust MCP server binary itself is NOT bundled: users install it
+  from the upstream npm package, crates.io, or its release binaries, under
+  its own licence.
+
+
+Third-party Rust crates
+-----------------------
+
+The interactive interface is built on Ratatui and Crossterm; provider requests
+go through reqwest with rustls; serde and serde_json handle the pi-compatible
+JSON formats; the remaining crates (sha2, hmac, rsa, base64, flate2, tar,
+time, unicode-width, unicode-segmentation, url, uuid) cover hashing, signing,
+archives, and text measurement. All of them are fetched from crates.io as
+recorded in Cargo.lock rather than vendored here. Provider wire protocols, SSE
+parsing, AWS SigV4 and the event-stream framing, and the cross-process lock
+are GoshCoder's own code on top of those crates.
+
+A Rust binary statically links its dependencies, so a release archive has to
+carry their notices. `make dist` collects the licence text of every crate that
+survives into the build — for that platform specifically, from `cargo
+metadata --filter-platform` rather than from Cargo.lock as a whole — into a
+`licenses/` directory beside the binary, with an index listing each crate and
+version. A crate with no discoverable licence fails the build rather than
+shipping silently; see scripts/collect-licenses.sh.
+
+Building from source instead? The same texts are in your Cargo registry
+cache, under the source directories `cargo metadata` reports for each
+package. Cargo.lock is not a substitute: it records versions and checksums,
+not licences.
+
+A few crates declare plain SPDX `MIT` in their manifest but ship no licence
+file of their own. For those the standard MIT text recorded under
+scripts/license-exceptions/MIT/ is carried in the archive, so the notice is
+auditable rather than inferred.
+
+
+MIT License
+-----------
+
+The following applies to pi and to each MIT-licensed project named above.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

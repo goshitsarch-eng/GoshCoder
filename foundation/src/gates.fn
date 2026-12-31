@@ -1,0 +1,17 @@
+package gosh.coder
+import std.text
+
+struct candidate {
+    oid String
+}
+struct verified {
+    source candidate
+    evidence String
+}
+struct reviewed {
+    tested verified
+    verdict String
+}
+fn mergeObject(value reviewed) String {
+    text.Copy(value.tested.source.oid)
+}

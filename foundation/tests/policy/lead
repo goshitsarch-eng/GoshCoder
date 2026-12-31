@@ -1,0 +1,1 @@
+echo "assignment=solution.txt; acceptance=42; risk=local; test=policy/verify"

@@ -1,0 +1,45 @@
+package gosh.coder
+import std.text
+import std.split
+
+fn participant(role String) String {
+    const settings = text.Trim(read("policy/" + role))
+    if settings == "" return ""
+    if settings == "@native" return programDigest(role)
+    if text.StartsWith(settings, "@") {
+        const tokens = split.Fields(settings)
+        if len(tokens) != 3 return ""
+        return digest(tokens[1])
+    }
+    digest(settings)
+}
+
+fn arbitratorPolicy() String {
+    const id = participant("arbitrator")
+    if id == "" return ""
+    for role in ["lead", "coder", "advisor", "specialist"] {
+        if participant(role) == id return ""
+    }
+    digest(id + digest(read("policy/arbitrator")))
+}
+
+fn dispute(source String) String {
+    digest(approval(source) + digest(read("mission/feedback")))
+}
+
+// A second opinion may inform a revision. Only another full pass can approve it.
+fn arbitrate(s state) bool {
+    const source = read("mission/source")
+    if s.phase != "disputed" || dispute(source) != s.object return false
+    if !reserve(s, "arbitrating") return false
+    const prompt = read("mission/plan") + "\nBASE\n" + read("mission/original") +
+        "\nPROPOSAL\n" + source + "\nTEST\n" + read("mission/test") +
+        "\nFINDINGS\n" + read("mission/review")
+    const result = dispatch("arbitrator", prompt, s.seq + 1)
+    if result.code != 0 || text.Trim(result.body) == "" {
+        return recordNext("arbitrating", "revision", "-", "arbitrator-unavailable")
+    }
+    const feedback = read("mission/feedback") + "\nSECOND OPINION\n" + result.body
+    if !write("mission/feedback", feedback) return false
+    recordNext("arbitrating", "revision", digest(feedback), "opinion-recorded")
+}

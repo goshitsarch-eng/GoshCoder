@@ -1,0 +1,45 @@
+# GoshCoder Foundation
+
+Terminal-only engineering controller for isolated local Git assignments. The current build handles one or two existing text files per mission. It can run sandboxed commands or query compatible loopback model servers. An optional [subscription test](CONFIGURATION.md#subscription-test) exercises Codex and Antigravity on a synthetic assignment. It has no release or production approval.
+
+## Build and try it
+
+Use a disposable repository with non-sensitive text. Tested on macOS arm64 with Foundation 1.7.10, Apple developer command line tools, sandbox-exec, curl, make and Python 3.11 or later. The compiler test needs the [native compiler path](CONFIGURATION.md#foundation-check). See [security limits](SECURITY-REVIEW.md) before using your own inputs.
+
+```sh
+make test
+make reproduce
+app="$PWD/goshcoder"
+work=$(sh tests/fixture.sh)
+cd "$work"
+"$app" setup
+"$app" step
+"$app" plan
+"$app" config
+```
+
+Review the objective, role programs and verification command in policy/. To authorize that assignment including local integration, run the following commands in the same shell.
+
+```sh
+"$app" authorize
+"$app" run
+"$app" status
+"$app" diff
+"$app" tui
+```
+
+The offline fixture changes solution.txt from 0 to 42. Check the integrated object with `git show main:solution.txt`. The example keeps its temporary workspace for inspection. The original source checkout stays separate.
+
+For a private install, copy the built goshcoder executable into a new directory on PATH. Keep the previous binary and workspace together. There is no in-place journal upgrade procedure.
+
+## Operate a mission
+
+Run commands in the root of a trusted, disposable bare repository with a direct main branch, no remotes and a policy directory. Work in a fresh local clone. Do not remove remotes from an existing project. Use `tests/fixture.sh` as the layout example.
+
+- `step` advances one operation. `run` continues until a stop, authorization boundary or local integration. Authorization includes local fast-forward. To inspect a checkpoint first, use step through checkpoint, then merge.
+- `status`, `history`, `events`, `overview`, `plan`, `diff`, `verify`, `review`, `config`, `activity` and `usage` inspect the record. Use `status --json` for automation and `transcript EVENT` for the corresponding input and reply. The verify command displays the last report. Only the controller runs tests. A report from a previous attempt may remain visible during revisions.
+- In `tui`, use 1 through 9 to switch panels, j/k or arrows to scroll, g to return to the top, r to refresh and q to quit. Run the controller separately. The dashboard is read-only and refreshes on input, resize and journal changes.
+- `cancel` requests a stop at a controller boundary. The current child can run until its timeout. An already completed ref update cannot be undone by cancellation.
+- `archive` moves a terminal mission into archive/ under its ID. Checkpoint refs remain available. A new setup gets a fresh identity.
+
+See [configuration and providers](CONFIGURATION.md), [recovery](VERIFICATION.md), [architecture](ARCHITECTURE.md), [compiler evidence](FOUNDATION-CAPABILITIES.md), [parity](FEATURE-PARITY.md) and [open work](ROADMAP.md).

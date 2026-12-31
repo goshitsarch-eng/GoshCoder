@@ -1,0 +1,48 @@
+package gosh.coder
+import std.text
+import std.time
+
+fn evidence(source String) String {
+    digest(digest(source) + digest(read("mission/test")))
+}
+
+fn approval(source String) String {
+    digest(evidence(source) + digest(read("mission/review")))
+}
+
+fn testSource(s state) bool {
+    const source = read("mission/source")
+    if source == "" || digest(source) != s.object return false
+    if !record(s, "testing", s.object, "engine-verify") return false
+    const start = time.Now().Unix()
+    const result = dispatch("verify", source, s.seq + 1)
+    const finish = time.Now().Unix()
+    const report = f"source=${s.object} base=${s.base} policy=${s.policy} " +
+        f"start=${start} end=${finish} exit=${result.code} " +
+        "env=macos-sandbox command=policy/verify\n" + result.body
+    if !write("mission/test", report) return false
+    if result.code != 0 {
+        if !write("mission/feedback", report) return false
+        return recordNext("testing", "revision", "-", f"verification-exit-${result.code}")
+    }
+    recordNext("testing", "verified", evidence(source), "exit-0")
+}
+
+fn review(s state) bool {
+    const source = read("mission/source")
+    if evidence(source) != s.object return false
+    if !reserve(s, "reviewing") return false
+    const context = read("mission/plan") + "\nBEFORE\n" + read("mission/original") +
+        "\nAFTER\n" + source + "\nEVIDENCE\n" + read("mission/test")
+    const result = dispatch("advisor", context, s.seq + 1)
+    if evidence(source) != s.object || source != read("mission/source") return false
+    if !write("mission/review", result.body) return false
+    if result.code != 0 || text.Trim(result.body) != "APPROVE" {
+        if !write("mission/feedback", "review rejected\n" + result.body) return false
+        if result.code == 0 && exists("policy/arbitrator") {
+            return recordNext("reviewing", "disputed", dispute(source), "review-rejected")
+        }
+        return recordNext("reviewing", "revision", "-", "review-rejected")
+    }
+    recordNext("reviewing", "approved", approval(source), "advisor")
+}
