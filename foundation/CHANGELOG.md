@@ -6,6 +6,10 @@ GoshCoder Foundation is under development. The [terminal tour](README.md#follow-
 
 ## Changes
 
+- Added reproducible private ARM64 archives, checksum files and installation checks on macOS and Debian 13.
+- Added an optional CMake and CTest adapter for native workers. The application and TUI still build with Foundation.
+- Changed the disposable Git fixture to transfer objects through Git to avoid copying temporary maintenance files.
+
 - Fixed clipped wizard guidance, shortcut alignment, excess scrolling and incomplete budget display in compact terminals.
 - The wizard refuses edits that would silently drop characters. Press Ctrl+U to retry.
 

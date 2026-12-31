@@ -8,8 +8,8 @@ import subprocess as sp
 import sys
 
 root=Path(sp.check_output(['sh','tests/fixture.sh'],text=True).strip())
-current=Path('goshcoder').resolve()
-previous=Path(sys.argv[1]).resolve() if len(sys.argv)==2 else current
+current=Path(sys.argv[2]).resolve() if len(sys.argv)==3 else Path('goshcoder').resolve()
+previous=Path(sys.argv[1]).resolve() if len(sys.argv)>=2 else current
 target=root.parent/'bin'/'goshcoder'
 
 

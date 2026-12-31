@@ -29,7 +29,12 @@ linux-test:
 	sh tests/linux.sh
 
 local-acceptance: test
-	python3 tests/install.py
+	python3 tests/package.py
 	python3 tests/catalog.py --all
 	python3 tests/stress.py
 	sh tests/reproduce.sh
+
+.PHONY: dev-package
+dev-package: build
+	python3 tests/package.py
+	python3 tools/dev_archive.py

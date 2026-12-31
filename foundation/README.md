@@ -47,6 +47,23 @@ For a private install, copy the built goshcoder executable into a new directory 
 
 On a disposable Debian 13 ARM64 host with Foundation 1.7.10, Bash, bubblewrap 0.12, unprivileged user namespaces, clang, GCC, Git, curl, shasum, Python 3 and make, run `make linux-test` as an ordinary user. This tests a private source copy and removes it. To keep a binary, copy the foundation directory into a fresh build directory, replace `target macos` with `target linux` in that copy of foundation.lock and run `make build`. The tested runtime uses Debian ARM64 library paths. Windows and other Linux targets remain unsupported.
 
+## Private builds
+
+On either tested ARM64 platform run `make dev-package` from the matching build tree. On Debian use the Linux copy described above. The command compares two locally generated archives, extracts a copy, checks its files and mode, runs installation and resume tests and repeats the terminal suite from the extracted binary. The private archive and SHA-256 file are in `build/packages/`. Follow [installation and rollback](INSTALL.md). No signing or publication is performed.
+
+### Native worker check
+
+For a clean native worker with CMake 3.22+, Ninja and Foundation 1.7.10 on PATH, run from `foundation/` in a fresh checkout.
+
+```sh
+cmake -S . -B build/worker -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/worker --target foundation_cli
+ctest --test-dir build/worker --no-tests=error --output-on-failure
+build/worker/goshcoder --version
+```
+
+This optional adapter stages a private copy with the host lock target. CTest exercises the Makefile suite, extracted package and byte comparison against the worker executable. Use a fresh build directory for every revision. GoshCI enrollment is separate.
+
 ## Team setup
 
 To try the menus with scripted roles, start in the repository root after building. Use a fresh fixture so the wizard can edit its policy.
