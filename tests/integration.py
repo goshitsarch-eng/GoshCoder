@@ -453,6 +453,66 @@ fi""",
                 server.shutdown()
                 thread.join()
 
+    def interrupt(self,event):
+        with sp.Popen([APP,'run'],cwd=self.root,stdout=sp.DEVNULL) as controller:
+            try:
+                deadline=time.monotonic()+6
+                while time.monotonic()<deadline and not (self.m/f'input-{event}').exists():
+                    time.sleep(.01)
+                self.assertTrue((self.m/f'input-{event}').exists())
+                self.assertIsNone(controller.poll())
+                controller.kill()
+                self.assertLess(controller.wait(timeout=3),0)
+            finally:
+                if controller.poll() is None: controller.kill()
+        self.unchanged()
+
+    def test_killed_coder_reserves_again(self):
+        self.start(coder='case "$1" in *input-5) sleep 1; echo stale;; *) echo 42;; esac')
+        self.interrupt(5)
+        self.assertIn('requests 2/6',self.call('status'))
+        self.call('run')
+        self.assertIn('requests 4/6',self.call('status'))
+        self.assertIn('interrupted',self.call('history'))
+        self.assertEqual(self.git('show','main:solution.txt'),'42')
+
+    def test_killed_advisor_requires_fresh_evidence(self):
+        self.start(advisor='case "$1" in *input-9) sleep 1;; esac; echo APPROVE')
+        self.interrupt(9)
+        self.call('merge',False)
+        self.call('run')
+        history=self.call('history')
+        self.assertEqual(history.count(' verified '),2)
+        self.assertEqual(history.count(' reviewing '),2)
+        self.assertIn('requests 5/6',self.call('status'))
+
+    def test_quit_after_archive(self):
+        import pty, select, termios, struct, fcntl
+        self.start()
+        self.call('run')
+        master,slave=pty.openpty()
+        self.addCleanup(os.close,master)
+        self.addCleanup(os.close,slave)
+        fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack('HHHH',24,92,0,0))
+        with sp.Popen([APP,'tui'],cwd=self.root,stdin=slave,stdout=slave,stderr=slave) as ui:
+            try:
+                def until(fragment):
+                    data=b''
+                    end=time.monotonic()+4
+                    while fragment not in data and time.monotonic()<end:
+                        if select.select([master],[],[],.05)[0]:
+                            data+=os.read(master,8192)
+                    self.assertIn(fragment,data)
+                    return data
+                until(b'q quit')
+                self.call('archive')
+                until(b'Journal unavailable')
+                os.write(master,b'q')
+                self.assertIn(b'\x1b[?25h',until(b'\x1b[?1049l'))
+                self.assertEqual(ui.wait(timeout=3),0)
+            finally:
+                if ui.poll() is None: ui.kill()
+
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'
     unittest.main(verbosity=2)
