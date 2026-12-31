@@ -1,0 +1,79 @@
+package gosh.coder
+import std.json
+import std.parse
+import std.split
+import std.text
+
+fn quote(input String) String {
+    const value json.Value = .Text(text.Copy(input))
+    const encoded = json.Stringify($value) else { return "" }
+    encoded
+}
+
+fn property($value json.Value, key String) json.Value {
+    match value {
+        Object(object): {
+            var fields = object
+            const chosen = fields.Take(key) else { return .Null }
+            chosen
+        }
+        _: .Null
+    }
+}
+
+fn content($value json.Value) String {
+    const message = property($value,"message")
+    match property($message,"content") {
+        Text(body): body
+        _: ""
+    }
+}
+
+fn decode(provider String, response String) String {
+    const root = json.Parse(response) else { return "" }
+    if provider == "@ollama" return content($root)
+    if provider != "@openai-local" return ""
+    match property($root,"choices") {
+        Array(list): {
+            var items = list
+            if items.Len() != 1 return ""
+            const choice = items.PopFront() else { return "" }
+            content($choice)
+        }
+        _: ""
+    }
+}
+
+fn instruction(role String) String {
+    match role {
+        "lead": "Plan this assignment. Include scope, acceptance, risks and dependencies."
+        "coder": "Return only the entire replacement file as plain text. No markdown."
+        "advisor": "Review the change and evidence independently. Reply APPROVE alone or give blocking findings."
+        _: ""
+    }
+}
+
+fn modelCall(role String, config String, input String, seq u64) outcome {
+    const parts = split.Fields(config)
+    if len(parts) != 3 || instruction(role) == "" return failed()
+    const port = parse.U64(parts[2]) else { return failed() }
+    if port < 1024 || port > 65535 return failed()
+    const endpoint = match parts[0] {
+        "@ollama": "/api/chat"
+        "@openai-local": "/v1/chat/completions"
+        _: { return failed() }
+    }
+    const url = f"http://127.0.0.1:${port}" + endpoint
+    const request = "{\"stream\":false,\"model\":" + quote(parts[1]) +
+        ",\"messages\":[{\"role\":\"system\",\"content\":" + quote(instruction(role)) +
+        "},{\"role\":\"user\",\"content\":" + quote(input) + "}]}"
+    const path = f"mission/request-${seq}"
+    if !write(path,request) return failed()
+    const result = execute("/usr/bin/curl",["-q","--noproxy","*","--fail","--silent",
+        "--max-time","60","-H","Content-Type: application/json","--data-binary","@" + path,
+        text.Copy(url)],61000)
+    if result.code != 0 return failed()
+    const response = decode(parts[0],result.body)
+    if response == "" return failed()
+    outcome { code = 0 body = text.Copy(response) }
+}

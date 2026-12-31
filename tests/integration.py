@@ -164,6 +164,53 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
         self.unchanged()
 
 
+    def test_two_protocols(self):
+        import http.server, json, threading
+        seen=[]
+        class Provider(http.server.BaseHTTPRequestHandler):
+            def log_message(self,*args): pass
+            def do_POST(self):
+                request=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                seen.append((self.path,request['model']))
+                body={'message':{'content':'42' if request['model']=='worker' else 'APPROVE'}}
+                if self.path=='/v1/chat/completions': body={'choices':[body]}
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode())
+        with http.server.HTTPServer(('127.0.0.1',0),Provider) as server:
+            t=threading.Thread(target=server.serve_forever,daemon=True)
+            t.start()
+            try:
+                self.start(coder=f'@ollama worker {server.server_port}',
+                           advisor=f'@openai-local critic {server.server_port}')
+                self.call('run')
+                self.assertEqual(seen,[('/api/chat','worker'),('/v1/chat/completions','critic')])
+            finally:
+                server.shutdown()
+                t.join()
+
+    def test_self_review_denied(self):
+        (self.root/'policy/coder').write_text('@ollama same 11434')
+        (self.root/'policy/advisor').write_text('@openai-local same 13001')
+        self.call('setup',False)
+        self.unchanged()
+
+    def test_unknown_provider(self):
+        self.start(coder='@unavailable other 12345',requests='3')
+        self.call('run',False)
+        self.unchanged()
+
+    def test_restart_pending_merge(self):
+        self.start()
+        self.call('run')
+        # Simulate the instant after update-ref but before recording success.
+        (self.m/'events/14').unlink()
+        previous=(self.m/'events/13').read_text().splitlines()[1]
+        (self.m/'head').write_text('13 '+previous)
+        self.call('run')
+        self.assertIn('merged',self.call('status'))
+        self.assertEqual(self.git('rev-parse','main^'),self.base)
+
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'
     unittest.main(verbosity=2)

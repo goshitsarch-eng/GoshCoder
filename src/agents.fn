@@ -11,10 +11,12 @@ fn dispatch(role String, input String, seq u64) outcome {
     if !write(path, input) return failed()
     const program = read("policy/" + role)
     if program == "" return failed()
-    const result = execute("/usr/bin/sandbox-exec", [
+    const result = if text.StartsWith(text.Trim(program),"@") {
+        modelCall(role,program,input,seq)
+    } else { execute("/usr/bin/sandbox-exec", [
         "-D", "INPUT=" + path, "-p", sandbox,
         "/bin/bash", "--noprofile", "--norc", "-c", text.Copy(program), "goshcoder", text.Copy(path)
-    ], 5000)
+    ], 5000) }
     if !write(f"mission/output-${seq}",result.body) return failed()
     result
 }
