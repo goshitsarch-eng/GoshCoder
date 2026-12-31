@@ -1,0 +1,61 @@
+package gosh.coder
+import std.parse
+import std.split
+import std.text
+
+fn help() i32 {
+    print("GoshCoder Foundation   |   Local engineering missions")
+    print("  Start     setup  step  plan  config  authorize")
+    print("  Control   run  step  cancel  recover  merge  archive")
+    print("  Inspect   tui  overview  status [--json]  history  events")
+    print("            diff  verify  review  activity  transcript EVENT")
+    print("  Import    import PATH PROFILE [TOKEN]")
+    print("Authorization includes local integration into main. No remote publication.")
+    0
+}
+
+fn transcript(number String) i32 {
+    const n = parse.U64(number) else { return 2 }
+    const s = replay(false) else { return 4 }
+    if n < 1 || n > s.seq || !exists(f"mission/input-${n}") return 2
+    const body = transcriptBody(n)
+    for line in split.Lines(body) { print(safe(line, 1048576)) }
+    0
+}
+
+fn transcriptBody(n u64) String {
+    f"Event ${n}   Input\n" + read(f"mission/input-${n}") +
+        "\nReply\n" + read(f"mission/output-${n}")
+}
+
+fn latest(s state) String {
+    var n = s.seq
+    while n > 0 {
+        if exists(f"mission/input-${n}") return transcriptBody(n)
+        n -= 1
+    }
+    "No dispatch yet"
+}
+
+fn statusJson() i32 {
+    const s = replay(false) else { return 4 }
+    const valid = if fingerprint() == s.policy { "true" } else { "false" }
+    const data = "{\"mission\":" + quote(s.id) + ",\"phase\":" + quote(s.phase) +
+        ",\"base\":" + quote(s.base) + ",\"target\":\"main\",\"head\":" + quote(current()) +
+        f",\"event\":${s.seq},\"requests\":${s.attempts},\"limit\":${limit()}" +
+        ",\"cost\":null,\"policyMatches\":" + valid + "}"
+    print(data)
+    0
+}
+
+fn query(args [String]) i32 {
+    if len(args) == 2 && args[0] == "transcript" return transcript(args[1])
+    if len(args) == 2 && args[0] == "status" && args[1] == "--json" return statusJson()
+    if len(args) != 1 return 2
+    if args[0] == "--version" {
+        print("GoshCoder Foundation 0.1.0-dev")
+        return 0
+    }
+    if args[0] == "--help" || args[0] == "help" return help()
+    - 1
+}

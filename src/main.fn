@@ -60,10 +60,9 @@ fn control(cmd String) i32 {
 
 fn main(args [String]) i32 {
     if (len(args) == 3 || len(args) == 4) && args[0] == "import" return migrate(args)
-    if len(args) != 1 {
-        print("goshcoder setup | step | authorize | run | merge | cancel | status | history | tui")
-        return 2
-    }
+    if len(args) == 0 return help()
+    const result = query(args)
+    if result >= 0 return result
     if args[0] == "tui" return dashboard()
     for panel in ["overview", "plan", "diff", "verify", "review", "events", "config", "activity"] {
         if args[0] == panel return inspect(panel)

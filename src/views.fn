@@ -40,7 +40,7 @@ fn section(s state, name String) String {
         "verify": read("mission/test")
         "review": read("mission/review")
         "events": timeline(s)
-        "activity": read(f"mission/input-${s.seq}") + "\n" + read("mission/feedback")
+        "activity": latest(s)
         "diff": {
             if !exists("mission/source") return "No proposal"
             const result = execute("/usr/bin/diff",
@@ -49,12 +49,14 @@ fn section(s state, name String) String {
             text.Copy(result.body)
         }
         "config": "Lead     " + identity("lead") + "\nCoder    " + identity("coder") +
-            "\nAdvisor  " + identity("advisor") + "\nVerification    policy/verify" +
+            specialistLabel() + "\nAdvisor  " + identity("advisor") +
+            "\nVerification    policy/verify" +
+            "\nCaps            " + read("policy/caps") +
             "\nRequest cap     " + read("policy/requests") + "\nPolicy digest   " + s.policy
         _: f"Mission     ${s.id}\nBase        ${s.base}\n" +
             f"State       ${s.phase}\nEvent       ${s.seq}\n" +
             f"Requests    ${s.attempts} / ${limit()}     Cost unknown\n" +
-            "Target      main (local only)\nFile        " + assignmentScope() +
+            nextAction(s) + "\nTarget      main (local only)\nFile        " + assignmentScope() +
             "\n\n" + read("policy/objective") + "\n\n" + timeline(s)
     }
 }
@@ -85,7 +87,9 @@ fn render(page u64, offset u64, width u64, height u64, esc String) void {
     var count u64 = 0
     for line in lines {
         if count >= offset && count + 6 < height + offset {
-            frame += safe("  " + line, width) + "\r\n"
+            const color = if page == 2 && text.StartsWith(line, "+") { "32m" }
+            else if page == 2 && text.StartsWith(line, "-") { "31m" } else { "0m" }
+            frame += csi + color + safe("  " + line, width) + csi + "0m\r\n"
         }
         count += 1
     }
@@ -138,4 +142,23 @@ fn dashboard() i32 {
     discard io.WriteStdoutText(esc + "[?25h" + esc + "[?1049l")
     discard controller.Close()
     0
+}
+
+fn specialistLabel() String {
+    if paired() return "\nSpecialist  " + identity("specialist")
+    ""
+}
+
+fn nextAction(s state) String {
+    if fingerprint() != s.policy return "Policy changed. Dispatch disabled."
+    if exists("mission/stop") && s.phase != "merged" return "Stop requested"
+    match s.phase {
+        "planned": "Waiting for operator authorization"
+        "revision": "Revision required. Inspect tests and review."
+        "diverged": "Target changed. Preserve the checkpoint."
+        "approved": "Review approved. Local checkpoint pending."
+        "merged": "Local integration recorded."
+        "blocked": "Blocked. Inspect agent activity."
+        _: "Inspect events for the current operation."
+    }
 }

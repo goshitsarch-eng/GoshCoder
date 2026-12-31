@@ -360,6 +360,20 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
         self.call('run',False)
         self.unchanged()
 
+    def test_headless(self):
+        import json
+        self.start()
+        self.call('run')
+        r=sp.check_output([APP,'status','--json'],cwd=self.root)
+        snapshot=json.loads(r)
+        self.assertEqual(snapshot['phase'],'merged')
+        self.assertEqual(snapshot['head'],self.git('rev-parse','main'))
+        self.assertIsNone(snapshot['cost'])
+        text=sp.check_output([APP,'transcript','5'],cwd=self.root)
+        self.assertIn(b'Reply',text)
+        self.assertIn(b'42',text)
+        self.assertIn('APPROVE',self.call('activity'))
+
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'
     unittest.main(verbosity=2)
