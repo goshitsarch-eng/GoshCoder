@@ -59,11 +59,11 @@ cd "$work"
 "$app" tui
 ```
 
-Press `w` or `F3` for team setup, or launch `goshcoder wizard` directly. Move with Tab and Shift+Tab, or jump to a step with 1 through 9.
+Press `w` or `F3` for team setup, or launch `goshcoder wizard` directly. Move with Tab and Shift+Tab, or jump to a step with 1 through 9. The minimum terminal is 42 columns by 12 rows. Scroll instructions with j/k. In step 4 use the arrows to select the file or objective.
 
 ![Nine-step team setup with the Coder selected](../docs/screenshots/foundation-wizard.png)
 
-1. Leave the three sandbox commands in place for the offline example. To use a trusted local server, press Enter on a role, select a protocol with the arrow keys and enter a model and port such as `worker 11434`. Ctrl+U clears a field. The picker lists loopback protocols. It does not sign in to vendors.
+1. Leave the three sandbox commands in place for the offline example. To use a trusted local server, press Enter on a role, select a protocol with the arrow keys and enter a model and port such as `worker 11434`. Fields accept up to 512 printable ASCII characters. If input would lose characters, Ctrl+U clears the field for another try. The picker lists loopback protocols. It does not sign in to vendors.
 2. Check the target file and objective on step 4 and the request limit on step 5. Git stays local and automatic fallback stays off. Keep the existing verifier on step 7 or supply expected text for a literal comparison that ignores final newlines.
 3. On step 9, scroll with j/k. Press Enter and then Ctrl+S to save and exit. Esc discards a draft from the step list. The wizard keeps the previous policy in a sibling `gosh-draft-*.previous` directory. Active missions and advanced policies open read-only.
 
@@ -77,7 +77,7 @@ For the offline example, choose `/start`, then `/step`. Inspect `/plan` before c
 
 ## Follow a mission
 
-These screenshots show a separate offline exercise captured from [build 96d0ec3](https://github.com/goshitsarch-eng/GoshCoder/tree/96d0ec3/foundation) on macOS ARM64. The scripted Coder had to return the sum of 17 and 25 in `example.fn`. The engine ran the real Foundation compiler.
+These screenshots show a separate offline exercise captured from [build bb241b0](https://github.com/goshitsarch-eng/GoshCoder/tree/bb241b0/foundation) on macOS ARM64. The scripted Coder had to return the sum of 17 and 25 in `example.fn`. The engine ran the real Foundation compiler.
 
 **1. Check the plan.** The Home panel shows the target, base commit and remaining authorization step. Press `2` for the Plan panel shown above. This mission allowed six requests, including retries.
 
@@ -97,7 +97,7 @@ Run commands in the root of a trusted, disposable bare repository with a direct 
 
 - `step` advances one operation. `run` continues until a stop, authorization boundary or local integration. Authorization includes local fast-forward. To inspect a checkpoint first, use step through checkpoint, then merge.
 - `status`, `history`, `events`, `overview`, `plan`, `diff`, `verify`, `review`, `config`, `activity` and `usage` inspect the record. Use `status --json` for automation and `transcript EVENT` for the corresponding input and reply. The verify command displays the last report. Only the controller runs tests. The Tests and Review panels label retained reports that lack current evidence. In JSON, `verificationCurrent` and `approvalCurrent` check the recorded digests against the current proposal, reports and policy. Neither flag grants permission to merge.
-- In `tui`, use 1 through 9 to switch panels, j/k or arrows to scroll, g to return to the top, r to refresh and q to quit. Press `?` for help and `b` to toggle the team sidebar on wide terminals. The dashboard refreshes on input, resize and journal changes.
+- In `tui`, use 1 through 9 to switch panels, j/k or arrows to scroll, g to return to the top, r to refresh and q to quit. Press `?` for scrollable help and Esc to return. Press `b` to toggle the team sidebar at 103 columns by 19 rows or larger. The dashboard refreshes on input, resize and journal changes.
 - `usage` shows financial reservations when configured. Use [financial reconciliation](CONFIGURATION.md#financial-reservations) before archival.
 - `cancel` requests a stop at a controller boundary. The current child can run until its timeout. If the branch has already moved to the checkpoint, resume to reconcile the journal. A terminal mission refuses cancellation. A divergent target causes `merge` to exit unsuccessfully.
 - `archive` moves a terminal mission into archive/ under its ID. Checkpoint refs remain available. A new setup gets a fresh identity.

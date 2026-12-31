@@ -16,6 +16,16 @@ Use Foundation 1.7.10 on macOS arm64. Run `make test` for the compiler check, fo
 
 Cases include happy path, failed verification followed by repair, rejected review, scope and policy mutation, stale combined content, process timeout, cancellation, divergent Git, concurrent control, native binary replacement, failed reservations, archive, numeric-only import, PTY interaction and local HTTP decoding. A process crash and power loss are different failure modes. Recovery tests simulate interrupted persistence by changing fixture files.
 
+## Stage 5 terminal audit at bb241b0
+
+The macOS ARM64 development build passed `make local-acceptance` using Foundation 1.7.10. The two clean builds and the running binary matched SHA-256 `0819171abf61c9ddf5bddaa37b5c48e7d6f65fae04a7ee91be42425c9f5c15df`. Replacement of the previous 4b93a4e binary preserved a verified mission. The SDK probes still emitted the deployment target warning recorded below.
+
+- The suite passed 10 units, compiler and platform probes, 61 mission, 22 terminal, 8 finance, 11 protocol and 4 client boundary tests. The stress test ran 12 missions with four concurrent workspaces.
+- Separate PTY checks matched expected screen text on 77 routes at 11 sizes. Another 33 cases covered three-role pin persistence for nine protocols and field boundaries. The agents used disposable local data.
+- Ghostty 1.4.0 window captures covered 42 by 12, 72 by 16, 103 by 24 and 122 by 30 cells. Maximized and fullscreen launches measured 183 by 48 and 183 by 54. All used one Retina display. Screen captures and terminal logs remain local.
+- The 120-second terminal soak completed 277 offline missions and 554 frame checks. Peak terminal RSS was 5,328 KiB. The navigation probe measured a median 1.349 ms on this host.
+- Stage 5 remains incomplete. Repeat on Debian ARM64, other physical displays and scales, with assistive technology and live providers. No Foundation release package was tested.
+
 ## Interactive terminal at 96d0ec3
 
 On macOS ARM64 with Foundation 1.7.10, `make test` passed 10 Foundation units, platform and compiler probes, 61 mission cases, 14 terminal cases, 8 financial cases, 11 protocol cases and 4 client boundary cases. The terminal suite covers resizing, command confirmation, stale state, wizard saves, cancellation and navigation during work. Some probe links warned about macOS 28.0 objects targeting 27.3.

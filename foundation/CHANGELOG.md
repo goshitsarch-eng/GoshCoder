@@ -6,6 +6,9 @@ GoshCoder Foundation is under development. The [terminal tour](README.md#follow-
 
 ## Changes
 
+- Fixed clipped wizard guidance, shortcut alignment, excess scrolling and incomplete budget display in compact terminals.
+- The wizard refuses edits that would silently drop characters. Press Ctrl+U to retry.
+
 - Added a native Foundation dashboard with team status, searchable commands and a nine-step local policy wizard.
 - Added confirmed mission controls, stale confirmation checks and keyboard tests in real terminals.
 
