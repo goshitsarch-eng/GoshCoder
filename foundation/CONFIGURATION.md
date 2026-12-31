@@ -6,7 +6,7 @@ Create policy/ outside tracked source in a fresh bare clone. Restrict the direct
 |---|---|
 | objective | Requirements and acceptance criteria for the operator and Lead |
 | file | Existing regular Git blob, mode 100644. Nested paths such as `Sources/Math/Result.fn` are allowed |
-| context | Optional list of 1–16 additional read-only paths, one per line. The quoted reference block must fit in 256 KiB |
+| context | Optional list of 1 to 16 additional read-only paths, one per line. The quoted reference block must fit in 256 KiB |
 | requests | Mission cap from 3 through 100, including unsuccessful role dispatches |
 | caps | Optional lines such as `coder 3` or `sandbox 5`. Accepted groups include lead, coder, advisor, specialist, sandbox, @native, @ollama and @openai-local |
 | lead | Returns a plan proposal |
@@ -58,7 +58,7 @@ provider.openai 20000
 warn 80
 ```
 
-Include a row for every enabled role giving the per-attempt reservation and total cap. Mission cap is required. Adapter and provider caps are optional. Use the provider row only with a corresponding fourth model pin. Warning percentage is optional (1–100). Values up to 10¹² micro-USD are accepted. Enter zero only for a known zero-cost operation. Request caps apply independently.
+Include a row for every enabled role giving the per-attempt reservation and total cap. Mission cap is required. Adapter and provider caps are optional. Use the provider row only with a corresponding fourth model pin. Warning percentage is optional (1 to 100). Values up to 10¹² micro-USD are accepted. Enter zero only for a known zero-cost operation. Request caps apply independently.
 
 Before dispatch, the controller journals the full reservation and sends X-GoshCoder-Max-MicroUSD to the local endpoint. An interrupted or failed call retains its reservation. This bounds the controller ledger. A server can ignore that header. Use only trusted unmetered fixtures until enforceable upstream billing limits exist.
 

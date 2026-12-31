@@ -1,16 +1,24 @@
 # GoshCoder Foundation
 
-Terminal-only engineering controller for isolated local Git assignments. The current build handles one or two existing text files per mission. It can run sandboxed commands or query compatible loopback model servers. An optional [subscription test](CONFIGURATION.md#subscription-test) exercises Codex and Antigravity on a synthetic assignment. It has no release or production approval.
+GoshCoder Foundation is a native, terminal-first engineering orchestrator written in Foundation. The Engineering Lead proposes a plan, the Coder changes one or two existing files, and the Advisor reviews the result. The controller owns verification, spending limits and local Git operations.
+
+**Development build** · [Try it offline](#build-and-try-it) · [Terminal tour](#follow-a-mission) · [Verification results](VERIFICATION.md) · [Released Rust application](../README.md#installation)
+
+![Foundation plan panel showing the assignment, exclusions, base commit, verification rule, six-request budget and completion criteria](../docs/screenshots/foundation-plan.png)
+
+Use a disposable bare repository and non-sensitive inputs. The controller can fast-forward local `main` after authorization. It has no remote publication command. Read the [security limits](SECURITY-REVIEW.md) before connecting a model server.
 
 ## Build and try it
 
-From the GoshCoder checkout, run `cd foundation` first. The Rust project and historical release files remain at the repository root.
+The offline example uses scripted roles and needs no model account. It creates a temporary repository, changes `solution.txt` from `0` to `42` and leaves the result available for inspection.
 
-Use a disposable repository with non-sensitive text. Tested on macOS arm64 with Foundation 1.7.10, Apple developer command line tools, sandbox-exec, curl, make and Python 3.11 or later. The compiler test needs the [native compiler path](CONFIGURATION.md#foundation-check). See [security limits](SECURITY-REVIEW.md) before using your own inputs.
+### macOS ARM64
+
+Start at the repository root. The tested setup uses Foundation 1.7.10, Apple developer command line tools, sandbox-exec, curl, make and Python 3.11 or later. The compiler test needs the [native compiler path](CONFIGURATION.md#foundation-check).
 
 ```sh
-make test
-make reproduce
+cd foundation
+make build
 app="$PWD/goshcoder"
 work=$(sh tests/fixture.sh)
 cd "$work"
@@ -20,23 +28,40 @@ cd "$work"
 "$app" config
 ```
 
-Review the objective, role programs and verification command in policy/. To authorize that assignment including local integration, run the following commands in the same shell.
+Inspect the plan and the files in `policy/`. If the scope and commands look right, authorize the assignment and local integration in the same shell.
 
 ```sh
 "$app" authorize
 "$app" run
-"$app" status
+"$app" status --json
 "$app" diff
+git show main:solution.txt
 "$app" tui
 ```
 
-The offline fixture changes solution.txt from 0 to 42. Check the integrated object with `git show main:solution.txt`. The example keeps its temporary workspace for inspection. The original source checkout stays separate.
+Expect `"phase":"merged"` and a final file containing `42`. Press `q` to exit the dashboard. Run `make test` and `make reproduce` from the checkout’s `foundation/` directory to check the suite and compare two clean builds.
 
 For a private install, copy the built goshcoder executable into a new directory on PATH. Keep the previous binary and workspace together. There is no in-place journal upgrade procedure.
 
 ### Debian ARM64
 
 On a disposable Debian 13 ARM64 host with Foundation 1.7.10, Bash, bubblewrap 0.12, unprivileged user namespaces, clang, GCC, Git, curl, shasum, Python 3 and make, run `make linux-test` as an ordinary user. This tests a private source copy and removes it. To keep a binary, copy the foundation directory into a fresh build directory, replace `target macos` with `target linux` in that copy of foundation.lock and run `make build`. The tested runtime uses Debian ARM64 library paths. Windows and other Linux targets remain unsupported.
+
+## Follow a mission
+
+These screenshots show a separate offline exercise captured from [build be548aa](https://github.com/goshitsarch-eng/GoshCoder/tree/be548aa/foundation) on macOS ARM64. The scripted Coder had to return the sum of 17 and 25 in `example.fn`. The engine ran the real Foundation compiler.
+
+**1. Check the plan.** The Home panel shows the target, base commit and remaining authorization step. Press `2` for the Plan panel shown above. This mission allowed six requests, including retries.
+
+![Home panel showing the planned mission, local main target and pending authorization](../docs/screenshots/foundation-overview.png)
+
+**2. Inspect the correction.** The compiler rejected a string where the function required an integer. The Coder supplied a typed sum function on the second attempt. Press `3` to inspect the diff. At this checkpoint the controller has recorded approval and local integration is still pending.
+
+![Diff panel at checkpoint showing the new sum function and a call with arguments 17 and 25](../docs/screenshots/foundation-diff.png)
+
+**3. Trace the decision.** Press `6` for the event log. Event 8 records the failed check. Event 12 records successful verification of the revision. Approval follows at event 14 and local integration at event 18.
+
+![Event log showing verification failure, revision, a passing check, Advisor approval, checkpoint and local merge](../docs/screenshots/foundation-events.png)
 
 ## Operate a mission
 
@@ -48,5 +73,9 @@ Run commands in the root of a trusted, disposable bare repository with a direct 
 - `usage` shows financial reservations when configured. Use [financial reconciliation](CONFIGURATION.md#financial-reservations) before archival.
 - `cancel` requests a stop at a controller boundary. The current child can run until its timeout. If the branch has already moved to the checkpoint, resume to reconcile the journal. A terminal mission refuses cancellation. A divergent target causes `merge` to exit unsuccessfully.
 - `archive` moves a terminal mission into archive/ under its ID. Checkpoint refs remain available. A new setup gets a fresh identity.
+
+## Connect models and set limits
+
+The [provider guide](CONFIGURATION.md#local-model-adapters) covers nine loopback formats and explicit model pins. The [subscription test](CONFIGURATION.md#subscription-test) uses Codex and Antigravity on a fixed synthetic task and consumes account quota. [Financial reservations](CONFIGURATION.md#financial-reservations) limit what the controller can reserve. A server must enforce its own billing limits.
 
 See [configuration and providers](CONFIGURATION.md), [recovery](VERIFICATION.md), [architecture](ARCHITECTURE.md), [compiler evidence](FOUNDATION-CAPABILITIES.md), [parity](FEATURE-PARITY.md) and [open work](ROADMAP.md).

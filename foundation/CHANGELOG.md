@@ -1,5 +1,11 @@
 # Unreleased
 
+## Summary
+
+GoshCoder Foundation is under development. The [terminal tour](README.md#follow-a-mission) follows an offline mission through correction and local integration.
+
+## Changes
+
 - Added Debian ARM64 isolation, seven more local wire formats, catalog lookup and a live rejection fixture.
 - Added micro-USD reservation limits, usage warnings, operator receipts and install/resume checks.
 - Added evidence freshness labels to Tests and Review and matching booleans to `status --json`.
@@ -12,4 +18,6 @@
 - Added compiler, recovery, process isolation, Git and terminal tests.
 - Added an opt-in Luna and Helium subscription test, model pinning, usage reporting and journal-driven terminal refresh.
 
-No releases have been published from this repository.
+## Known issues
+
+Foundation has no published release. Direct vendor billing, Windows isolation and sustained live testing remain open. See the [release decision](VERIFICATION.md#platform-checkpoint-at-5a7830d).

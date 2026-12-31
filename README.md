@@ -1,18 +1,27 @@
 # GoshCoder
 
-> **[GoshCoder Foundation](foundation/README.md)** is the terminal-only successor under development. Its [build and test guide](foundation/README.md#build-and-try-it) covers the native macOS arm64 build and a disposable local mission. See the [feature comparison](foundation/FEATURE-PARITY.md) and [security limits](foundation/SECURITY-REVIEW.md) before trying it. The instructions below cover the released Rust application.
+GoshCoder coordinates a coding team in your terminal. The Engineering Lead plans the work, the Coder proposes changes, and the Advisor reviews them. A deterministic controller decides when the work can advance.
 
-GoshCoder is a terminal coding agent written in Rust. It combines direct access to model provider application programming interfaces (APIs) with the coding agents you already have installed, and it can run a three-model engineering team unattended: a Coder that does the work, an Advisor that reviews it, and an Engineering Lead that settles disputes and directs recovery, all scheduled by a deterministic Rust engine. It runs as a single binary on Linux, macOS, and Windows.
+| Choose a version | Where to start |
+| --- | --- |
+| **GoshCoder 3.0.2** · Released Rust application for Linux, macOS and Windows | [Install](#installation) · [Quick start](#quick-start) · [User guide](docs/guide.md) |
+| **GoshCoder Foundation** · Development build tested on macOS and Debian ARM64 | [Build and try it](foundation/README.md#build-and-try-it) · [Terminal tour](foundation/README.md#follow-a-mission) · [Security limits](foundation/SECURITY-REVIEW.md) |
 
-![GoshCoder 3.0 terminal interface showing the mission sidebar](docs/screenshots/tui-240-sidebar.png)
+## GoshCoder Foundation
 
-The sidebar screenshot predates 3.0; the nine-step wizard screenshots in the [user guide](docs/guide.md) and [mission guide](docs/mission-guide.md) were captured from the 3.0.0 release candidate. See the known limitations below.
+The native Foundation build runs a mission in an isolated local Git repository. Review the plan and request budget before authorizing work. The controller runs verification, checks the Advisor's decision against the same source, and records a checkpoint before moving local `main`.
+
+![Foundation terminal overview waiting for operator authorization to change example.fn, with one of six requests used](docs/screenshots/foundation-overview.png)
+
+This offline example used scripted roles. [Follow the mission](foundation/README.md#follow-a-mission) through a failed compiler check, a correction and a local merge. See the [feature comparison](foundation/FEATURE-PARITY.md) for the capabilities still under development.
 
 ## Overview
 
-GoshCoder supports two ways of reaching a model:
+The remaining sections cover the **released Rust application**. Its installers provide GoshCoder 3.0.2.
 
-1. Configure an API key, gateway, or ambient cloud credentials for one of the model API and gateway providers in the catalog.
+There are two ways to reach a model.
+
+1. Configure an application programming interface (API) key, gateway or cloud credentials for a provider in the catalog.
 2. Select an installed coding agent and use its existing sign-in. GoshCoder drives Claude Code, Codex, Muse Code, GitHub Copilot CLI, Grok Build, Kimi Code CLI, Mistral Vibe, OpenCode, Devin, Kiro, and Antigravity as child processes.
 
 The second option keeps subscription credentials inside each vendor's own command line interface (CLI). GoshCoder does not sign in to those subscriptions itself. The only built-in subscription-style sign-in is `goshcoder auth login openrouter`, which uses OpenRouter's flow to create an ordinary metered OpenRouter API key.
@@ -185,7 +194,7 @@ A mission's record is `missions/<workspace key>/mission.json` with an append-onl
 
 - Subscription-backed use requires the corresponding vendor CLI to be installed and signed in. GoshCoder cannot verify every third-party CLI version or every vendor's terms for external automation.
 - Provider and model availability depends on your account, region, gateway, and the installed agent version. A catalog entry does not prove that a model is available to you.
-- The nine-step wizard screenshots are from the 3.0.0 release candidate; the sidebar screenshot and the other handbook images are release artifacts from 2.4.0 and earlier and do not show the mission sidebar.
+- The [mission guide](docs/mission-guide.md) shows the nine-step wizard from the 3.0.0 release candidate. Older handbook images show 2.x. The Foundation screenshots show a separate development build.
 - The quality of reviews and decisions depends on the configured models. The engine makes the process deterministic and bounded; it does not make a model's judgment correct.
 - The documentation evidence records distinguish repository tests and release acceptance from production behavior. Passing tests do not establish security, reliability, accessibility, or production readiness.
 
@@ -195,4 +204,4 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md) before changing code or documentation. U
 
 ## License
 
-GoshCoder is licensed under the [MIT License](LICENSE). It is a Rust reimplementation derived from [pi](https://github.com/earendil-works/pi), and it is not affiliated with or endorsed by the pi project or the other projects credited in [NOTICE](NOTICE). Report GoshCoder defects in this repository rather than upstream.
+GoshCoder is licensed under the [MIT License](LICENSE). The released Rust application is a reimplementation derived from [pi](https://github.com/earendil-works/pi), and it is not affiliated with or endorsed by the pi project or the other projects credited in [NOTICE](NOTICE). Report GoshCoder defects in this repository rather than upstream.

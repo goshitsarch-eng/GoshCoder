@@ -18,7 +18,7 @@ Cases include happy path, failed verification followed by repair, rejected revie
 
 ## Platform checkpoint at 5a7830d
 
-**Release decision — hold.** The local paths passed. Direct vendor credentials and billing, general external-agent confinement, a sustained live soak, Windows isolation, independent security review and release packaging remain open. No tag or release was created.
+**Release on hold.** The local paths passed. Direct vendor credentials and billing, general external-agent confinement, a sustained live soak, Windows isolation, independent security review and release packaging remain open. No tag or release was created.
 
 Foundation 1.7.10, C backend. Each platform passed check, format, lint, 8 unit cases, platform and positive compile probes, 6 expected compile failures, 61 mission cases, 8 finance cases, 11 protocol cases and 4 offline client cases. These include a denied connection to a host listener and failed cross-event receipt reuse. Two isolated builds matched the tested binary per platform.
 
