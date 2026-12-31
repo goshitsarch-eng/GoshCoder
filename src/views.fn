@@ -125,13 +125,18 @@ task readKeys($input own terminal.Reader, $out Sender<keyEvent>) void {
                 const n = keys.Len() else { return }
                 if n == 0 continue
                 const key = keys.At(n - 1) else { return }
-                if key == 113 || key == 3 || key == 4 return
                 keyEvent { key = u64.From(key) width = 0 height = 0 }
             }
         }
+        const quit = quitting(change.key)
         const delivered = out.send(change)
         delivered else { return }
+        if quit return
     }
+}
+
+fn quitting(key u64) bool {
+    key == 113 || key == 3 || key == 4
 }
 
 task display($keys Receiver<keyEvent>, size terminal.Size, $esc String) void {
@@ -153,6 +158,7 @@ task display($keys Receiver<keyEvent>, size terminal.Size, $esc String) void {
             const event = inbox.receive(): {
                 dirty = true
                 const key = event.key
+                if quitting(key) return
                 if key == 0 { width = event.width height = event.height }
                 if key >= 49 && key <= 57 { page = key - 49 offset = 0 }
                 if key == 106 || key == 66 { offset += 1 }

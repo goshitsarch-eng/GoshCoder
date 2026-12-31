@@ -12,12 +12,28 @@ def soak(seconds):
     ui=None
     def cli(*args):
         return sp.check_output([binary,*args],cwd=root,timeout=20)
-    def receive(fragment):
+    def receive(panel,phase):
         until=time.monotonic()+5
         data=b''
-        while fragment not in data and time.monotonic()<until:
-            if select.select([master],[],[],.2)[0]: data+=os.read(master,32768)
-        if fragment not in data: raise RuntimeError('missing terminal response')
+        while time.monotonic()<until:
+            if not select.select([master],[],[],.2)[0]: continue
+            data+=os.read(master,32768)
+            for frame in data.split(b'\x1b[2J'):
+                if (b'GoshCoder   /   '+panel in frame and
+                    b'  '+phase+b'   |' in frame and b'q quit' in frame):
+                    return
+        raise RuntimeError('missing complete terminal panel '+panel.decode())
+    def shutdown():
+        # Keep consuming the PTY as a terminal emulator would through restoration.
+        os.write(master,b'q')
+        deadline=time.monotonic()+5
+        output=b''
+        while time.monotonic()<deadline:
+            if select.select([master],[],[],.05)[0]:
+                output+=os.read(master,32768)
+            if ui.poll() is not None and b'\x1b[?1049l' in output: break
+        if ui.poll()!=0 or b'\x1b[?25h' not in output or b'\x1b[?1049l' not in output:
+            raise RuntimeError('terminal did not exit cleanly and restore the screen')
     start=time.monotonic()
     missions=set()
     frames=0
@@ -37,7 +53,7 @@ def soak(seconds):
             if ui is None:
                 ui=sp.Popen([binary,'tui'],cwd=root,stdin=slave,stdout=slave,stderr=slave)
             else: os.write(master,b'1')
-            receive(b'authorized')
+            receive(b'overview',b'authorized')
             cli('run')
             snap=json.loads(cli('status','--json'))
             if snap['mission'] in missions or snap['phase']!='merged' or snap['requests']!=4:
@@ -47,15 +63,14 @@ def soak(seconds):
             if b'verification-exit-1' not in cli('events'): raise RuntimeError('missing failure')
             tick=time.monotonic()
             os.write(master,b'6')
-            receive(b'merged')
+            receive(b'events',b'merged')
             max_ui=max(max_ui,time.monotonic()-tick)
             frames+=2
             peak=max(peak,int(sp.check_output(['ps','-o','rss=','-p',str(ui.pid)])))
             missions.add(snap['mission'])
             cli('archive')
             if number%25==0: print(json.dumps(dict(missions=number,elapsed=round(time.monotonic()-start,2),peak_ui_kib=peak)),flush=True)
-        os.write(master,b'q')
-        if ui.wait(timeout=5)!=0: raise RuntimeError('TUI exited abnormally')
+        shutdown()
         sp.run(['git','fsck','--no-progress'],cwd=root,check=True,stdout=sp.DEVNULL)
         print(json.dumps(dict(passed=True,missions=len(missions),elapsed=round(time.monotonic()-start,3),
               frames=frames,max_refresh_ms=round(1000*max_ui,3),peak_ui_kib=peak,
