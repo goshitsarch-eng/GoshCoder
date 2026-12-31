@@ -28,6 +28,7 @@ fn validCaps() bool {
         if len(fields) != 2 return false
         const amount = parse.U64(fields[1]) else { return false }
         if amount > limit() return false
+        if transportKnown(fields[0]) continue
         match fields[0] {
             "lead" | "coder" | "advisor" | "@openai-local" | "@ollama": { continue }
             "arbitrator" | "specialist" | "@native" | "sandbox": { continue }

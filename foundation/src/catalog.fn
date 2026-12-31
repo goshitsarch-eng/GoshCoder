@@ -1,0 +1,70 @@
+package gosh.coder
+import std.json
+import std.text
+
+// Preserve provider identity. CLI subscription names removed in 2.x are never
+// reinterpreted as API accounts, even if present in the generated layer.
+fn removedAccount(name String) bool {
+    name == "openai-codex" || name == "github-copilot" || name == "meta-muse" ||
+        name == "grok-cli"
+}
+
+fn catalogEntry(dir String, layer String, provider String, id String) Option<json.Value> {
+    const path = dir + "/catalog" + layer + ".json"
+    const root = json.Parse(read(path)) else { return .None }
+    const group = property($root, provider)
+    .Some(property($group, id))
+}
+
+fn applyFields($base json.Value, $patch json.Value) Option<json.Value> {
+    const object = match base {
+        Object(value): value
+        _: { return .None }
+    }
+    var result = object
+    match patch {
+        Null: {}
+        Object(value): {
+            var fields = value
+            while fields.Len() > 0 {
+                const taken = fields.PopFront() else { return .None }
+                var item = taken
+                if item.Key == "provider" || item.Key == "id" return .None
+                discard result.Take(item.Key)
+                const key = text.Copy(item.Key)
+                const changed = replace item.Value with .Null
+                result.Set($key, $changed) else { return .None }
+            }
+        }
+        _: { return .None }
+    }
+    .Some(.Object(result))
+}
+
+fn modelMetadata(dir String, provider String, id String) Option<String> {
+    if removedAccount(provider) return .None
+    const retired = catalogEntry(dir, "_retired", provider, id) else { return .None }
+    match retired { Null: {} _: { return .None } }
+    const generated = catalogEntry(dir, "", provider, id) else { return .None }
+    const primary = match generated {
+        Null: {
+            const extra = catalogEntry(dir, "_extra", provider, id) else { return .None }
+            extra
+        }
+        Object(value): json.Value.Object(value)
+        _: { return .None }
+    }
+    const patch = catalogEntry(dir, "_overrides", provider, id) else { return .None }
+    const model = applyFields($primary, $patch) else { return .None }
+    const raw = json.Stringify($model) else { return .None }
+    const first = json.Parse(raw) else { return .None }
+    const second = json.Parse(raw) else { return .None }
+    if stringField($first, "provider") != provider || stringField($second, "id") != id return .None
+    .Some(raw)
+}
+
+fn catalog(dir String, provider String, id String) i32 {
+    const info = modelMetadata(dir, provider, id) else { return 1 }
+    print(info)
+    0
+}

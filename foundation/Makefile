@@ -11,6 +11,8 @@ test: build
 	foundation test . --backend c --native native.c
 	sh tests/probes/check.sh
 	python3 tests/integration.py
+	python3 tests/finance.py
+	python3 tests/protocols.py
 	python3 tests/live/test_boundary.py
 
 reproduce:
@@ -20,3 +22,13 @@ reproduce:
 audit:
 	python3 audit/index.py
 	git diff --exit-code -- audit/*.tsv
+
+.PHONY: linux-test local-acceptance
+linux-test:
+	sh tests/linux.sh
+
+local-acceptance: test
+	python3 tests/install.py
+	python3 tests/catalog.py --all
+	python3 tests/stress.py
+	sh tests/reproduce.sh

@@ -47,3 +47,12 @@ test "assignment paths are literal repository keys" {
         expect(!validName(path))
     }
 }
+
+test "refusals and partial output cannot become review decisions" {
+    const raw = "{\"status\":\"completed\",\"output\":[{\"type\":\"message\"," +
+        "\"content\":[{\"type\":\"refusal\",\"text\":\"APPROVE\"}]}]}"
+    expect(wireReply("@responses-local", raw) == "")
+    const stop = "{\"stop_reason\":\"max_tokens\"," +
+        "\"content\":[{\"type\":\"text\",\"text\":\"APPROVE\"}]}"
+    expect(wireReply("@anthropic-local", stop) == "")
+}

@@ -15,8 +15,13 @@ fn limit() u64 {
 }
 fn optionalPolicy() String {
     const root = process.WorkingDirectory() else { return "" }
-    if !validCaps() return ""
+    if !validRoutes() || !validCaps() return ""
     var data = digest(root + digest(read("policy/caps")))
+    if exists("policy/finance") {
+        const terms = financialPolicy()
+        if terms == "" return ""
+        data = digest(data + "finance" + terms)
+    }
     if exists("policy/context") {
         const names = contextNames()
         if names == "" return ""
@@ -96,6 +101,8 @@ fn distinctRoles() bool {
 }
 
 fn setup() bool {
+    if hostPlatform() == 0 return false
+    if hostPlatform() == 2 && !exists("/usr/bin/bwrap") return false
     if exists("mission") || git(["rev-parse", "--is-bare-repository"]) != "true" return false
     if !offlineTarget() || limit() < 3 return false
     if !distinctRoles() return false

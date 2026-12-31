@@ -1,0 +1,63 @@
+package gosh.coder
+import std.text
+
+extern c fn hostPlatform() i32 as gc_platform
+
+fn sandboxName() String {
+    match hostPlatform() {
+        1: "macos-sandbox"
+        2: "linux-bubblewrap"
+        _: "unsupported"
+    }
+}
+
+// Debian ARM64. No host root, home, working tree, procfs or inherited network.
+// Only the selected program, runtime libraries and one immutable input are mounted.
+fn isolatedShell(path String, program String, seq u64) outcome {
+    if hostPlatform() == 1 {
+        return execute("/usr/bin/sandbox-exec", [
+                "-D", "INPUT=" + path, "-p", confinement(),
+                "/bin/bash", "--noprofile", "--norc", "-c", text.Copy(program),
+                "goshcoder", text.Copy(path)
+            ], 5000)
+    }
+    if hostPlatform() != 2 return failed()
+    execute("/usr/bin/bwrap", [
+            "--unshare-all", "--unshare-user",
+            "--disable-userns", "--die-with-parent", "--new-session",
+            "--cap-drop", "ALL", "--clearenv", "--setenv", "PATH", "/bin",
+            "--ro-bind", "/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
+            "--ro-bind", "/lib/ld-linux-aarch64.so.1", "/lib/ld-linux-aarch64.so.1",
+            "--ro-bind", "/bin/bash", "/bin/bash", "--ro-bind", "/bin/cat", "/bin/cat",
+            "--ro-bind", "/bin/sleep", "/bin/sleep", "--ro-bind", "/usr/bin/grep", "/bin/grep",
+            "--ro-bind", text.Copy(path), f"/input-${seq}", "--dev", "/dev",
+            "--remount-ro", "/", "--chdir", "/", "--", "/bin/bash",
+            "--noprofile", "--norc", "-c", text.Copy(program), "goshcoder", f"/input-${seq}"
+        ], 5000)
+}
+
+fn linuxBinary(binary String, path String, compiler bool) outcome {
+    if hostPlatform() != 2 return failed()
+    if compiler {
+        return captureOutput("/usr/bin/bwrap", [
+                "--unshare-all", "--unshare-user",
+                "--disable-userns", "--die-with-parent", "--new-session",
+                "--cap-drop", "ALL", "--clearenv",
+                "--ro-bind", "/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
+                "--ro-bind", "/lib/ld-linux-aarch64.so.1", "/lib/ld-linux-aarch64.so.1",
+                "--ro-bind", text.Copy(binary), "/program",
+                "--ro-bind", text.Copy(path), "/input.fn",
+                "--dev", "/dev", "--remount-ro", "/", "--chdir", "/",
+                "--", "/program", "check", "/input.fn"], 15000, true)
+    }
+    execute("/usr/bin/bwrap", [
+            "--unshare-all", "--unshare-user",
+            "--disable-userns", "--die-with-parent", "--new-session",
+            "--cap-drop", "ALL", "--clearenv",
+            "--ro-bind", "/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
+            "--ro-bind", "/lib/ld-linux-aarch64.so.1", "/lib/ld-linux-aarch64.so.1",
+            "--ro-bind", text.Copy(binary), "/program",
+            "--ro-bind", text.Copy(path), "/input",
+            "--dev", "/dev", "--remount-ro", "/", "--chdir", "/",
+            "--", "/program", "/input"], 5000)
+}

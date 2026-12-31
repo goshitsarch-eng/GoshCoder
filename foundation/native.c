@@ -1,3 +1,7 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#endif
+#include <fcntl.h>
 // Keep the workspace lock until process exit, including error paths.
 #include <sys/file.h>
 #include <sys/stat.h>
@@ -16,4 +20,15 @@ int gc_detach_input(void) {
     int ok = dup2(fd, STDIN_FILENO) >= 0;
     close(fd);
     return ok;
+}
+
+/* Select an isolation backend by compilation target, never by worker input. */
+int gc_platform(void) {
+#if defined(__APPLE__)
+    return 1;
+#elif defined(__linux__) && defined(__aarch64__)
+    return 2;
+#else
+    return 0;
+#endif
 }

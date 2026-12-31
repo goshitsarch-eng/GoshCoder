@@ -1,0 +1,140 @@
+package gosh.coder
+import std.parse
+import std.split
+import std.text
+
+// Fixed upper bounds in millionths of a USD. At most 100 reservations.
+fn money(raw String) Option<u64> {
+    if text.ByteLen(raw) > 13 return .None
+    const value = parse.U64(raw) else { return .None }
+    if value > 1000000000000 return .None
+    .Some(value)
+}
+
+fn chargeKey(key String) bool {
+    key == "mission" || key == "sandbox" || key == "@native" ||
+        transportKnown(key) || providerCap(key)
+}
+
+fn validRow(row [String]) bool {
+    if len(row) < 2 return false
+    const first = money(row[1]) else { return false }
+    if chargeKey(row[0]) return len(row) == 2
+    if len(row) != 3 || instruction(row[0]) == "" return false
+    const ceiling = money(row[2]) else { return false }
+    first <= ceiling
+}
+
+fn financialPolicy() String {
+    const raw = read("policy/finance")
+    if text.ByteLen(raw) > 4096 return ""
+    var keys = " "
+    for line in split.Lines(raw) {
+        const row = split.Fields(line)
+        if len(row) == 0 continue
+        if !validRow(row) || text.Contains(keys, " " + row[0] + " ") return ""
+        keys += row[0] + " "
+    }
+    if !text.Contains(keys, " mission ") return ""
+    for role in ["lead", "coder", "advisor", "specialist", "arbitrator"] {
+        if role == "specialist" && !paired() continue
+        if role == "arbitrator" && !exists("policy/arbitrator") continue
+        if !text.Contains(keys, " " + role + " ") return ""
+    }
+    digest(raw)
+}
+
+fn term(key String, column usize) Option<u64> {
+    for line in split.Lines(read("policy/finance")) {
+        const row = split.Fields(line)
+        if len(row) > column && row[0] == key return money(row[column])
+    }
+    .None
+}
+
+// Uncertain outcomes stay charged. Only the linked reservation records count.
+fn reserved(s state, key String) Option<u64> {
+    var total u64 = 0
+    for i in 1..s.seq + 1 {
+        const fields = split.Fields(read(f"mission/events/${i}"))
+        if len(fields) < 7 return .None
+        if !reserves(fields[1]) continue
+        if len(fields) != 10 || fields[6] != "reserved" return .None
+        const role = roleOf(fields[1])
+        const amount = money(fields[8]) else { return .None }
+        const expected = term(role, 1) else { return .None }
+        if expected != amount || billingGroup(role) != fields[7] return .None
+        if key == "mission" || key == role || key == fields[7] || key == providerKey(role) {
+            total += amount
+        }
+    }
+    .Some(total)
+}
+
+fn reservation(s state, role String, label String) Option<String> {
+    const detail = "reserved " + label
+    if !exists("policy/finance") return .Some(detail)
+    if fingerprint() != s.policy return .None
+    const price = term(role, 1) else { return .None }
+    for key in ["mission", text.Copy(role), text.Copy(label), providerKey(role)] {
+        if key == "" continue
+        const column usize = if key == role { 2 } else { 1 }
+        const cap = term(key, column) else {
+            if key == label || key == providerKey(role) continue
+            return .None
+        }
+        const spent = reserved(s, key) else { return .None }
+        if spent + price > cap {
+            print("Financial limit reached for " + key)
+            return .None
+        }
+    }
+    .Some(detail + f" ${price}")
+}
+
+fn financePlan() String {
+    if !exists("policy/finance") return ""
+    "\nReservation limits (micro-USD)\n" + read("policy/finance")
+}
+
+fn reservedJson(s state) String {
+    if !exists("policy/finance") || s.policy != fingerprint() return "null"
+    const amount = reserved(s, "mission") else { return "null" }
+    f"${amount}"
+}
+
+fn financeReport(s state) String {
+    if !exists("policy/finance") return ""
+    const cap = term("mission", 1) else { return "\nInvalid financial policy" }
+    const used = reservedJson(s)
+    if used == "null" return "\nReservation ledger unavailable"
+    f"\nReserved ${used} / ${cap} micro-USD"
+}
+
+fn providerId(role String) String {
+    for line in split.Lines(read("policy/models")) {
+        const parts = split.Fields(line)
+        if len(parts) == 4 && parts[0] == role return text.Copy(parts[3])
+    }
+    ""
+}
+
+fn providerKey(role String) String {
+    const name = providerId(role)
+    if name == "" return ""
+    "provider." + name
+}
+
+fn providerCap(key String) bool {
+    if !text.StartsWith(key, "provider.") return false
+    for role in ["lead", "coder", "advisor", "specialist", "arbitrator"] {
+        if providerKey(role) == key return true
+    }
+    false
+}
+
+fn limitHeader(role String) String {
+    if !exists("policy/finance") return "X-GoshCoder-Billing: local"
+    const amount = term(role, 1) else { return "X-GoshCoder-Billing: denied" }
+    f"X-GoshCoder-Max-MicroUSD: ${amount}"
+}

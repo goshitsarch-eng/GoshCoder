@@ -26,11 +26,7 @@ fn dispatch(role String, input String, seq u64) outcome {
         nativeCall(role, path)
     } else if text.StartsWith(text.Trim(program), "@") {
         modelCall(role, program, input, seq)
-    } else { execute("/usr/bin/sandbox-exec", [
-                "-D", "INPUT=" + path, "-p", confinement(),
-                "/bin/bash", "--noprofile", "--norc", "-c", text.Copy(program),
-                "goshcoder", text.Copy(path)
-            ], 5000) }
+    } else { isolatedShell(path, program, seq) }
     if !write(f"mission/output-${seq}", result.body) return failed()
     result
 }
@@ -43,9 +39,10 @@ fn reserve(s state, phase String) bool {
     const group = billingGroup(roleOf(phase))
     const label = match group {
         "@ollama" | "@openai-local" | "@native" | "sandbox": text.Copy(group)
-        _: "unsupported"
+        _: if transportKnown(group) { text.Copy(group) } else { "unsupported" }
     }
-    record(s, phase, s.object, "reserved " + label)
+    const detail = reservation(s, roleOf(phase), label) else { return false }
+    record(s, phase, s.object, detail)
 }
 
 fn plan(s state) bool {
@@ -60,7 +57,8 @@ fn plan(s state) bool {
         "\nDependency     " + s.base +
         "\nVerification   policy/verify must exit zero on the exact replacement" +
         "\nRisk           Local branch change, operator authorization required" +
-        f"\nBudget         ${limit()} total requests including retries" +
+        f"\nBudget         ${limit()} total requests including retries" + financePlan() +
+        "\nModel pins     " + read("policy/models") +
         "\nCompletion     Independent approval, checkpoint, local main fast-forward"
     if !write("mission/plan", planText) return false
     recordNext("planning", "planned", digest(planText), "awaiting-authorization")

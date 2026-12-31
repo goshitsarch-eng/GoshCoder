@@ -49,6 +49,7 @@ target macos
 package gosh.coder 1.0.0 sha256:0000000000000000000000000000000000000000000000000000000000000000 path ../engine
 edge test.worker gosh.coder
 LOCK
+if [ "$(uname -s)" = Linux ]; then sed -i "s/target macos/target linux/" foundation.lock; fi
 foundation package update . --offline
 for type in candidate verified reviewed; do
     cat >src/main.fn <<CASE

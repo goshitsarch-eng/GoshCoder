@@ -162,6 +162,18 @@ class Mission(unittest.TestCase):
         self.call('run',False)
         self.unchanged()
 
+    def test_worker_cannot_connect_to_host(self):
+        import socket
+        with socket.socket() as listener:
+            listener.bind(('127.0.0.1',0))
+            listener.listen(1)
+            port=listener.getsockname()[1]
+            self.start(coder=f'echo forbidden >/dev/tcp/127.0.0.1/{port} && exit 9; echo 42')
+            self.call('run')
+            listener.settimeout(.1)
+            with self.assertRaises(TimeoutError):
+                listener.accept()
+
     def test_sandbox(self):
         marker=self.root.parent/'private'
         marker.write_text('private test fixture')

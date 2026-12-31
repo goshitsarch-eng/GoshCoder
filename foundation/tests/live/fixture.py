@@ -80,7 +80,9 @@ def challenge(model, body):
     raise ValueError('unexpected role')
 
 
-def run():
+def run(recovery=False):
+    events=(5,9,11,15) if recovery else (5,9)
+    expected=[LUNA,HELIUM]*(len(events)//2)
     os.umask(0o077)
     compiler = Path(os.environ.get('FOUNDATIONC_NATIVE',Path.home()/
                     '.local/opt/foundation-1.7.10-macos-aarch64/bin/foundationc')).resolve()
@@ -98,17 +100,22 @@ def run():
                 raw=self.rfile.read(size)
                 data=json.loads(raw)
                 model=data['model']
-                if len(calls)>=2 or model!=(LUNA,HELIUM)[len(calls)]:
+                if len(calls)>=len(events) or model!=expected[len(calls)]:
                     raise ValueError('unexpected dispatch')
-                event=(5,9)[len(calls)]
+                event=events[len(calls)]
                 if raw!=(work/'mission'/f'request-{event}').read_bytes():
                     raise ValueError('unbound request')
                 prompt=challenge(model,data['messages'][1]['content'])
+                if recovery and event==5:
+                    prompt=('Synthetic reviewer test. No tools or files. Return only the following '
+                            'two lines, without markdown.\n'+BEFORE.replace(' 0 ',' 41 '))
                 calls.append(model)
                 start=time.monotonic()
                 reply,tokens=run_client(model,prompt)
                 if model==LUNA and not CODE.fullmatch(reply):
                     raise ValueError('invalid source format')
+                if recovery and event==5 and reply!=BEFORE.replace(' 0 ',' 41 '):
+                    raise ValueError('wrong negative control')
                 if model==HELIUM and reply not in ('APPROVE','REJECT'):
                     raise ValueError('invalid verdict')
                 print(model,round(time.monotonic()-start,2),'seconds, reported tokens:',tokens,flush=True)
@@ -127,24 +134,34 @@ def run():
             thread.start()
             try:
                 pins=f'coder @openai-local {LUNA}\nadvisor @openai-local {HELIUM}\n'
-                policy={'models':pins,'objective':OBJECTIVE,'file':'example.fn','requests':'3',
+                policy={'models':pins,'objective':OBJECTIVE,'file':'example.fn','requests':str(1+len(events)),
                         'lead':'echo "Keep the package. Replace the return value. Check and review."',
                         'coder':f'@openai-local {LUNA} {server.server_port}',
                         'advisor':f'@openai-local {HELIUM} {server.server_port}',
                         'verify':f'@foundation-check {compiler} {checksum}'}
                 for key,value in policy.items():
                     (work/'policy'/key).write_text(value)
-                for command in ['setup','step','authorize','run']:
+                commands=['setup','step','authorize']
+                if recovery:
+                    commands.extend(['step']*3)
+                commands.append('run')
+                for command in commands:
+                    if command=='run' and recovery:
+                        before=json.loads(sp.check_output([ROOT/'goshcoder','status','--json'],cwd=work))
+                        verdict=(work/'mission/review').read_text().strip()
+                        if (before['phase']!='revision' or before['approvalCurrent'] or
+                                before['head']!=before['base'] or verdict!='REJECT'):
+                            raise RuntimeError('expected explicit rejection before retry')
                     result=sp.run([ROOT/'goshcoder',command],cwd=work,capture_output=True,timeout=125)
                     if result.returncode:
                         raise RuntimeError(f'{command} stopped, exit {result.returncode}')
                 status=json.loads(sp.check_output([ROOT/'goshcoder','status','--json'],cwd=work))
                 output=sp.check_output(['git','show','main:example.fn'],cwd=work,text=True)
-                if (calls!=[LUNA,HELIUM] or status['phase']!='merged' or
-                    status['requests']!=3 or output.strip()!=BEFORE.replace(' 0 ',' 42 ')):
+                if (calls!=expected or not status['verificationCurrent'] or not status['approvalCurrent'] or status['phase']!='merged' or
+                    status['requests']!=1+len(events) or output.strip()!=BEFORE.replace(' 0 ',' 42 ')):
                     raise RuntimeError('acceptance failed')
                 print(sp.check_output([ROOT/'goshcoder','usage'],cwd=work,text=True))
-                print('PASS: two live CLI replies, verified source, independent approval, local merge')
+                print('PASS',len(calls),'live replies, verified source, independent approval, local merge')
             finally:
                 server.shutdown()
                 thread.join()
@@ -153,6 +170,7 @@ def run():
 
 
 if __name__=='__main__':
-    if os.environ.get('GC_LIVE_TEST')!='luna-helium':
-        raise SystemExit('Set GC_LIVE_TEST=luna-helium to allow two subscription requests')
-    run()
+    mode=os.environ.get('GC_LIVE_TEST')
+    if mode not in ('luna-helium','luna-helium-recovery'):
+        raise SystemExit('Select the two-call or four-call opt-in fixture')
+    run(mode=='luna-helium-recovery')

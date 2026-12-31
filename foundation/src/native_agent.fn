@@ -33,6 +33,7 @@ fn nativeCall(role String, path String) outcome {
     const binary = root + "/policy/" + role + ".bin"
     const resolved = fs.Canonicalize(binary) else { return failed() }
     if binary != resolved return failed()
+    if hostPlatform() != 1 return linuxBinary(binary, path, false)
     execute("/usr/bin/sandbox-exec", [
             "-D", "INPUT=" + path, "-D", "PROGRAM=" + binary,
             "-p", nativeProfile(), text.Copy(binary), text.Copy(path)
@@ -50,6 +51,7 @@ fn checkFoundation(config String, path String, role String, input String) outcom
     if sum.code != 0 || !text.StartsWith(sum.body, parts[2] + " ") return failed()
     const source = path + ".fn"
     if !write(source, input) return failed()
+    if hostPlatform() != 1 return linuxBinary(compiler, source, true)
     return captureOutput("/usr/bin/sandbox-exec", [
             "-D", "INPUT=" + source, "-D", "PROGRAM=" + compiler, "-p", nativeProfile(),
             text.Copy(compiler), "check", text.Copy(source)

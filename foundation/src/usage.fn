@@ -12,7 +12,7 @@ fn pinned(role String, transport String, model String) bool {
     for line in split.Lines(read("policy/models")) {
         const parts = split.Fields(line)
         if len(parts) == 0 continue
-        if len(parts) != 3 return false
+        if len(parts) != 3 && len(parts) != 4 return false
         if parts[0] != role continue
         if parts[1] != transport || parts[2] != model return false
         matches += 1
@@ -26,15 +26,17 @@ fn modelPolicy() String {
     for line in split.Lines(data) {
         const parts = split.Fields(line)
         if len(parts) == 0 continue
-        if len(parts) != 3 || instruction(parts[0]) == "" return ""
-        if parts[1] != "@ollama" && parts[1] != "@openai-local" return ""
+        if len(parts) != 3 && len(parts) != 4 return ""
+        if instruction(parts[0]) == "" return ""
+        if len(parts) == 4 && !validSegment(parts[3]) return ""
+        if !transportKnown(parts[1]) return ""
         const config = split.Fields(read("policy/" + parts[0]))
         if len(config) != 3 || config[0] != parts[1] || config[1] != parts[2] return ""
     }
     for name in ["lead", "coder", "specialist", "advisor", "arbitrator"] {
         const config = split.Fields(read("policy/" + name))
         if len(config) == 0 continue
-        if config[0] != "@openai-local" && config[0] != "@ollama" continue
+        if !transportKnown(config[0]) continue
         if len(config) != 3 || !pinned(name, config[0], config[1]) return ""
     }
     digest(data)
@@ -66,6 +68,7 @@ fn countValue($value json.Value) Option<u64> {
 }
 
 fn reportedTokens(provider String, raw String) String {
+    if extended(provider) return wireUsage(provider, raw)
     const root = json.Parse(raw) else { return "unknown" }
     if provider == "@ollama" {
         const other = json.Parse(raw) else { return "unknown" }
@@ -98,5 +101,5 @@ fn usageText(s state) String {
         known += count
         body += f"${i}   ${role}   ${adapter}   ${count}\n"
     }
-    body + f"Known tokens ${known}   Missing reports ${missing}   Cost unknown"
+    body + f"Known tokens ${known}   Missing reports ${missing}   Cost unknown" + financeReport(s)
 }

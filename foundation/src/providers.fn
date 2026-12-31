@@ -30,6 +30,7 @@ fn content($value json.Value) String {
 }
 
 fn decode(provider String, response String) String {
+    if extended(provider) return wireReply(provider, response)
     const root = json.Parse(response) else { return "" }
     if provider == "@ollama" return content($root)
     if provider != "@openai-local" return ""
@@ -60,21 +61,17 @@ fn modelCall(role String, config String, input String, seq u64) outcome {
     if !pinned(role, parts[0], parts[1]) return failed()
     const port = parse.U64(parts[2]) else { return failed() }
     if port < 1024 || port > 65535 return failed()
-    const endpoint = match parts[0] {
-        "@ollama": "/api/chat"
-        "@openai-local": "/v1/chat/completions"
-        _: { return failed() }
-    }
+    const endpoint = transportPath(parts[0], parts[1])
+    if endpoint == "" return failed()
     const url = f"http://127.0.0.1:${port}" + endpoint
-    const request = "{\"stream\":false,\"model\":" + quote(parts[1]) +
-        ",\"messages\":[{\"role\":\"system\",\"content\":" + quote(instruction(role)) +
-        "},{\"role\":\"user\",\"content\":" + quote(input) + "}]}"
+    const request = wireBody(parts[0], parts[1], instruction(role), input)
     const path = f"mission/request-${seq}"
     if !write(path, request) return failed()
     const result = execute("/usr/bin/curl", ["-q", "--noproxy", "*", "--fail", "--silent",
             "--max-time", "60", "-H", "Content-Type: application/json", "--data-binary", "@" + path,
+            "-H", "X-GoshCoder-Provider: " + providerId(role), "-H", limitHeader(role),
             text.Copy(url)], 61000)
-    if result.code != 0 return failed()
+    if result.code != 0 || !responseBound(role, result.body) return failed()
     if !confirmsModel(result.body, parts[1], exists("policy/models")) return failed()
     const counts = reportedTokens(parts[0], result.body)
     if !write(f"mission/tokens-${seq}", counts) return failed()

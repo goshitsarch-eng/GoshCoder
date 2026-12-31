@@ -1,0 +1,168 @@
+package gosh.coder
+import std.json
+import std.text
+import std.split
+
+fn transportPath(provider String, model String) String {
+    match provider {
+        "@ollama": "/api/chat"
+        "@openai-local": "/v1/chat/completions"
+        "@responses-local": "/v1/responses"
+        "@azure-local": "/openai/v1/responses"
+        "@anthropic-local": "/v1/messages"
+        "@google-local": "/v1beta/models/" + model + ":generateContent"
+        "@vertex-local": "/v1/publishers/google/models/" + model + ":generateContent"
+        "@bedrock-local": "/model/" + model + "/converse"
+        "@mistral-local": "/v1/conversations"
+        _: ""
+    }
+}
+
+fn transportKnown(provider String) bool {
+    transportPath(provider, "model") != ""
+}
+
+fn extended(provider String) bool {
+    provider != "@openai-local" && provider != "@ollama" && transportKnown(provider)
+}
+
+fn validRoutes() bool {
+    for role in ["lead", "coder", "advisor", "specialist", "arbitrator"] {
+        const parts = split.Fields(read("policy/" + role))
+        if len(parts) == 0 || !extended(parts[0]) continue
+        if len(parts) != 3 || !exists("policy/models") return false
+        if !validSegment(text.Replace(parts[1], ":", "_")) return false
+    }
+    true
+}
+
+fn wireBody(provider String, model String, system String, input String) String {
+    const prefix = "{\"model\":" + quote(model) + ","
+    const guide = quote(system)
+    const body = quote(input)
+    const user = "{\"role\":\"user\",\"content\":" + body + "}"
+    const blocks = "[{\"role\":\"user\",\"content\":[{\"text\":" + body + "}]}]"
+    match provider {
+        "@responses-local" | "@azure-local": prefix + "\"store\":false,\"instructions\":" +
+            guide + ",\"input\":" + body + "}"
+        "@anthropic-local": prefix + "\"max_tokens\":4096,\"system\":" + guide +
+            ",\"messages\":[" + user + "]}"
+        "@mistral-local": prefix + "\"instructions\":" + guide +
+            ",\"store\":false,\"inputs\":" + body + "}"
+        "@google-local" | "@vertex-local": "{\"systemInstruction\":{\"parts\":[{\"text\":" +
+            guide + "}]},\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":" + body + "}]}]}"
+        "@bedrock-local": "{\"system\":[{\"text\":" + guide + "}],\"messages\":" + blocks + "}"
+        _: prefix + "\"stream\":false,\"messages\":[{\"role\":\"system\",\"content\":" +
+            guide + "}," + user + "]}"
+    }
+}
+
+fn one($value json.Value) json.Value {
+    match value {
+        Array(list): {
+            var items = list
+            if items.Len() != 1 return .Null
+            const item = items.PopFront() else { return .Null }
+            item
+        }
+        _: .Null
+    }
+}
+
+fn stringField($value json.Value, key String) String {
+    match property($value, key) {
+        Text(body): body
+        _: ""
+    }
+}
+
+fn firstBlock($value json.Value, key String) json.Value {
+    one(property($value, key))
+}
+
+fn completedReply(provider String, raw String) bool {
+    const root = json.Parse(raw) else { return false }
+    match provider {
+        "@responses-local" | "@azure-local": stringField($root, "status") == "completed" &&
+            validOutput(raw)
+        "@anthropic-local": stringField($root, "stop_reason") == "end_turn" &&
+            validBlock(raw, "content", "text")
+        "@google-local" | "@vertex-local": {
+            const item = firstBlock($root, "candidates")
+            stringField($item, "finishReason") == "STOP"
+        }
+        "@bedrock-local": stringField($root, "stopReason") == "end_turn"
+        "@mistral-local": {
+            const item = firstBlock($root, "outputs")
+            stringField($item, "type") == "message.output"
+        }
+        _: false
+    }
+}
+
+fn wireReply(provider String, raw String) String {
+    if !completedReply(provider, raw) return ""
+    const root = json.Parse(raw) else { return "" }
+    match provider {
+        "@responses-local" | "@azure-local": {
+            const item = firstBlock($root, "output")
+            const block = firstBlock($item, "content")
+            stringField($block, "text")
+        }
+        "@anthropic-local": stringField(firstBlock($root, "content"), "text")
+        "@google-local" | "@vertex-local": {
+            const item = firstBlock($root, "candidates")
+            const message = property($item, "content")
+            stringField(firstBlock($message, "parts"), "text")
+        }
+        "@bedrock-local": {
+            const output = property($root, "output")
+            const message = property($output, "message")
+            stringField(firstBlock($message, "content"), "text")
+        }
+        "@mistral-local": stringField(firstBlock($root, "outputs"), "content")
+        _: ""
+    }
+}
+
+fn wireCount(raw String, parent String, field String) Option<u64> {
+    const root = json.Parse(raw) else { return .None }
+    const usage = property($root, parent)
+    countValue(property($usage, field))
+}
+
+fn wireUsage(provider String, raw String) String {
+    if provider == "@anthropic-local" {
+        const a = wireCount(raw, "usage", "input_tokens") else { return "unknown" }
+        const b = wireCount(raw, "usage", "output_tokens") else { return "unknown" }
+        return f"${a + b}"
+    }
+    const total = match provider {
+        "@google-local" | "@vertex-local": wireCount(raw, "usageMetadata", "totalTokenCount")
+        "@bedrock-local": wireCount(raw, "usage", "totalTokens")
+        _: wireCount(raw, "usage", "total_tokens")
+    }
+    const n = total else { return "unknown" }
+    f"${n}"
+}
+
+fn responseBound(role String, raw String) bool {
+    const name = providerId(role)
+    if name == "" return true
+    const root = json.Parse(raw) else { return false }
+    stringField($root, "provider") == name
+}
+
+fn validBlock(raw String, array String, kind String) bool {
+    const root = json.Parse(raw) else { return false }
+    const block = firstBlock($root, array)
+    stringField($block, "type") == kind
+}
+
+fn validOutput(raw String) bool {
+    if !validBlock(raw, "output", "message") return false
+    const root = json.Parse(raw) else { return false }
+    const item = firstBlock($root, "output")
+    const content = firstBlock($item, "content")
+    stringField($content, "type") == "output_text"
+}
