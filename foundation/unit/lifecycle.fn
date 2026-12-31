@@ -58,6 +58,8 @@ test "refusals and partial output cannot become review decisions" {
 }
 
 test "terminal wraps without accepting control bytes" {
+    expect(wrapLines("a long word", 5, true) == "a\nlong\nword")
+    expect(wrapLines("a long word", 5, false) == "a lon\ng wor\nd")
     expect(wrapped("123456789", 4) == "1234\n5678\n9")
     expect(wrapped("abcd\nef", 4) == "abcd\nef")
     expect(wrapped("abc" + keyText(27) + "X", 8) == "abc?X")

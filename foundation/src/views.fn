@@ -179,7 +179,7 @@ task display($keys Receiver<keyEvent>, size terminal.Size, $esc String, wizard b
         const head = read("mission/head")
         if dirty || last != head {
             last = text.Copy(head)
-            redraw(ui, esc)
+            redraw(&ui, esc)
             dirty = false
         }
         select {

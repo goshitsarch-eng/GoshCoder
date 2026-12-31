@@ -31,6 +31,7 @@ struct screen {
     side bool
     form draft
     save bool
+    lossy bool
 }
 
 fn newScreen(width u64, height u64, wizard bool) screen {
@@ -39,7 +40,7 @@ fn newScreen(width u64, height u64, wizard bool) screen {
         busy = false queued = "" token = ""
         width = width height = height page = 0 offset = 0 mode = mode
         menu = 0 stepNo = 0 field = 0 provider = 0 input = "" notice = ""
-        side = true form = newDraft() save = false
+        side = true form = newDraft() save = false lossy = false
     }
 }
 
@@ -152,6 +153,8 @@ fn homeKey(&ui screen, key u64) void {
 }
 
 fn editField(&ui screen) void {
+    ui.offset = 0
+    ui.lossy = false
     ui.input = ""
     if ui.stepNo < 3 {
         ui.mode = "picker"
@@ -167,6 +170,7 @@ fn editField(&ui screen) void {
     if ui.stepNo == 3 {
         ui.input = if ui.field == 0 { text.Copy(ui.form.file) }
         else { safe(text.Trim(ui.form.objective), 512) }
+        if ui.field == 1 && ui.input != text.Trim(ui.form.objective) { ui.lossy = true }
     }
     if ui.stepNo == 4 { ui.input = text.Copy(ui.form.requests) }
 }
@@ -211,8 +215,13 @@ fn commitField(&ui screen) bool {
 
 fn editorKey(&ui screen, key u64) void {
     if key == 27 { ui.mode = "wizard" return }
+    if key == 21 { ui.lossy = false }
+    if key >= 128 && key < 256 || key >= 32 && key < 127 && text.ByteLen(ui.input) >= 512 {
+        ui.lossy = true
+    }
+    if ui.lossy { ui.notice = "ASCII only, max 512. Ctrl+U to reset." return }
     if key == 13 || key == 10 {
-        if !commitField(&ui) { ui.notice = "Invalid value. Check the format below." return }
+        if !commitField(&ui) { ui.notice = "Invalid value. Check the format above." return }
         ui.mode = "wizard"
         ui.notice = "Draft updated"
         return
@@ -226,7 +235,7 @@ fn enterStep(&ui screen) void {
         if ui.notice == "" { ui.mode = "confirm" }
         return
     }
-    if ui.stepNo == 5 || ui.stepNo == 7 { ui.stepNo += 1 return }
+    if ui.stepNo == 5 || ui.stepNo == 7 { ui.offset = 0 ui.stepNo += 1 return }
     if ui.form.previous == "" { ui.notice = "Read only / use a fresh workspace" return }
     editField(&ui)
 }
@@ -235,6 +244,7 @@ fn wizardKey(&ui screen, key u64) void {
     if key == 27 { ui.mode = "home" return }
     if key == 13 || key == 10 { enterStep(&ui) return }
     if ui.stepNo == 3 && (key == downKey || key == upKey || key == 106 || key == 107) {
+        ui.offset = 0
         ui.field = 1 - ui.field
         return
     }
@@ -261,7 +271,11 @@ fn handleKey(&ui screen, key u64) bool {
             if key == 19 { ui.save = true return true }
             ui.mode = "wizard"
         }
-        "help": { ui.mode = "home" }
+        "help": {
+            if key == 106 || key == 107 || key == upKey || key == downKey || key == 103 {
+                homeKey(&ui, key)
+            } else { ui.mode = "home" ui.offset = 0 }
+        }
         _: { homeKey(&ui, key) }
     }
     false
@@ -285,8 +299,8 @@ fn setRoute(&ui screen, value String) bool {
 }
 
 fn wizardInput(&ui screen, key u64) void {
-    if ui.stepNo == 8 && key == 106 { ui.offset += 1 return }
-    if ui.stepNo == 8 && key == 107 {
+    if (ui.stepNo != 3 || ui.field == 1) && key == 106 { ui.offset += 1 return }
+    if (ui.stepNo != 3 || ui.offset > 0) && key == 107 {
         if ui.offset > 0 { ui.offset -= 1 }
         return
     }

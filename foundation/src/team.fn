@@ -40,9 +40,8 @@ fn verifyName(d draft) String {
 fn wizardLines(ui screen, d draft) String {
     match ui.stepNo {
         0 | 1 | 2: roleLines(ui)
-        3: fieldLabel("File", d.file) + "\n" + fieldLabel("Objective", d.objective) +
-            "\n\nSCOPE\nOne existing regular file in main.\nOther paths are excluded." +
-            "\n\nUp/down chooses the field. Enter edits it.\nAuthorize the plan separately."
+        3: "SCOPE\nOne existing regular file in main.\nOther paths are excluded.\n" +
+            "Authorize the plan separately."
         4: fieldLabel("Request cap", d.requests) +
             "\n\nLIMITS\n3 to 100 calls including retries.\nReservations survive interruptions." +
             "\n\nUse policy/finance for financial caps.\nEditing advanced policies is disabled."
@@ -70,23 +69,25 @@ fn stepRail(ui screen, c String, i u64) String {
 
 fn editHint(ui screen) String {
     match ui.stepNo {
-        0 | 1 | 2: adapterAt(ui.provider) + " / MODEL PORT   e.g. worker 11434"
+        0 | 1 | 2: adapterAt(ui.provider) + " / MODEL PORT"
         3: if ui.field == 0 { "Repository file / e.g. src/main.fn" } else { "Mission objective" }
         4: "Request cap / 3 to 100"
-        _: "Expected text / one line, no single quotes"
+        _: "Expected text / no single quotes"
     }
 }
 
 fn wizardHint(ui screen) String {
     if ui.notice != "" return text.Copy(ui.notice)
     if ui.mode == "confirm" return "Ctrl+S save and exit  /  Esc cancel"
-    if ui.mode == "edit" return "Enter apply    Ctrl+U clear    Esc cancel"
-    if ui.mode == "picker" return "Up/down select    Enter choose    Esc back"
-    if ui.form.base == "" return "Open a bare repository with a local main branch."
-    if ui.form.previous == "" return "Read only  /  active mission or advanced policy"
-    if ui.stepNo == 8 return "Enter review save    j/k scroll    Esc discard"
-    if ui.width < 82 return "Enter edit   Tab next   Esc back"
-    "Enter edit    Tab next    Shift+Tab back    1-9 jump    Esc discard    q quit"
+    if ui.mode == "edit" && ui.lossy return "ASCII only, max 512. Ctrl+U to reset."
+    if ui.mode == "edit" return "Enter apply  Ctrl+U clear  Esc cancel"
+    if ui.mode == "picker" return "Up/down select  Enter choose  Esc back"
+    if ui.form.base == "" return "Open a bare repo with local main."
+    if ui.form.previous == "" return "Read only  /  j/k scroll  Esc back"
+    if ui.stepNo == 8 return "Enter review  j/k scroll  Esc discard"
+    if ui.stepNo == 3 return "Up/down field  Enter edit  j/k scroll"
+    if ui.width < 82 return "Enter  Tab next  j/k scroll  Esc back"
+    "Enter edit   Tab next   Shift+Tab back   1-9 jump   j/k scroll   Esc discard"
 }
 
 fn wizardRow(ui screen, c String, i u64, value String, width u64) String {
@@ -106,18 +107,18 @@ fn wizardRow(ui screen, c String, i u64, value String, width u64) String {
     paint(c, bg) + paint(c, color) + cell(marker + value, width)
 }
 
-fn wizardBody(ui screen, c String, left u64, width u64) String {
+fn wizardBody(&ui screen, c String, left u64, width u64) String {
     const body = wizardLines(ui, ui.form)
-    const content = if ui.stepNo == 3 { text.Copy(body) }
-    else { wrapped(body, width - left - 3) }
+    const cols = width - left - 3
+    const content = if ui.stepNo == 3 {
+        fieldLabel("File", ui.form.file) + "\n" +
+            wrapLines(fieldLabel("Objective", ui.form.objective) + "\n\n" + body, cols, true)
+    } else { wrapLines(body, cols, true) }
     const lines = split.Lines(content)
     const rows = ui.height - 7
     var frame = ""
-    var skip u64 = 0
-    if ui.stepNo == 8 && u64.From(len(lines)) > rows {
-        const last = u64.From(len(lines)) - rows
-        skip = if ui.offset > last { last } else { ui.offset }
-    }
+    clampScroll(&ui, u64.From(len(lines)), rows)
+    var skip = ui.offset
     if ui.mode == "picker" && ui.provider >= rows { skip = ui.provider + 1 - rows }
     for i in 0..rows {
         frame += pos(c, i + 5)
@@ -136,7 +137,7 @@ fn editBuffer(value String, width u64) String {
     "..." + tail + "_"
 }
 
-fn wizardPanel(ui screen, c String, width u64) String {
+fn wizardPanel(&ui screen, c String, width u64) String {
     const left u64 = if width >= 83 && ui.height >= 17 { 30 } else { 0 }
     const scopeLabel = if ui.form.previous == "" { "READ ONLY" } else { "LOCAL DRAFT" }
     var frame = brand(c) + paint(c, light) + "   TEAM SETUP   " + paint(c, aqua) +
@@ -147,9 +148,10 @@ fn wizardPanel(ui screen, c String, width u64) String {
     frame += pos(c, 4)
     if left > 0 { frame += bar(c, left - 1, "STEPS") + " " }
     frame += bar(c, width - left, heading)
-    frame += wizardBody(ui, c, left, width)
+    frame += wizardBody(&ui, c, left, width)
     const hint = if ui.mode == "edit" { editHint(ui) }
-    else if ui.mode == "confirm" { "Save local policy? This does not authorize a mission." }
+    else if ui.mode == "picker" { "Loopback protocols only" }
+    else if ui.mode == "confirm" { "Save policy only? No authorization." }
     else if ui.stepNo == 8 { reviewDraft(ui.form) }
     else { "Next   " + stepName(ui.stepNo + 1) }
     frame += pos(c, ui.height - 2) + paint(c, baseBg) + paint(c, amber) + cell("  " + hint, width)

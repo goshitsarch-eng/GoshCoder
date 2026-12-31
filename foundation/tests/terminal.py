@@ -64,6 +64,81 @@ class Terminal(unittest.TestCase):
         self.see(b'Existing settings',b'j'*20)
         self.quit()
 
+    def test_short_help(self):
+        self.resize(12,42)
+        self.start()
+        self.see(b'GET STARTED')
+        self.assertIn(b'3 Diff',self.see(b'Esc return',b'?'))
+        self.see(b'return',b'j'*40)
+        self.see(b'GET STARTED',b'\x1b')
+        self.quit()
+
+    def test_back_from_bottom(self):
+        self.resize(12,42)
+        self.start()
+        self.see(b'q quit')
+        bottom=self.see(b'q quit',b'j'*40)
+        self.assertIn(b'WORKSPACE',bottom)
+        self.assertNotIn(b'Journal unavailable',self.see(b'q quit',b'k'))
+        self.quit()
+
+    def test_short_wizard(self):
+        self.resize(12,42)
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'unmetered',b'j'*40)
+        self.see(b'Esc back',b'\r')
+        self.see(b'Step 1/9',b'\x1b')
+        self.see(b'No authorization',b'9\r')
+        self.see(b'Step 9/9',b'\x1b')
+        self.quit()
+
+    def test_short_sidebar(self):
+        self.cli('setup')
+        self.resize(24,103)
+        self.start()
+        frame=self.see(b'q quit')
+        self.assertIn(b'ENGINEERING TEAM',frame)
+        self.assertIn(b'of 6 reserved',frame)
+        self.quit()
+
+    def test_reject_lossy_edit(self):
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'ASCII',b'7\r'+ 'café'.encode()+b'\r')
+        self.see(b'Draft updated',b'\x1542\r')
+        self.quit()
+
+    def test_oversized_edit(self):
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'ASCII',b'7\r'+b'a'*513+b'\r')
+        self.see(b'Draft updated',b'\x1542\r')
+        self.quit()
+
+    def test_scope_scroll(self):
+        self.resize(12,42)
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'> Objective',b'4j')
+        self.see(b'Authorize the plan',b'j'*20)
+        self.see(b'> File',b'\x1b[A')
+        self.quit()
+
+    def test_menu_merge(self):
+        for cmd in ['setup','step','authorize','step','step','step','step']:
+            self.cli(cmd)
+        self.assertIn(b'checkpoint',self.cli('status'))
+        self.start()
+        self.see(b'q quit')
+        self.see(b'Ctrl+Y confirm',b'/merge\r')
+        self.see(b'q quit',b'\x1b')
+        self.assertIn(b'checkpoint',self.cli('status'))
+        self.command('merge')
+        self.assertIn(b'merged',self.cli('status'))
+        self.assertEqual(sp.check_output(['git','show','main:solution.txt'],cwd=self.root),b'42\n')
+        self.quit()
+
     def test_menu(self):
         self.cli('setup')
         self.start()

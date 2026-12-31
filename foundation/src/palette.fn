@@ -73,6 +73,18 @@ fn gauge(c String, used u64, cap u64, width u64) String {
         text.Repeat("━", width - 4 - n) + "  "
 }
 
+// Omit entire groups when the terminal cannot fit a heading and its content.
+fn railIndex(i u64, rows u64) u64 {
+    if rows >= 23 return i
+    if rows >= 19 return if i < 20 { i } else { 99 }
+    if rows >= 16 return if i < 16 { i } else { i + 2 }
+    if i == 0 return 0
+    if i <= 6 return i + 1 + (i - 1) / 2
+    if i <= 10 return i + 5
+    if i <= 13 return i + 6
+    99
+}
+
 fn sideRow(c String, lines [String], i u64, s state, width u64) String {
     const start = paint(c, panelBg)
     if i == 19 return start + gauge(c, s.attempts, limit(), width)
@@ -93,8 +105,14 @@ fn menuRow(c String, n u64, width u64, selected bool) String {
     const bg = if selected { focusBg } else { baseBg }
     const fg = if selected { aqua } else { light }
     const marker = if selected { "  > /" } else { "    /" }
+    const brief = ["Mission and progress", "Scope and acceptance", "Proposed changes",
+        "Compiler and tests", "Independent findings", "Mission history", "Team and permissions",
+        "Latest exchange", "Requests and costs", "Team wizard", "Keyboard shortcuts",
+        "Initialize workspace", "Advance one operation", "Approve local work",
+        "Run until next gate", "Integrate checkpoint", "Request a stop"]
+    const hint = if width < 55 { text.Copy(brief[usize.From(n)]) } else { menuHint(n) }
     paint(c, bg) + paint(c, fg) + cell(marker + pageName(n), 18) +
-        paint(c, light) + cell(menuHint(n), width - 18)
+        paint(c, light) + cell(hint, width - 18)
 }
 
 fn paletteLines(ui screen, c String, width u64, rows u64) String {
@@ -102,11 +120,11 @@ fn paletteLines(ui screen, c String, width u64, rows u64) String {
     var content = ""
     var count u64 = 0
     const total = commandCount
-    const skip = if ui.menu >= rows - 1 { ui.menu + 2 - rows } else { 0 }
+    const skip = if ui.menu >= rows { ui.menu + 1 - rows } else { 0 }
     for n in 0..total {
         if !matches(n, ui.input) continue
         if ui.input == "" && n < skip continue
-        if count >= rows - 1 break
+        if count >= rows break
         if rows > 19 && n == 11 && ui.input == "" {
             content += paint(c, faint) + cell("  MISSION CONTROLS", width) + "\n"
             count += 1
@@ -119,14 +137,14 @@ fn paletteLines(ui screen, c String, width u64, rows u64) String {
 }
 
 fn helpText() String {
-    "DASHBOARD\n\n1  Overview      2  Plan          3  Diff\n" +
-        "4  Tests         5  Review        6  Event log\n" +
-        "7  Config        8  Activity      9  Usage\n\n" +
-        "/  Commands      w  Team setup    b  Sidebar\n" +
-        "j/k  Scroll      g  Top           r  Refresh\n" +
-        "Tab  Next view   Shift+Tab  Previous view\n\n" +
+    "DASHBOARD\n\n1 Overview    2 Plan        3 Diff\n" +
+        "4 Tests       5 Review      6 Events\n" +
+        "7 Config      8 Activity    9 Usage\n\n" +
+        "/ Commands    w Team setup  b Sidebar\n" +
+        "j/k Scroll    g Top         r Refresh\n" +
+        "Tab Next      Shift+Tab Previous\n\n" +
         "Use /start, /step, /authorize and /run.\n" +
-        "The dashboard follows the mission journal.\n\nPress any key to return."
+        "The dashboard follows the mission journal.\n\nEsc to return."
 }
 
 fn panelText(ui screen, s state) String {
@@ -135,6 +153,13 @@ fn panelText(ui screen, s state) String {
     if ui.mode == "menu" return ""
     if s.id == "" {
         if exists("mission") return "Journal unavailable. Inspect the workspace before recovery."
+        if ui.width < 64 {
+            return "GET STARTED\n\n1   /setup       Configure team\n" +
+                "2   /start       Set up workspace\n3   /step        Request a plan\n" +
+                "4   /authorize   Approve local work\n5   /run         Run mission\n\n" +
+                "WORKSPACE\nUse a disposable bare repository\nwithout remotes.\n" +
+                "Journal unavailable. No active mission."
+        }
         return "GET STARTED\n\n" +
             "1   /setup       Configure your engineering team\n" +
             "2   /start       Initialize the local workspace\n" +
@@ -150,9 +175,11 @@ fn panelText(ui screen, s state) String {
 }
 
 fn lowerBar(ui screen, c String, width u64, top u64, total u64) String {
-    const posn = f"${top}/${total}"
+    const posn = f"${top + 1}/${total}"
     var hint = "  Tab next    j/k scroll    w team    b sidebar    ? help    " + posn
     if width < 86 { hint = "  j/k scroll  w team  ? help  " + posn }
+    if width < 50 { hint = "  j/k scroll  w team  ? help" }
+    if ui.mode == "help" { hint = "  j/k scroll    Esc return" }
     if ui.mode == "menu" { hint = "  Up/down select   Enter open" }
     if ui.mode == "action" { hint = "  j/k scroll    Esc cancel" }
     const quit = if ui.mode == "menu" || ui.mode == "action" { "Esc   " } else { "q quit" }
@@ -162,8 +189,13 @@ fn lowerBar(ui screen, c String, width u64, top u64, total u64) String {
         paint(c, aqua) + quit
 }
 
-fn mainPanel(ui screen, c String, s state, width u64) String {
-    const side u64 = if ui.side && width >= 102 && s.id != "" { 33 } else { 0 }
+fn clampScroll(&ui screen, count u64, rows u64) void {
+    const last = if count > rows { count - rows } else { 0 }
+    if ui.offset > last { ui.offset = last }
+}
+
+fn mainPanel(&ui screen, c String, s state, width u64) String {
+    const side u64 = if ui.side && width >= 102 && ui.height >= 19 && s.id != "" { 33 } else { 0 }
     const left = width - side
     const rows = ui.height - 6
     const title = pageName(ui.page)
@@ -176,9 +208,11 @@ fn mainPanel(ui screen, c String, s state, width u64) String {
     else if ui.mode == "help" { "SHORTCUTS" }
     else if ui.mode == "action" { "CONFIRM" } else { text.Upper(title) }
     frame += pos(c, 3) + bar(c, left, heading)
-    const lines = split.Lines(wrapped(panelText(ui, s), left - 2))
+    const prose = ui.mode == "help" || ui.mode == "action" || ui.page == 0 || s.id == ""
+    const lines = split.Lines(wrapLines(panelText(ui, s), left - 2, prose))
     const count = u64.From(len(lines))
-    const top = if ui.offset < count || count == 0 { ui.offset } else { count - 1 }
+    if ui.mode != "menu" { clampScroll(&ui, count, rows) }
+    const top = ui.offset
     const rail = if side > 0 { sidebar(s) } else { "" }
     const info = split.Lines(rail)
     const menu = split.Lines(paletteLines(ui, c, left, rows))
@@ -192,13 +226,14 @@ fn mainPanel(ui screen, c String, s state, width u64) String {
             frame += paint(c, shade(line)) + cell("  " + line, left)
         }
         if side > 0 {
-            frame += c + f"${left + 1}G" + sideRow(c, info, i, s, side)
+            const slot = railIndex(i, rows)
+            frame += c + f"${left + 1}G" + sideRow(c, info, slot, s, side)
         }
     }
     frame + lowerBar(ui, c, width, top, count)
 }
 
-fn redraw(ui screen, esc String) void {
+fn redraw(&ui screen, esc String) void {
     const c = esc + "["
     const start = paint(c, baseBg) + c + "H" + c + "2J"
     if ui.width < 42 || ui.height < 12 {
@@ -209,16 +244,17 @@ fn redraw(ui screen, esc String) void {
     const panel = match ui.mode {
         "home" | "menu" | "help" | "action": {
             const s = replay(false) else { discard io.WriteStdoutText(start +
-                    mainPanel(ui, c, initial(), width) + paint(c, "0")) return }
-            mainPanel(ui, c, s, width)
+                    mainPanel(&ui, c, initial(), width) + paint(c, "0")) return }
+            mainPanel(&ui, c, s, width)
         }
-        _: wizardPanel(ui, c, width)
+        _: wizardPanel(&ui, c, width)
     }
     discard io.WriteStdoutText(start + panel + paint(c, "0"))
 }
 
 
 fn promptText(ui screen) String {
+    if ui.mode == "help" return "  Keyboard shortcuts"
     if ui.mode == "menu" return "  /" + ui.input + "_"
     if ui.mode == "action" return "  Ctrl+Y confirm    Esc cancel"
     if ui.notice != "" return "  " + ui.notice
@@ -254,10 +290,36 @@ fn overviewText(s state) String {
 
 // Wrap long lines in evidence and approval views rather than hiding their ends.
 fn wrapped(value String, width u64) String {
+    wrapLines(value, width, false)
+}
+
+// Keep prose readable while preserving exact whitespace in source and logs.
+fn nextWord(value String, start u64, width u64) u64 {
+    var size u64 = 0
+    while size <= width {
+        const ch = text.ByteAt(value, start + size) else { break }
+        if ch <= 32 break
+        size += 1
+    }
+    size
+}
+
+fn wordBreak(value String, i u64, column u64, width u64) bool {
+    const length = nextWord(value, i + 1, width)
+    column > 0 && length > 0 && length <= width && column + 1 + length > width
+}
+
+fn wrapLines(value String, width u64, prose bool) String {
     var builder = text.NewBuilder()
     var column u64 = 0
     for i in 0..text.ByteLen(value) {
         const byte = text.ByteAt(value, i) else { return "Unable to read panel" }
+        if prose && byte == 32 && wordBreak(value, i, column, width) {
+            const added = builder.WriteCodePoint(10) else { return "Panel too large" }
+            if !added return "Panel too large"
+            column = 0
+            continue
+        }
         if column == width && byte != 10 {
             const newline = builder.WriteCodePoint(10) else { return "Panel too large" }
             if !newline return "Panel too large"
