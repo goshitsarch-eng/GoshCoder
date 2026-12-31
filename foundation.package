@@ -1,0 +1,5 @@
+format foundation.package/v1
+name gosh.coder
+version 0.1.0
+sdk ^1.7.10
+source src

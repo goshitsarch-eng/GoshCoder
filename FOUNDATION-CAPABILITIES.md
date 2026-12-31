@@ -1,0 +1,9 @@
+# Compiler boundary
+
+foundationc --version returned 1.7.10 on Apple Silicon. The Context7 plugin returned Apple/Swift and unrelated libraries for Foundation, brombin and lang.foundation. No matching ID or version was verified. The supplied brombin/foundation URL returned 404. [The language site](https://lang.foundation/) links to [the source used here](https://github.com/mirkobrombin/foundation-lang/tree/v1.7.10), revision 1322239. Consult foundationc guide and the installed Foundation MCP guide for this SDK. No 1.8 features assumed.
+
+Run sh tests/probes/check.sh. The positive example constructs nested evidence. FDN2011 rejects a candidate or verification passed to mergeObject and a candidate substituted for verification. FDN2078 additionally rejects moving an owned field. Package-local lowercase types limit external access. Within the package the positive example itself demonstrates fabrication is possible. Typed arguments enforce shape only. The engine must check provenance, success, freshness, authorization and recovery. Never link a worker into the trusted package.
+
+The SDK state-machine example calls fallible transitions. Compiler semantic_state.fn checks declarations, while current-state errors remain runtime results. Enums and match model alternatives. Explicit moves and consumed task handles prevent ordinary reuse (FDN2065 and FDN2166 observed). Shapes constrain generic functions. C ABI imports expand the trust boundary. The platform probe runs two tasks, opens a loopback listener, writes atomically and captures a native process. This does not exercise HTTP or TLS.
+
+The installed modules include std.json, std.sha2, std.bytes, std.terminal and std.process. Refer to their guide signatures for serialization, digest, encryption, resize and subprocess facilities. No credential vault or portable process confinement inferred. Native linking emitted a newer deployment version warning (28.0 versus 27.3). Other targets need runtime tests.
