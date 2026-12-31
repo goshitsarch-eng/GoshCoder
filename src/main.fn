@@ -1,0 +1,14 @@
+package gosh.coder
+
+fn main(args [String]) i32 {
+    if len(args) != 1 { print("goshcoder setup | status | history") return 2 }
+    if lockWorkspace() != 1 { print("Workspace busy") return 3 }
+    if args[0] == "setup" {
+        if setup() return 0
+        print("Setup refused. Check bare repository, main, scope and policy.")
+        return 1
+    }
+    const s = replay(args[0] == "history") else { print("Invalid or missing mission journal") return 4 }
+    print(f"${s.phase}  ${s.base}  requests ${s.attempts}")
+    0
+}

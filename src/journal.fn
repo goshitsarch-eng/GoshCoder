@@ -1,0 +1,89 @@
+package gosh.coder
+import std.fs
+import std.text
+import std.split
+import std.parse
+import std.time
+
+struct state {
+    seq u64
+    phase String
+    base String
+    policy String
+    attempts u64
+    chain String
+    object String
+}
+
+fn initial() state {
+    state { seq = 0 phase = "empty" base = "" policy = "" attempts = 0 chain = "-" object = "-" }
+}
+
+fn allowed(before String, after String) bool {
+    if after == "cancelled" return before != "merged" && before != "cancelled" && before != "empty"
+    match before {
+        "empty": after == "setup"
+        "setup": after == "planning"
+        "planning": after == "planned" || after == "blocked"
+        "planned": after == "authorized"
+        "authorized" | "revision": after == "coding"
+        "coding": after == "generated" || after == "revision"
+        "generated": after == "testing"
+        "testing": after == "verified" || after == "revision"
+        "verified": after == "reviewing"
+        "reviewing": after == "approved" || after == "revision"
+        "approved": after == "checkpoint"
+        "checkpoint": after == "merging"
+        "merging": after == "merged" || after == "diverged"
+        _: false
+    }
+}
+
+fn reserves(phase String) bool {
+    phase == "planning" || phase == "coding" || phase == "reviewing"
+}
+
+fn exists(path String) bool {
+    const found = fs.Exists(path) else { return true }
+    found
+}
+
+fn record(s state, phase String, object String, detail String) bool {
+    if !allowed(s.phase, phase) return false
+    const n = s.seq + 1
+    const path = f"mission/events/${n}"
+    if exists(path) return false
+    const stamp = time.Now().Unix()
+    const line = f"${s.chain} ${phase} ${s.base} ${s.policy} ${object} ${stamp} ${detail}"
+    const hash = digest(line)
+    if hash == "" || !write(path, line + "\n" + hash) return false
+    if !write("mission/head", f"${n} ${hash}") return false
+    print(f"${n}  ${phase}  ${detail}")
+    true
+}
+
+fn replay(history bool) Option<state> {
+    const head = split.Fields(read("mission/head"))
+    if len(head) != 2 return .None
+    const count = parse.U64(head[0]) else { return .None }
+    if count < 1 || count > 10000 || exists(f"mission/events/${count + 1}") return .None
+    var s = initial()
+    for i in 0..count {
+        const entry = read(f"mission/events/${i + 1}")
+        const pair = split.Lines(entry)
+        if len(pair) != 2 || digest(pair[0]) != pair[1] return .None
+        const fields = split.Fields(pair[0])
+        if len(fields) < 7 || fields[0] != s.chain || !allowed(s.phase, fields[1]) return .None
+        if i > 0 && (fields[2] != s.base || fields[3] != s.policy) return .None
+        if history { print(pair[0]) }
+        s.seq = i + 1
+        s.phase = text.Copy(fields[1])
+        s.base = text.Copy(fields[2])
+        s.policy = text.Copy(fields[3])
+        s.object = text.Copy(fields[4])
+        s.chain = text.Copy(pair[1])
+        if reserves(s.phase) { s.attempts += 1 }
+    }
+    if s.chain != head[1] return .None
+    .Some(s)
+}

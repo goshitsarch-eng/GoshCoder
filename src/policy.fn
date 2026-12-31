@@ -1,0 +1,51 @@
+package gosh.coder
+import std.fs
+import std.text
+import std.parse
+import std.process
+
+const target = "refs/heads/main"
+
+fn scope() String { text.Trim(read("policy/file")) }
+fn limit() u64 {
+    const n = parse.U64(text.Trim(read("policy/requests"))) else { return 0 }
+    if n > 100 return 0
+    n
+}
+fn fingerprint() String {
+    const root = process.WorkingDirectory() else { return "" }
+    var data = digest(root)
+    for name in ["objective","file","requests","lead","coder","advisor","verify"] {
+        const content = read("policy/" + name)
+        if text.Trim(content) == "" return ""
+        data = digest(data + digest(content))
+    }
+    data
+}
+
+fn current() String { git(["rev-parse","--verify",target]) }
+
+fn setup() bool {
+    if exists("mission") || git(["rev-parse","--is-bare-repository"]) != "true" return false
+    if git(["remote"]) != "" || limit() < 3 return false
+    const name = scope()
+    if name == "" || text.StartsWith(name,".") || text.StartsWith(name,"-") return false
+    for i in 0..text.ByteLen(name) {
+        const ch = text.ByteAt(name,i) else { return false }
+        if !(ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57 || ch == 46 || ch == 95 || ch == 45) return false
+    }
+    const base = current()
+    const policy = fingerprint()
+    if base == "" || policy == "" return false
+    const entry = git(["ls-tree",text.Copy(base),"--",text.Copy(name)])
+    if !text.StartsWith(entry,"100644 blob ") return false
+    const source = execute("/usr/bin/git",["show",base + ":" + name],15000)
+    if source.code != 0 return false
+    fs.CreateDirectory("mission") else { return false }
+    fs.CreateDirectory("mission/events") else { return false }
+    if !write("mission/original",source.body) return false
+    var s = initial()
+    s.base = text.Copy(base)
+    s.policy = text.Copy(policy)
+    record(s,"setup",digest(source.body),"local-main")
+}
