@@ -17,6 +17,39 @@ class Finance(unittest.TestCase):
     def status(self):
         return json.loads(sp.check_output([integration.APP,'status','--json'],cwd=self.root))
 
+    def settle(self,event,amount,ok):
+        result=sp.run([integration.APP,'settle',str(event),str(amount)],cwd=self.root,
+                      capture_output=True,timeout=5)
+        self.assertEqual(result.returncode==0,ok)
+        self.assertGreaterEqual(result.returncode,0)
+
+    def test_settlement(self):
+        self.start(finance=TERMS+'warn 70\n')
+        self.settle(2,0,False)
+        self.call('run')
+        self.assertIn('threshold',self.call('usage'))
+        self.settle(4,1,False)
+        self.settle(5,-1,False)
+        self.settle(5,7,True)
+        self.settle(5,2,False)
+        self.assertIsNone(self.status()['actualMicrousd'])
+        self.settle(2,0,True)
+        self.settle(9,3,True)
+        self.assertEqual(self.status()['actualMicrousd'],10)
+        self.assertIn('exceeded',self.call('usage'))
+        self.assertEqual(self.status()['reservedMicrousd'],10)
+        self.assertEqual(self.status()['requests'],3)
+        self.assertEqual(self.status()['phase'],'merged')
+        (self.m/'receipt-9').write_bytes((self.m/'receipt-5').read_bytes())
+        self.assertIsNone(self.status()['actualMicrousd'])
+        self.assertIn('Invalid receipt',self.call('usage'))
+
+    def test_settlement_without_terms(self):
+        self.start()
+        self.call('run')
+        self.settle(5,0,False)
+        self.assertIsNone(self.status()['actualMicrousd'])
+
     def test_exact(self):
         self.start(finance=TERMS)
         self.assertIn('micro-USD',self.call('plan'))

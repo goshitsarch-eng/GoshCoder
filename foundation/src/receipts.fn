@@ -1,0 +1,59 @@
+package gosh.coder
+import std.text
+import std.parse
+import std.split
+
+// Reconciliation is operator-only and terminal-only. No refund can enable a call.
+fn settle(event String, raw String) i32 {
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    const s = replay(false) else { return 4 }
+    if !terminalPhase(s.phase) || reservedJson(s) == "null" return 1
+    const number = parse.U64(event) else { return 2 }
+    if number < 1 || number > s.seq || f"${number}" != event return 2
+    const amount = money(raw) else { return 2 }
+    const entry = split.Fields(read("mission/events/" + event))
+    if len(entry) != 10 || !reserves(entry[1]) return 1
+    const path = "mission/receipt-" + event
+    if exists(path) return 1
+    const line = s.id + " " + entry[9] + f" ${amount}"
+    if !write(path, line + " " + digest(line)) return 4
+    print("Operator charge recorded for event " + event)
+    0
+}
+
+fn receipt(s state, number u64, hash String) Option<u64> {
+    const fields = split.Fields(read(f"mission/receipt-${number}"))
+    if len(fields) != 4 || fields[0] != s.id || fields[1] != hash return .None
+    if digest(s.id + " " + hash + " " + fields[2]) != fields[3] return .None
+    money(fields[2])
+}
+
+struct statement {
+    actual String
+    summary String
+}
+
+fn unknownStatement(reason String) statement {
+    statement { actual = "null" summary = text.Copy(reason) }
+}
+
+fn receipts(s state) statement {
+    if !exists("policy/finance") return unknownStatement("")
+    if reservedJson(s) == "null" return unknownStatement("Invalid ledger")
+    var total u64 = 0
+    var count u64 = 0
+    var warning = ""
+    for i in 1..s.seq + 1 {
+        if !exists(f"mission/receipt-${i}") continue
+        const entry = split.Fields(read(f"mission/events/${i}"))
+        if len(entry) != 10 || !reserves(entry[1]) return unknownStatement("Invalid receipt")
+        const cost = receipt(s, i, entry[9]) else { return unknownStatement("Invalid receipt") }
+        const bound = money(entry[8]) else { return unknownStatement("Invalid reservation") }
+        if cost > bound { warning = "\nReported charge exceeded a reservation" }
+        total += cost
+        count += 1
+    }
+    const actual = if count == s.attempts && count > 0 { f"${total}" } else { "null" }
+    const summary = f"Operator charges ${total} micro-USD for ${count}/${s.attempts} events"
+    statement { actual = actual summary = summary + warning }
+}

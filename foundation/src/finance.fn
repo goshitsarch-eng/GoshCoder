@@ -19,6 +19,7 @@ fn chargeKey(key String) bool {
 fn validRow(row [String]) bool {
     if len(row) < 2 return false
     const first = money(row[1]) else { return false }
+    if row[0] == "warn" return len(row) == 2 && first > 0 && first <= 100
     if chargeKey(row[0]) return len(row) == 2
     if len(row) != 3 || instruction(row[0]) == "" return false
     const ceiling = money(row[2]) else { return false }
@@ -108,7 +109,12 @@ fn financeReport(s state) String {
     const cap = term("mission", 1) else { return "\nInvalid financial policy" }
     const used = reservedJson(s)
     if used == "null" return "\nReservation ledger unavailable"
-    f"\nReserved ${used} / ${cap} micro-USD"
+    const charges = receipts(s)
+    const amount = money(used) else { return "\nInvalid reservation" }
+    const report = f"\nReserved ${used} / ${cap} micro-USD\n" + charges.summary
+    const warn = term("warn", 1) else { return report }
+    if amount * 100 >= cap * warn return report + f"\nWarning threshold reached (${warn}%)"
+    report
 }
 
 fn providerId(role String) String {

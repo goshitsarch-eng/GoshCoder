@@ -10,6 +10,7 @@ fn help() i32 {
     print("  Inspect   tui  overview  status [--json]  history  events")
     print("            diff  verify  review  usage  activity  transcript EVENT")
     print("  Catalog   catalog DATA_DIRECTORY PROVIDER MODEL")
+    print("  Charges   settle EVENT MICROUSD")
     print("  Import    import PATH PROFILE [TOKEN]")
     print("Authorization includes local integration into main. No remote publication.")
     0
@@ -43,10 +44,12 @@ fn statusJson() i32 {
     const valid = if fingerprint() == s.policy { "true" } else { "false" }
     const tested = if verificationCurrent(s) { "true" } else { "false" }
     const approved = if approvalCurrent(s) { "true" } else { "false" }
+    const charges = receipts(s)
     const data = "{\"mission\":" + quote(s.id) + ",\"phase\":" + quote(s.phase) +
         ",\"base\":" + quote(s.base) + ",\"target\":\"main\",\"head\":" + quote(current()) +
         f",\"event\":${s.seq},\"requests\":${s.attempts},\"limit\":${limit()}" +
         ",\"verificationCurrent\":" + tested + ",\"approvalCurrent\":" + approved +
+        ",\"actualMicrousd\":" + charges.actual +
         ",\"reservedMicrousd\":" + reservedJson(s) +
         ",\"cost\":null,\"policyMatches\":" + valid + "}"
     print(data)
