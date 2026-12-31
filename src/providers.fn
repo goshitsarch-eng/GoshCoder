@@ -47,7 +47,7 @@ fn decode(provider String, response String) String {
 fn instruction(role String) String {
     match role {
         "lead": "Plan this assignment. Include scope, acceptance, risks and dependencies."
-        "coder": "Return only the entire replacement file as plain text. No markdown."
+        "coder" | "specialist": "Return only your complete replacement file. No markdown."
         "advisor": "Review independently. Reply APPROVE alone or give blocking findings."
         _: ""
     }

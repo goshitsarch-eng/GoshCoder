@@ -332,6 +332,34 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
         self.call('run',False)
         self.unchanged()
 
+    def paired(self, **override):
+        scripts={'second-file':'other.txt','specialist':'echo 24',
+                 'verify':"""grep -Fq '"other.txt":"24\\n"' "$1" """,
+                 'advisor':"""grep -Fq '"solution.txt":"42\\n"' "$1" && echo APPROVE"""}
+        scripts.update(override)
+        self.start(**scripts)
+
+    def test_pair(self):
+        self.paired()
+        self.call('run')
+        self.assertEqual(self.git('show','main:solution.txt'),'42')
+        self.assertEqual(self.git('show','main:other.txt'),'24')
+        self.assertIn('requests 4/6',self.call('status'))
+        self.assertIn('assisting',self.call('history'))
+
+    def test_pair_failure(self):
+        self.paired(specialist='exit 1',requests='3')
+        self.call('run',False)
+        self.assertIn('worker-failed',self.call('history'))
+        self.unchanged()
+
+    def test_pair_stale(self):
+        self.paired()
+        self.steps(3)
+        (self.m/'second').write_text('unreviewed')
+        self.call('run',False)
+        self.unchanged()
+
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'
     unittest.main(verbosity=2)

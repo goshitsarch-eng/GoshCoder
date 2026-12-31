@@ -9,14 +9,16 @@ fn checkpoint(s state) bool {
     const source = read("mission/source")
     if s.phase != "approved" || source == "" || approval(source) != s.object return false
     if current() != s.base || read("mission/original") == source return false
-    const file = scope()
     if !checkedGit(["read-tree", text.Copy(s.base)]) return false
-    const blob = git(["hash-object", "-w", "--no-filters", "mission/source"])
-    if blob == "" return false
-    const stored = execute("/usr/bin/git", ["cat-file", "blob", text.Copy(blob)], 15000)
-    if stored.code != 0 || stored.body != source return false
-    if !checkedGit(["update-index", "--cacheinfo", "100644",
-            text.Copy(blob), text.Copy(file)]) return false
+    if paired() {
+        const first = read("mission/first")
+        const second = read("mission/second")
+        if first == "" || second == "" || bundle(first, second) != source return false
+        if !stage(scope(), "mission/first", first) return false
+        if !stage(secondary(), "mission/second", second) return false
+    } else {
+        if !stage(scope(), "mission/source", source) return false
+    }
     const tree = git(["write-tree"])
     if tree == "" return false
     const commit = git(["-c", "user.name=GoshCoder", "-c", "user.email=engine@localhost",
@@ -54,8 +56,8 @@ fn publishLocal(s state) bool {
     const subject = git(["log", "-1", "--format=%s", text.Copy(oid)])
     if subject != "Verified assignment " + proof return false
     if git(["rev-parse", oid + "^"]) != s.base return false
-    const stored = execute("/usr/bin/git", ["show", oid + ":" + scope()], 15000)
-    if stored.code != 0 || stored.body != source return false
+    const stored = originals(oid) else { return false }
+    if stored != source return false
     if s.phase == "checkpoint" {
         if !record(s, "merging", oid, proof) return false
         const pending = replay(false) else { return false }
@@ -74,4 +76,12 @@ fn publishLocal(s state) bool {
     }
     if current() != oid return record(s, "diverged", oid, "target-changed")
     record(s, "merged", oid, "local-main")
+}
+
+fn stage(file String, path String, source String) bool {
+    const blob = git(["hash-object", "-w", "--no-filters", text.Copy(path)])
+    if blob == "" return false
+    const stored = execute("/usr/bin/git", ["cat-file", "blob", text.Copy(blob)], 15000)
+    if stored.code != 0 || stored.body != source return false
+    checkedGit(["update-index", "--cacheinfo", "100644", text.Copy(blob), text.Copy(file)])
 }

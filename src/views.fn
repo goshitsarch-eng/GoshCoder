@@ -54,7 +54,7 @@ fn section(s state, name String) String {
         _: f"Mission     ${s.id}\nBase        ${s.base}\n" +
             f"State       ${s.phase}\nEvent       ${s.seq}\n" +
             f"Requests    ${s.attempts} / ${limit()}     Cost unknown\n" +
-            "Target      main (local only)\nFile        " + scope() +
+            "Target      main (local only)\nFile        " + assignmentScope() +
             "\n\n" + read("policy/objective") + "\n\n" + timeline(s)
     }
 }

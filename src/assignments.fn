@@ -1,0 +1,63 @@
+package gosh.coder
+import foundation.worker
+import std.text
+
+fn paired() bool { exists("policy/second-file") }
+fn secondary() String { text.Trim(read("policy/second-file")) }
+fn assignmentScope() String {
+    if paired() return scope() + " and " + secondary()
+    scope()
+}
+
+// Canonical envelope built only from engine-selected names and captured bytes.
+fn bundle(first String, second String) String {
+    if !paired() return text.Copy(first)
+    "{" + quote(scope()) + ":" + quote(first) + "," + quote(secondary()) + ":" +
+        quote(second) + "}"
+}
+
+fn original(base String, name String) Option<String> {
+    const entry = git(["ls-tree", text.Copy(base), "--", text.Copy(name)])
+    if !text.StartsWith(entry, "100644 blob ") return .None
+    const input = execute("/usr/bin/git", ["show", base + ":" + name], 15000)
+    if input.code != 0 return .None
+    .Some(text.Copy(input.body))
+}
+
+fn originals(base String) Option<String> {
+    const first = original(base, scope()) else { return .None }
+    if !paired() return .Some(text.Copy(first))
+    const second = original(base, secondary()) else { return .None }
+    .Some(bundle(first, second))
+}
+
+task implement($role String, $context String, seq u64) void {
+    const response = dispatch(role, context, seq)
+    if response.code == 0 && response.body != "" {
+        discard write(f"mission/success-${seq}", digest(response.body))
+    }
+}
+
+fn completed(seq u64) String {
+    const output = read(f"mission/output-${seq}")
+    if digest(output) != read(f"mission/success-${seq}") return ""
+    text.Copy(output)
+}
+
+fn collaborate(s state, context String) bool {
+    const pending = replay(false) else { return false }
+    if pending.phase != "coding" || !reserve(pending, "assisting") return false
+    const pool = worker.NewPool(2)
+    pool.Start(spawn implement("coder", context + "\nYOUR FILE\n" + scope(), s.seq + 1))
+    pool.Start(spawn implement("specialist", context + "\nYOUR FILE\n" + secondary(), s.seq + 2))
+    pool.Shutdown()
+    const first = completed(s.seq + 1)
+    const second = completed(s.seq + 2)
+    if first == "" || second == "" {
+        return recordNext("assisting", "revision", "-", "worker-failed")
+    }
+    const source = bundle(first, second)
+    if !write("mission/first", first) || !write("mission/second", second) return false
+    if !write("mission/source", source) return false
+    recordNext("assisting", "generated", digest(source), "paired-proposal")
+}

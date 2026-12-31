@@ -8,7 +8,7 @@ fn step(s state) bool {
         "generated": testSource(s)
         "verified": review(s)
         "approved": checkpoint(s)
-        "coding" | "testing" | "reviewing": record(s, "revision", "-", "interrupted")
+        "coding" | "assisting" | "testing" | "reviewing": record(s, "revision", "-", "interrupted")
         "planning": record(s, "blocked", "-", "interrupted")
         "saving": saveRef(s)
         "checkpoint" | "merging": publishLocal(s)

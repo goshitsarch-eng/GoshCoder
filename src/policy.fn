@@ -18,6 +18,11 @@ fn fingerprint() String {
     const root = process.WorkingDirectory() else { return "" }
     if !validCaps() return ""
     var data = digest(root + digest(read("policy/caps")))
+    if paired() {
+        const policies = pairedPolicy()
+        if policies == "" return ""
+        data = digest(data + policies)
+    }
     for name in ["objective", "file", "requests", "lead", "coder", "advisor", "verify"] {
         const content = read("policy/" + name)
         if text.Trim(content) == "" return ""
@@ -75,17 +80,32 @@ fn setup() bool {
     const base = current()
     const policy = fingerprint()
     if base == "" || policy == "" return false
-    const entry = git(["ls-tree", text.Copy(base), "--", text.Copy(name)])
-    if !text.StartsWith(entry, "100644 blob ") return false
-    const source = execute("/usr/bin/git", ["show", base + ":" + name], 15000)
-    if source.code != 0 return false
+    const source = originals(base) else { return false }
     fs.CreateDirectory("mission") else { return false }
     fs.CreateDirectory("mission/events") else { return false }
-    if !write("mission/original", source.body) return false
+    if !write("mission/original", source) return false
     var s = initial()
     s.base = text.Copy(base)
     s.policy = text.Copy(policy)
     const seed = random.FromSystem() else { return false }
     var rng = seed
-    record(s, "setup", digest(source.body), f"local-main-${rng.Next()}")
+    record(s, "setup", digest(source), f"local-main-${rng.Next()}")
+}
+
+fn pairedPolicy() String {
+    const name = secondary()
+    if !validName(name) || name == scope() return ""
+    const spec = text.Trim(read("policy/specialist"))
+    const advisor = text.Trim(read("policy/advisor"))
+    if spec == "" || spec == advisor return ""
+    const parts = split.Fields(spec)
+    const other = split.Fields(advisor)
+    if len(parts) == 3 && len(other) == 3 && text.StartsWith(parts[0], "@") &&
+        text.StartsWith(other[0], "@") && parts[1] == other[1] return ""
+    if spec == "@native" {
+        const hash = programDigest("specialist")
+        if hash == "" || hash == programDigest("verify") return ""
+        return digest(name + hash)
+    }
+    digest(name + digest(spec))
 }

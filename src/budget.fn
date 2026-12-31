@@ -7,6 +7,7 @@ fn roleOf(phase String) String {
     match phase {
         "planning": "lead"
         "coding": "coder"
+        "assisting": "specialist"
         "reviewing": "advisor"
         _: ""
     }
@@ -28,7 +29,7 @@ fn validCaps() bool {
         if amount > limit() return false
         match fields[0] {
             "lead" | "coder" | "advisor" | "@openai-local" | "@ollama": { continue }
-            "@native" | "sandbox": { continue }
+            "specialist" | "@native" | "sandbox": { continue }
             _: { return false }
         }
     }
