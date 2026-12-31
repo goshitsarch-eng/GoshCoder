@@ -189,6 +189,22 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
                 server.shutdown()
                 t.join()
 
+    def test_verifier_separation(self):
+        policy=self.root/'policy'
+        (policy/'second-file').write_text('other.txt')
+        (policy/'specialist').write_text('echo 24')
+        (policy/'arbitrator').write_text('echo REVISE')
+        for role in ['lead','coder','specialist','advisor','arbitrator']:
+            with self.subTest(role=role):
+                (policy/'verify').write_text('  '+(policy/role).read_text().strip()+'  ')
+                self.call('setup',False)
+                self.assertFalse(self.m.exists())
+
+    def test_model_cannot_be_verifier(self):
+        (self.root/'policy/verify').write_text('@ollama tester 11434')
+        self.call('setup',False)
+        self.assertFalse(self.m.exists())
+
     def test_self_review_denied(self):
         (self.root/'policy/coder').write_text('@ollama same 11434')
         (self.root/'policy/advisor').write_text('@openai-local same 13001')
