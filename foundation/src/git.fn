@@ -20,7 +20,7 @@ fn checkpoint(s state) bool {
         if !stage(scope(), "mission/source", source) return false
     }
     const tree = git(["write-tree"])
-    if tree == "" return false
+    if tree == "" || !scopedChange(s.base, tree) return false
     const commit = git(["-c", "user.name=GoshCoder", "-c", "user.email=engine@localhost",
             "commit-tree", text.Copy(tree), "-p", text.Copy(s.base), "-m",
             "Verified assignment " + s.object])
@@ -44,7 +44,7 @@ fn saveRef(s state) bool {
 fn integrate(s state, permit reviewed) bool {
     const oid = mergeObject(permit)
     if s.phase != "merging" || oid != s.object || current() != s.base return false
-    if fingerprint() != s.policy || exists("mission/stop") return false
+    if fingerprint() != s.policy || !offlineTarget() || exists("mission/stop") return false
     checkedGit(["update-ref", "--no-deref", target, text.Copy(oid), text.Copy(s.base)])
 }
 
@@ -56,6 +56,7 @@ fn publishLocal(s state) bool {
     const subject = git(["log", "-1", "--format=%s", text.Copy(oid)])
     if subject != "Verified assignment " + proof return false
     if git(["rev-parse", oid + "^"]) != s.base return false
+    if !scopedChange(s.base, oid) return false
     const stored = originals(oid) else { return false }
     if stored != source return false
     if s.phase == "checkpoint" {

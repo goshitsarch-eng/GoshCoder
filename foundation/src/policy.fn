@@ -14,10 +14,15 @@ fn limit() u64 {
     if n > 100 return 0
     n
 }
-fn fingerprint() String {
+fn optionalPolicy() String {
     const root = process.WorkingDirectory() else { return "" }
     if !validCaps() return ""
     var data = digest(root + digest(read("policy/caps")))
+    if exists("policy/context") {
+        const names = contextNames()
+        if names == "" return ""
+        data = digest(data + "context" + digest(names))
+    }
     if exists("policy/models") {
         const pins = modelPolicy()
         if pins == "" return ""
@@ -33,6 +38,12 @@ fn fingerprint() String {
         if policies == "" return ""
         data = digest(data + policies)
     }
+    data
+}
+
+fn fingerprint() String {
+    var data = optionalPolicy()
+    if data == "" return ""
     for name in ["objective", "file", "requests", "lead", "coder", "advisor", "verify"] {
         const content = read("policy/" + name)
         if text.Trim(content) == "" return ""
@@ -53,14 +64,16 @@ fn current() String {
 
 fn offlineTarget() bool {
     const remotes = execute("/usr/bin/git", ["remote"], 5000)
-    remotes.code == 0 && remotes.body == ""
+    remotes.code == 0 && remotes.body == "" && targetDetached()
 }
 
-fn validName(name String) bool {
+fn validSegment(name String) bool {
+    if text.ByteLen(name) > 255 || text.EndsWith(name, ".") return false
     if name == "" || text.StartsWith(name, ".") || text.StartsWith(name, "-") return false
     for i in 0..text.ByteLen(name) {
         const ch = text.ByteAt(name, i) else { return false }
-        const alnum = ch >= 97 && ch <= 122 || ch >= 48 && ch <= 57
+        const letter = ch >= 97 && ch <= 122 || ch >= 65 && ch <= 90
+        const alnum = letter || ch >= 48 && ch <= 57
         if !(alnum || ch == 46 || ch == 95 || ch == 45) return false
     }
     true
@@ -90,6 +103,8 @@ fn setup() bool {
     const base = current()
     const policy = fingerprint()
     if base == "" || policy == "" return false
+    const references = contextFor(base) else { return false }
+    discard references
     const source = originals(base) else { return false }
     fs.CreateDirectory("mission") else { return false }
     fs.CreateDirectory("mission/events") else { return false }

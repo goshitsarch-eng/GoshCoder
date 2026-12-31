@@ -55,7 +55,7 @@ fn plan(s state) bool {
         return recordNext("planning", "blocked", "-", "lead-failed")
     }
     const planText = read("policy/objective") + "\n" + result.body +
-        "\nAssignment     Replace " + assignmentScope() + " only" +
+        "\nAssignment     Replace " + assignmentScope() + " only" + contextSummary() +
         "\nExclusions     Other files, policy changes, remote publication" +
         "\nDependency     " + s.base +
         "\nVerification   policy/verify must exit zero on the exact replacement" +
@@ -67,8 +67,9 @@ fn plan(s state) bool {
 }
 
 fn code(s state) bool {
+    const refs = contextFor(s.base) else { return false }
     if !reserve(s, "coding") return false
-    const context = read("mission/plan") + "\nBASE\n" + read("mission/original") +
+    const context = read("mission/plan") + refs + "\nBASE\n" + read("mission/original") +
         "\nLAST PROPOSAL\n" + read("mission/source") + "\nFEEDBACK\n" + read("mission/feedback")
     if paired() return collaborate(s, context)
     const result = dispatch("coder", context, s.seq + 1)

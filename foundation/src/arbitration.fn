@@ -31,8 +31,9 @@ fn dispute(source String) String {
 fn arbitrate(s state) bool {
     const source = read("mission/source")
     if s.phase != "disputed" || dispute(source) != s.object return false
+    const refs = contextFor(s.base) else { return false }
     if !reserve(s, "arbitrating") return false
-    const prompt = read("mission/plan") + "\nBASE\n" + read("mission/original") +
+    const prompt = read("mission/plan") + refs + "\nBASE\n" + read("mission/original") +
         "\nPROPOSAL\n" + source + "\nTEST\n" + read("mission/test") +
         "\nFINDINGS\n" + read("mission/review")
     const result = dispatch("arbitrator", prompt, s.seq + 1)

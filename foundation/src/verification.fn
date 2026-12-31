@@ -31,8 +31,9 @@ fn testSource(s state) bool {
 fn review(s state) bool {
     const source = read("mission/source")
     if evidence(source) != s.object return false
+    const refs = contextFor(s.base) else { return false }
     if !reserve(s, "reviewing") return false
-    const context = read("mission/plan") + "\nBEFORE\n" + read("mission/original") +
+    const context = read("mission/plan") + refs + "\nBEFORE\n" + read("mission/original") +
         "\nAFTER\n" + source + "\nEVIDENCE\n" + read("mission/test")
     const result = dispatch("advisor", context, s.seq + 1)
     if evidence(source) != s.object || source != read("mission/source") return false

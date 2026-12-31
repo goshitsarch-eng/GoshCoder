@@ -39,3 +39,11 @@ test "token reports preserve unknown and reject invalid counts" {
     expect(reportedTokens("@openai-local", "{\"usage\":{\"total_tokens\":-3}}") == "unknown")
     expect(reportedTokens("@openai-local", "{}") == "unknown")
 }
+
+test "assignment paths are literal repository keys" {
+    expect(validName("Sources/Math_1/Answer-2.fn"))
+    for path in ["", "/src/a", "src/", "src//a", ".git/config", "src/../a",
+        "src/./a", "src/-a", "src/a.", "src/*", "src:a", "src a", "src\\a"] {
+        expect(!validName(path))
+    }
+}

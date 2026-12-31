@@ -566,6 +566,75 @@ fi""",
         self.call('invalid',False)
         self.assertEqual((self.m/'head').read_bytes(),head)
 
+    def test_scoped_tree(self):
+        self.start(file='Sources/Math/Result.fn',context='docs/Reference.txt\n',
+                   coder='grep -q Reference-Number-42 "$1" && echo 42',
+                   advisor='grep -q Reference-Number-42 "$1" && grep -qx 42 "$1" && echo APPROVE')
+        self.assertIn('docs/Reference.txt',self.call('plan'))
+        self.call('run')
+        self.assertEqual(self.git('diff','--name-only',self.base,'main'),'Sources/Math/Result.fn')
+        self.assertEqual(self.git('show','main:Sources/Math/Result.fn'),'42')
+        self.assertNotIn('Reference-Number-42',(self.m/'input-7').read_text())
+        self.assertNotIn('fixture test',(self.m/'input-5').read_text())
+
+    def test_pair_in_separate_directories(self):
+        self.start(**{'file':'Sources/Math/Result.fn','second-file':'Tests/Math/Expected.txt',
+                      'specialist':'echo 24','verify':'grep -q Expected.txt "$1"',
+                      'advisor':'grep -q Result.fn "$1" && echo APPROVE'})
+        self.call('run')
+        self.assertEqual(self.git('diff','--name-only',self.base,'main').splitlines(),
+                         ['Sources/Math/Result.fn','Tests/Math/Expected.txt'])
+        self.assertEqual(self.git('show','main:Tests/Math/Expected.txt'),'24')
+
+    def test_context_validation(self):
+        for invalid in ['docs/link','docs','solution.txt','missing','docs/../solution.txt',
+                        'docs/Reference.txt\ndocs/Reference.txt','  ','/etc/hosts']:
+            with self.subTest(context=invalid):
+                (self.root/'policy/context').write_text(invalid)
+                self.call('setup',False)
+                self.assertFalse(self.m.exists())
+
+    def test_context_limits(self):
+        src=self.root.parent/'src'
+        names=[f'docs/Note{i}' for i in range(17)]
+        for path in names:
+            (src/path).write_text('reference')
+        (src/'docs/Large').write_text('a'*140000)
+        (src/'docs/More').write_text('b'*140000)
+        self.git('-C',src,'add','docs')
+        self.git('-C',src,'-c','user.name=Fixture','-c','user.email=test@example.invalid',
+                 'commit','-qm','references')
+        self.git('fetch','-q',src,'main:main')
+        config=self.root/'policy/context'
+        for paths in [names,['docs/Large','docs/More']]:
+            config.write_text('\n'.join(paths))
+            self.call('setup',False)
+            self.assertFalse(self.m.exists())
+        config.write_text('\n'.join(names[:16]))
+        self.call('setup')
+
+    def test_context_cannot_expand_after_approval(self):
+        self.start(context='docs/Reference.txt')
+        (self.root/'policy/context').write_text('docs/Reference.txt\nother.txt')
+        self.call('run',False)
+        self.assertFalse((self.m/'input-5').exists())
+        self.unchanged()
+
+    def test_refuse_checked_out_main(self):
+        path=self.root.parent/'checkout'
+        self.git('worktree','add','-q',str(path),'main')
+        self.call('setup',False)
+        self.unchanged()
+
+    def test_worktree_added_after_checkpoint(self):
+        self.start()
+        self.steps(4)
+        path=self.root.parent/'checkout'
+        self.git('worktree','add','-q',str(path),'main')
+        self.call('merge',False)
+        self.unchanged()
+        self.assertEqual((path/'solution.txt').read_text(),'0\n')
+
 if __name__=='__main__':
     os.environ['GOSH_TEST_MARKER']='test'
     unittest.main(verbosity=2)

@@ -1,0 +1,66 @@
+package gosh.coder
+import std.split
+import std.text
+
+// Paths are Git tree keys. The host never joins them onto a working directory.
+fn validName(name String) bool {
+    if name == "" || text.ByteLen(name) > 1024 return false
+    const segments = split.Split(name, "/")
+    if len(segments) > 32 return false
+    for part in segments {
+        if !validSegment(part) return false
+    }
+    true
+}
+
+fn contextNames() String {
+    if !exists("policy/context") return ""
+    text.Trim(read("policy/context"))
+}
+
+fn contextSummary() String {
+    if !exists("policy/context") return ""
+    "\nRead-only      " + text.Replace(contextNames(), "\n", ", ")
+}
+
+// Resolve each read against the recorded commit, never the worker's proposal.
+fn contextFor(base String) Option<String> {
+    if !exists("policy/context") return .Some("")
+    const files = split.Lines(contextNames())
+    if len(files) == 0 || len(files) > 16 return .None
+    var seen = "\n"
+    var result = ""
+    for path in files {
+        if !validName(path) || path == scope() || path == secondary() return .None
+        if text.Contains(seen, "\n" + path + "\n") return .None
+        seen += path + "\n"
+        const source = original(base, path) else { return .None }
+        result += "\nREFERENCE " + quote(path) + "\n" + quote(source) + "\n"
+        if text.ByteLen(result) > 262144 return .None
+    }
+    if result == "" return .None
+    .Some(result)
+}
+
+// Recheck the actual Git tree immediately before saving or integrating it.
+fn scopedChange(base String, tree String) bool {
+    const diff = execute("/usr/bin/git", ["diff-tree", "--no-commit-id", "--no-renames",
+            "-r", "--name-only", text.Copy(base), text.Copy(tree)], 15000)
+    if diff.code != 0 || diff.body == "" return false
+    for path in split.Lines(diff.body) {
+        if path == "" || path == scope() continue
+        if !paired() || path != secondary() return false
+    }
+    true
+}
+
+fn targetDetached() bool {
+    const result = execute("/usr/bin/git", ["worktree", "list", "--porcelain"], 5000)
+    if result.code != 0 || result.body == "" return false
+    var bare = false
+    for line in split.Lines(result.body) {
+        if line == "branch " + target return false
+        if line == "bare" { bare = true }
+    }
+    bare
+}
