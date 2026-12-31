@@ -181,8 +181,9 @@ fn lowerBar(ui screen, c String, width u64, top u64, total u64) String {
     if width < 50 { hint = "  j/k scroll  w team  ? help" }
     if ui.mode == "help" { hint = "  j/k scroll    Esc return" }
     if ui.mode == "menu" { hint = "  Up/down select   Enter open" }
-    if ui.mode == "action" { hint = "  j/k scroll    Esc cancel" }
-    const quit = if ui.mode == "menu" || ui.mode == "action" { "Esc   " } else { "q quit" }
+    if ui.mode == "action" { hint = "  j/k scroll" }
+    const quit = if ui.mode == "menu" { "Esc   " }
+    else if ui.mode == "action" { "" } else { "q quit" }
     const prompt = promptText(ui)
     pos(c, ui.height - 1) + paint(c, panelBg) + paint(c, aqua) + cell(prompt, width) +
         pos(c, ui.height) + paint(c, baseBg) + paint(c, faint) + cell(hint, width - 9) +
@@ -208,7 +209,8 @@ fn mainPanel(&ui screen, c String, s state, width u64) String {
     else if ui.mode == "help" { "SHORTCUTS" }
     else if ui.mode == "action" { "CONFIRM" } else { text.Upper(title) }
     frame += pos(c, 3) + bar(c, left, heading)
-    const prose = ui.mode == "help" || ui.mode == "action" || ui.page == 0 || s.id == ""
+    const prose = ui.mode == "help" || ui.mode == "action" || ui.page == 0 ||
+        ui.page == 1 || ui.page == 8 || s.id == ""
     const lines = split.Lines(wrapLines(panelText(ui, s), left - 2, prose))
     const count = u64.From(len(lines))
     if ui.mode != "menu" { clampScroll(&ui, count, rows) }
@@ -258,7 +260,7 @@ fn promptText(ui screen) String {
     if ui.mode == "menu" return "  /" + ui.input + "_"
     if ui.mode == "action" return "  Ctrl+Y confirm    Esc cancel"
     if ui.notice != "" return "  " + ui.notice
-    if ui.busy return "  Controller running    /cancel to request a stop"
+    if ui.busy return "  Running    /cancel to request a stop"
     if ui.width < 74 return "  /  Commands    1-9  Views"
     "  /  Search commands     1-9  Views     F3  Team setup"
 }

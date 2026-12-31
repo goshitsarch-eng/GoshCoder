@@ -38,7 +38,12 @@ fn chooseCommand(&ui screen) void {
     ui.mode = "home"
     if ui.busy && cmd != "cancel" { ui.notice = "Controller busy. Use /cancel to stop." return }
     const token = commandToken(cmd)
-    if token == "" { ui.notice = "Check your workspace, policy and mission." return }
+    if token == "" {
+        ui.notice = if cmd == "setup" && exists("mission") {
+            "Mission exists. See /overview."
+        } else { "Check workspace, policy and mission." }
+        return
+    }
     ui.token = text.Copy(token)
     ui.mode = "action"
     ui.offset = 0
@@ -69,7 +74,7 @@ fn actionKey(&ui screen, key u64) void {
     if key != 25 || ui.height < 12 || ui.width < 42 return
     const cmd = operationLabel(ui.menu)
     if commandToken(cmd) != ui.token {
-        ui.notice = "Workspace changed. Review the mission again."
+        ui.notice = "Workspace changed. Review again."
         return
     }
     ui.queued = text.Copy(cmd)
@@ -82,10 +87,11 @@ fn commandResult(cmd String, code i32) String {
         4: "Check journal integrity"
         5: "Mission stopped"
         6: "Workspace or policy changed"
-        7: "Review /plan and choose /authorize"
-        _: "Refused or stopped. Inspect state and /events."
+        7: "See /plan, then /authorize"
+        _: "Not completed. See /events."
     }
-    "/" + cmd + "    " + reason
+    const gap = if code == 0 { "    " } else { " " }
+    "/" + cmd + gap + reason
 }
 
 fn invokeCli(cmd String, token String) String {

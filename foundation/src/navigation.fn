@@ -258,7 +258,7 @@ fn wizardKey(&ui screen, key u64) void {
 fn handleKey(&ui screen, key u64) bool {
     ui.notice = ""
     if exitKey(ui.mode, key) {
-        if ui.busy { ui.notice = "Controller busy. Use /cancel before quitting." return false }
+        if ui.busy { ui.notice = "Busy. Use /cancel before quitting." return false }
         return true
     }
     match ui.mode {

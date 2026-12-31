@@ -74,6 +74,21 @@ class Terminal(unittest.TestCase):
                 self.quit()
                 self.assertEqual(termios.tcgetattr(self.slave), original)
 
+    def test_compact_action_guidance(self):
+        self.resize(12,42)
+        self.cli('setup')
+        self.cli('step')
+        original = self.cli('status')
+        self.start()
+        self.see(b'q quit')
+        self.see(b'Mission exists. See /overview.',b'/start\r')
+        frame = self.see(b'Esc cancel',b'/authorize\r')
+        self.assertIn(b'Ctrl+Y confirm',frame)
+        self.assertEqual(frame.count(b'Esc'),1)
+        self.see(b'q quit',b'\x1b')
+        self.quit()
+        self.assertEqual(self.cli('status'), original)
+
     def test_narrow_summary(self):
         self.resize(16,72)
         self.start('wizard')
