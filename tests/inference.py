@@ -1,6 +1,7 @@
 """Per-role HTTP bounds, private direct streaming and reservation warnings."""
 import http.server
 import json
+import subprocess
 import sys
 import threading
 import time
@@ -101,6 +102,78 @@ class Limits(unittest.TestCase):
         self.limits = self.p/'inference'
         self.limits.write_text('lead 20000 128 6\ncoder 20000 64 8\nadvisor 20000 16 4 stream')
 
+    def accounting(self):
+        raw = subprocess.check_output([integration.APP, 'usage', '--json'], cwd=self.root,
+                                      text=True, timeout=15)
+        self.assertNotIn('private-sentinel', raw)
+        return json.loads(raw)
+
+    def test_machine_ledger(self):
+        terms = TERMS.replace('512 1536', '16 48') + 'rate.lead 100 200\nrate.coder 100 100\n'
+        (self.p/'finance').write_text(terms)
+        (self.p/'objective').write_text('Deliver private-sentinel')
+        self.call('setup')
+        initial = self.accounting()
+        self.assertEqual(initial['events'], [])
+        self.assertEqual(initial['remainingMicrousd'], 10)
+        self.assertIsNone(initial['actualMicrousd'])
+        self.assertIsNone(initial['estimatedMicrousd'])
+        for action in ['step','authorize','run']:
+            self.call(action)
+        data = self.accounting()
+        self.assertEqual(data['knownTokens'], 24)
+        self.assertEqual(data['missingReports'], 0)
+        self.assertEqual(data['requests'], 3)
+        self.assertEqual(data['remainingRequests'], 3)
+        self.assertEqual(data['reservedTokens'], 48)
+        self.assertEqual(data['remainingTokens'], 0)
+        self.assertEqual(data['reservedMicrousd'], 10)
+        self.assertEqual(data['remainingMicrousd'], 0)
+        self.assertEqual(data['estimatedMicrousd'], 3)
+        self.assertIsNone(data['actualMicrousd'])
+        self.assertIsNone(data['subscriptionQuota'])
+        events = data['events']
+        self.assertEqual([e['role'] for e in events], ['lead','coder','advisor'])
+        self.assertEqual([e['inputTokens'] for e in events], [5,9,5])
+        self.assertEqual([e['outputTokens'] for e in events], [2,1,2])
+        self.assertEqual([e['reservedMicrousd'] for e in events], [4,2,4])
+        self.assertEqual(events[0]['route'], events[2]['route'])
+        self.assertEqual(events[2]['route']['connection'], 'lead')
+        self.assertEqual(events[1]['route']['provider'], 'fixture')
+        self.assertEqual(events[1]['route']['model'], 'worker')
+        self.assertTrue(events[1]['route']['endpoint'].startswith('http://127.0.0.1:'))
+        for event, cost in zip(events,[2,0,3]):
+            subprocess.run([integration.APP, 'settle', str(event['event']), str(cost)],
+                           cwd=self.root, capture_output=True, timeout=15, check=True)
+        result = self.accounting()
+        self.assertEqual(result['actualMicrousd'], 5)
+        self.assertEqual([e['actualMicrousd'] for e in result['events']], [2,0,3])
+        self.assertIn('Reconciled 5 micro-USD', self.call('usage'))
+        self.assertNotIn('Cost unknown', self.call('usage'))
+        (self.m/'breakdown-5').write_text('99 1')
+        partial = self.accounting()
+        self.assertIsNone(partial['estimatedMicrousd'])
+        self.assertEqual(partial['estimatedSubtotalMicrousd'], 2)
+        self.assertEqual(partial['estimatedEvents'], 2)
+        self.assertIsNone(partial['events'][1]['inputTokens'])
+        self.assertEqual(partial['events'][1]['reportedTokens'], 10)
+        self.assertEqual(partial['actualMicrousd'], 5)
+
+    def test_accounting_without_terms_and_changed_policy(self):
+        (self.p/'finance').unlink()
+        self.call('setup')
+        self.call('step')
+        first = self.accounting()
+        self.assertIsNone(first['reservedMicrousd'])
+        self.assertIsNone(first['events'][0]['reservedMicrousd'])
+        self.assertEqual(first['knownTokens'], 7)
+        (self.p/'lead').write_text('echo private-sentinel')
+        stale = self.accounting()
+        self.assertFalse(stale['policyMatches'])
+        self.assertIsNone(stale['events'][0]['route'])
+        self.assertEqual(stale['events'][0]['adapter'], '@openai-local')
+        self.assertEqual(len(self.calls), 1)
+
     def test_limits_warnings_and_ledger(self):
         self.call('setup')
         self.call('step')
@@ -152,6 +225,10 @@ class Limits(unittest.TestCase):
         self.call('setup')
         self.assertIn('blocked', self.call('step'))
         self.assertIn('Missing reports 1', self.call('usage'))
+        observed = self.accounting()
+        self.assertEqual(observed['missingReports'], 1)
+        self.assertIsNone(observed['events'][0]['reportedTokens'])
+        self.assertEqual(observed['events'][0]['reservedMicrousd'], 4)
         self.unchanged()
 
     def test_missing_model(self):

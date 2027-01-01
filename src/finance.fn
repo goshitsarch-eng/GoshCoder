@@ -149,14 +149,17 @@ fn reservedJson(s state) String {
 }
 
 fn financeReport(s state) String {
-    if !exists("policy/finance") return ""
+    if !exists("policy/finance") return "   Cost unknown"
     const cap = term("mission", 1) else { return "\nInvalid financial policy" }
     const used = reservedJson(s)
     if used == "null" return "\nReservation ledger unavailable"
     const charges = receipts(s)
     const amount = money(used) else { return "\nInvalid reservation" }
-    const report = f"\nReserved ${used} / ${cap} micro-USD\n" + charges.summary +
-        pricingReport(s)
+    const cost = if charges.actual == "null" { "   Cost unknown" } else {
+        "   Reconciled " + charges.actual + " micro-USD"
+    }
+    const report = cost + f"\nReserved ${used} / ${cap} micro-USD\n" +
+        charges.summary + pricingReport(s)
     report + remainingReport(s, amount, cap)
 }
 

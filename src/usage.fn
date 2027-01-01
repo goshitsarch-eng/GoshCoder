@@ -110,7 +110,7 @@ fn usageText(s state) String {
         known += count
         body += f"${i}   ${role}   ${adapter}   ${count}\n"
     }
-    body + f"Known tokens ${known}   Missing reports ${missing}   Cost unknown" +
+    body + f"Known tokens ${known}   Missing reports ${missing}" +
         financeReport(s) + limitUsage(s)
 }
 

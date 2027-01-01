@@ -22,7 +22,7 @@ fn help() i32 {
     print("  Inspect   tui  overview  status [--json]  history  events")
     print("            tasks [--json]  criteria [--json]")
     print("            events --json|--follow [--after N] [--mission ID]")
-    print("            diff  verify  review  usage  activity  transcript EVENT")
+    print("            diff  verify  review  usage [--json]  activity  transcript EVENT")
     print("  Catalog   catalog DATA_DIRECTORY PROVIDER MODEL")
     print("  Records   report [--jsonl]  sessions  session ID [PANEL | --jsonl]  restore ID")
     print("  Charges   settle EVENT MICROUSD   extend-requests COUNT [--at CHAIN]")
@@ -145,6 +145,7 @@ fn teamInfo() i32 {
 }
 
 fn monitorQuery(args [String]) i32 {
+    if len(args) == 2 && args[0] == "usage" && args[1] == "--json" return usageJson()
     if len(args) == 2 && args[0] == "status" && args[1] == "--json" return statusJson()
     if len(args) == 1 && args[0] == "tasks" return tasksCommand(false)
     if len(args) == 2 && args[0] == "tasks" && args[1] == "--json" return tasksCommand(true)

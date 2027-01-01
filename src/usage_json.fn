@@ -1,0 +1,166 @@
+package gosh.coder
+import std.parse
+import std.split
+import std.text
+
+// Report only recognized route metadata. In particular, role files can
+// contain shell programs and must never be copied into a usage report.
+struct usageLedger {
+    current bool
+    priced bool
+    calls u64 = 0
+    known u64 = 0
+    missing u64 = 0
+    estimates u64 = 0
+    subtotal u64 = 0
+}
+
+fn countJson(n Option<u64>) String {
+    const number = n else { return "null" }
+    f"${number}"
+}
+
+fn optionalName(value String) String {
+    if value == "" return "null"
+    quote(value)
+}
+
+fn usageEndpoint(i u64, parts [String]) String {
+    if len(parts) != 3 || !transportKnown(parts[0]) return ""
+    if approvedOrigin(parts[0], parts[2]) return text.Copy(parts[2])
+    const standby = f"mission/standby-${i}"
+    const raw = if exists(standby) { read(standby) } else { text.Copy(parts[2]) }
+    const port = parse.U64(raw) else { return "" }
+    if port < 1024 || port > 65535 return ""
+    f"http://127.0.0.1:${port}"
+}
+
+fn usageRoute(role String, i u64) String {
+    const parts = split.Fields(roleSettings(role))
+    if len(parts) < 2 return "null"
+    if !installedAdapter(parts[0]) && !transportKnown(parts[0]) return "null"
+    if !validName(text.Replace(parts[1], ":", "_")) return "null"
+    const endpoint = usageEndpoint(i, parts)
+    var extra = ""
+    if parts[0] == "@azure" {
+        extra = ",\"deployment\":" + quote(azureDeployment(role, parts[1], endpoint))
+    }
+    if parts[0] == "@vertex" { extra = ",\"project\":" + quote(vertexProject(role)) }
+    "{\"connection\":" + quote(physicalRole(role)) + ",\"model\":" + quote(parts[1]) +
+        ",\"endpoint\":" + optionalName(endpoint) + ",\"provider\":" +
+        optionalName(providerId(role)) + extra + "}"
+}
+
+fn splitCounts(i u64, total u64) String {
+    const absent = ",\"inputTokens\":null,\"outputTokens\":null"
+    const row = split.Fields(read(f"mission/breakdown-${i}"))
+    if len(row) != 2 return absent
+    const a = parse.U64(row[0]) else { return absent }
+    const b = parse.U64(row[1]) else { return absent }
+    if a > 1000000000 || b > 1000000000 || a + b != total return absent
+    ",\"inputTokens\":" + f"${a}" + ",\"outputTokens\":" + f"${b}"
+}
+
+fn usageCounts(&ledger usageLedger, role String, i u64) String {
+    const n = parse.U64(read(f"mission/tokens-${i}")) else {
+        ledger.missing += 1
+        return ",\"reportedTokens\":null,\"inputTokens\":null,\"outputTokens\":null," +
+            "\"estimatedMicrousd\":null"
+    }
+    if n > 2000000000 return ""
+    ledger.known += n
+    var cost = "null"
+    if ledger.priced {
+        if const estimate = measuredCost(i, role, n) {
+            ledger.estimates += 1
+            ledger.subtotal += estimate
+            cost = f"${estimate}"
+        }
+    }
+    ",\"reportedTokens\":" + f"${n}" + splitCounts(i, n) + ",\"estimatedMicrousd\":" + cost
+}
+
+fn usageEvent(&ledger usageLedger, s state, row [String], i u64) String {
+    const role = roleOf(row[1])
+    const adapter = if len(row) >= 9 { quote(row[7]) } else { "null" }
+    const route = if ledger.current { usageRoute(role, i) } else { "null" }
+    const counts = usageCounts(&ledger, role, i)
+    if counts == "" return ""
+    var reservedAmount = "null"
+    var actual = "null"
+    if ledger.priced && len(row) == 10 {
+        reservedAmount = countJson(money(row[8]))
+        actual = countJson(receipt(s, i, row[9]))
+    }
+    const separator = if ledger.calls == 0 { "" } else { "," }
+    ledger.calls += 1
+    separator + "{\"event\":" + f"${i}" + ",\"role\":" + quote(role) + ",\"adapter\":" +
+        adapter + ",\"route\":" + route + counts + ",\"reservedMicrousd\":" + reservedAmount +
+        ",\"actualMicrousd\":" + actual + "}"
+}
+
+fn usageLimits(s state, ledger usageLedger) String {
+    var requests = "null"
+    if ledger.current && requestLimit(s) >= ledger.calls {
+        requests = f"${requestLimit(s) - ledger.calls}"
+    }
+    var used = "null"
+    var remaining = "null"
+    if ledger.priced {
+        if const each = term("tokens", 1) {
+            const cap = term("tokens", 2) else { return "" }
+            const total = each * ledger.calls
+            if total > cap return ""
+            used = f"${total}"
+            remaining = f"${cap - total}"
+        }
+    }
+    ",\"remainingRequests\":" + requests + ",\"reservedTokens\":" + used +
+        ",\"remainingTokens\":" + remaining
+}
+
+fn usageAmounts(s state, ledger usageLedger, used String) String {
+    var remaining = "null"
+    if ledger.priced {
+        const cap = term("mission", 1) else { return "" }
+        const spent = parse.U64(used) else { return "" }
+        if spent > cap return ""
+        remaining = f"${cap - spent}"
+    }
+    const estimates = ledger.estimates
+    const subtotal = if estimates > 0 { f"${ledger.subtotal}" } else { "null" }
+    const total = if estimates == ledger.calls { text.Copy(subtotal) } else { "null" }
+    ",\"reservedMicrousd\":" + used + ",\"remainingMicrousd\":" + remaining +
+        ",\"actualMicrousd\":" + receipts(s).actual + ",\"estimatedEvents\":" + f"${estimates}" +
+        ",\"estimatedSubtotalMicrousd\":" + subtotal + ",\"estimatedMicrousd\":" + total +
+        ",\"subscriptionQuota\":null"
+}
+
+fn usageJson() i32 {
+    const s = replay(false) else { return 4 }
+    const valid = fingerprint() == s.policy
+    const used = reservedJson(s)
+    var ledger = usageLedger { current = valid priced = valid && used != "null" }
+    var list = text.NewBuilder()
+    for i in 1..s.seq + 1 {
+        const row = split.Fields(read(f"mission/events/${i}"))
+        if len(row) < 7 return 4
+        if !reserves(row[1]) continue
+        const line = usageEvent(&ledger, s, row, i)
+        if line == "" return 4
+        const ok = list.Write(line) else { return 4 }
+        discard ok
+    }
+    const events = list.Finish() else { return 4 }
+    const amounts = usageAmounts(s, ledger, used)
+    const limits = usageLimits(s, ledger)
+    if limits == "" || amounts == "" || ledger.calls != s.attempts return 4
+    if valid && fingerprint() != s.policy return 4
+    if text.Trim(read("mission/head")) != f"${s.seq} ${s.chain}" return 4
+    const current = if valid { "true" } else { "false" }
+    print("{\"mission\":" + quote(s.id) + ",\"event\":" + f"${s.seq}" +
+        ",\"policyMatches\":" + current + ",\"requests\":" + f"${ledger.calls}" +
+        ",\"knownTokens\":" + f"${ledger.known}" + ",\"missingReports\":" +
+        f"${ledger.missing}" + limits + amounts + ",\"events\":[" + events + "]}")
+    0
+}

@@ -537,6 +537,32 @@ and [Google usage metadata](https://aistudio.google.com/api-reference/batch-api/
 checked via Context7 `/websites/platform_claude_en_api` and
 `/websites/aistudio_google_api-reference`.
 
+### Export a machine-readable usage report
+
+Run `goshcoder usage --json` in a mission workspace. This read-only command
+prints one JSON document. Its `events` array contains one row per reserved
+attempt, including retries, interrupted requests and review calls. Each row
+identifies the logical role and adapter. For model connections, `route`
+includes the configured model, endpoint and provider pin when available,
+plus any Azure deployment or Vertex project. The shared Reviewer appears
+as `role: "advisor"` with `route.connection` set to `"lead"`.
+
+| Field | Meaning |
+| --- | --- |
+| `knownTokens`, `missingReports` | Sum of available token reports and number of attempts missing counts |
+| `reservedTokens`, `remainingTokens` | Combined token reservations and unused allocation |
+| `reservedMicrousd`, `remainingMicrousd` | Reserved amounts and uncommitted mission balance |
+| `estimatedSubtotalMicrousd`, `estimatedEvents` | Estimate for the subset with valid counts and rates |
+| `estimatedMicrousd` | Estimated total only when every attempt can be priced |
+| `actualMicrousd` | Operator-confirmed total only after settlement of every attempt |
+
+Unknown values are JSON `null`. A confirmed zero charge remains zero.
+Subscription quotas are unknown. A route describes the selected connection,
+even when an attempt failed before reaching it. If policy changes,
+`policyMatches` is false and the report omits unverified routes and pricing.
+The output excludes prompts, model text, shell programs and credential
+files. Review model and account identifiers before sharing it.
+
 ### Record confirmed charges
 
 Use `goshcoder usage` to inspect events and `goshcoder status --json` for
