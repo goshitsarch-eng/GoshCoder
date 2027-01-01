@@ -27,7 +27,9 @@ fn addChange(&result transfer, s state, repo String, next String, name String) b
     const incoming = text.Trim(now.body)
     if final == incoming return true
     // Projects requiring pre-edit agreement must review even independent changes.
-    if before != incoming || exists("policy/resolve-first") { result.conflicts += name + "\n" }
+    if before != incoming || next != s.base && (resolveFirst() || spliceMode()) {
+        result.conflicts += name + "\n"
+    }
     if result.changed > 0 { result.changes += "," }
     result.changed += 1
     result.changes += quote(name) + ":"

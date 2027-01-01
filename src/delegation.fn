@@ -147,7 +147,9 @@ fn dispatchAssignment(s state, prompt String, focus String) bool {
     if text.StartsWith(result.body, "OBJECT ") {
         return correction(pending, result.body, "coder-objection")
     }
-    const tree = scopedTree(s, result.body, focus)
+    const change = if spliceMode() { spliceProposal(s, result.body) }
+    else { text.Copy(result.body) }
+    const tree = scopedTree(s, change, focus)
     if tree == "" {
         return correction(pending, "Invalid, empty or out-of-scope proposal. " +
             projectInstruction(), "invalid-proposal")

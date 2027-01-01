@@ -1,0 +1,66 @@
+package gosh.coder
+import std.fs
+import std.json
+import std.text
+
+// Limit a small repair to one literal, unique fragment of the last verified
+// version. The model must identify that fragment and supply the new content.
+// Do not search a rejected candidate or infer approximate source positions.
+fn spliceMode() bool { exists("policy/splice") }
+
+fn splicePolicy(seed String) String {
+    if seed == "" || !spliceMode() return text.Copy(seed)
+    const kind = fs.Kind("policy/splice") else { return "" }
+    match kind { File: {} _: { return "" } }
+    const raw = fs.ReadTextSync("policy/splice", 32) else { return "" }
+    if raw != "" || !projectMode() || fileList() != scope() || exists("policy/library") return ""
+    if exists("policy/transfer") && autoCarry(initial()) return ""
+    digest(seed + "splice")
+}
+
+fn spliceInstruction() String {
+    "Edit a single fragment. Return just a JSON object with string fields find and replace. " +
+        "Copy find exactly from the original file. It must occur exactly once. " +
+        "Put only the corrected fragment in replace. Keep surrounding text unchanged. " +
+        "Do not repeat an incorrect approach. Trace your change through the failing example."
+}
+
+fn spliceSchema() String {
+    "{\"type\":\"object\",\"properties\":{\"find\":{\"type\":\"string\"}," +
+        "\"replace\":{\"type\":\"string\"}},\"required\":[\"find\",\"replace\"]," +
+        "\"additionalProperties\":false}"
+}
+
+fn spliceProposal(s state, raw String) String {
+    const body = original(s.anchor, scope()) else { return "" }
+    const root = json.Parse(raw) else { return "" }
+    var fields = match root { Object(items): items _: { return "" } }
+    if fields.Len() != 2 return ""
+    const a = fields.Take("find") else { return "" }
+    const b = fields.Take("replace") else { return "" }
+    const old = match a { Text(value): value _: { return "" } }
+    const replacement = match b { Text(value): value _: { return "" } }
+    if text.Trim(old) == "" || old == replacement || text.ByteLen(old) > 65536 return ""
+    const cut = text.Cut(body, old) else { return "" }
+    if anotherMatch(body, old, text.ByteLen(cut.Before)) return ""
+    const after = cut.Before + replacement + cut.After
+    if text.ByteLen(after) > 262144 return ""
+    "{" + quote(scope()) + ":" + quote(after) + "}"
+}
+
+fn canSplice(tree String) bool {
+    const body = original(tree, scope()) else { return false }
+    text.Trim(body) != ""
+}
+
+// Include overlapping matches, starting at the next Unicode scalar boundary.
+fn anotherMatch(body String, old String, start u64) bool {
+    const bound u64 = 5
+    for n in 1..bound {
+        if start + n > text.ByteLen(body) return true
+        if const tail = text.Slice(body, start + n, text.ByteLen(body)) {
+            return text.Contains(tail, old)
+        }
+    }
+    true
+}

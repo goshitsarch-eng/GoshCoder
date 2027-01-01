@@ -99,6 +99,13 @@ fn arbitrate(s state) bool {
 }
 
 fn decisionInstructions() String {
+    if spliceMode() {
+        return "\nReturn JSON with decision (confirm, modify, alternative or investigate), " +
+            "reasoning, action, acceptance and uncertainty. In reasoning, calculate the existing " +
+            "and expected results of the boundary example explicitly. In action, give a " +
+            "concrete corrected expression in the original programming language. " +
+            "Validate it by substitution. Use exact operations and preserve every unrelated line."
+    }
     if !structuredDecision() {
         return "\nGive a correction, rationale and acceptance criteria."
     }

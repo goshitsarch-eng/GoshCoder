@@ -25,8 +25,11 @@ fn awaitingObjection(s state) bool {
 }
 
 fn resolutionPlan() String {
+    if !resolveFirst() && spliceMode() return "\nImplementation: one literal replacement per turn."
     if !resolveFirst() return ""
-    "\nBefore edits: Coder objection, then a structured technical decision. " +
+    const format = if spliceMode() { "\nImplementation: one literal replacement per turn." }
+    else { "" }
+    format + "\nBefore edits: Coder objection, then a structured technical decision. " +
         "The implementation must pass verification and independent review."
 }
 
@@ -88,6 +91,12 @@ fn resolvedAssignment(s state, refs String, files String, job String) String {
     const repair = if s.retryReason == "opinion-recorded" { "" } else {
         "\nLatest attempt\n" + read("mission/source") +
             "\nNew findings\n" + read("mission/feedback")
+    }
+    if spliceMode() {
+        const base = original(s.anchor, scope()) else { return "" }
+        return reviewBrief(s) + refs + "\n" + decision + repair +
+            "\nThe dispute has been decided. Implement the required behavior.\n" +
+            "Original " + scope() + "\n" + base + "\n" + spliceInstruction()
     }
     reviewBrief(s) + refs + "\nCurrent assignment\n" + job + files + "\n" +
         decision + repair + "\nThe objection and decision stages are complete. " +

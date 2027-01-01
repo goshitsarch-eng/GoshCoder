@@ -38,6 +38,7 @@ ifeq ($(shell uname -s),Linux)
 	python3 tests/monitor.py
 	python3 tests/azure.py
 	python3 tests/regional.py
+	python3 tests/inference.py
 	python3 tests/worktrees.py
 	python3 tests/parallel.py
 	python3 tests/criteria.py

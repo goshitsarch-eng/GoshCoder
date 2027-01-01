@@ -10,6 +10,7 @@ import std.time
 fn projectMode() bool { exists("policy/files") }
 
 fn projectInstruction() String {
+    if spliceMode() return spliceInstruction()
     if exists("policy/structured") {
         return "Write the complete implementation. Return a JSON object with one field " +
             "per listed path. Each value is the full source text with escaped newlines. " +
@@ -249,6 +250,7 @@ fn structuredRequest(role String, adapter String, raw String, focus String) Stri
         return constrainRequest(raw, "decision", decisionSchema())
     }
     if role != "coder" || focus == objectionScope return text.Copy(raw)
+    if spliceMode() return constrainRequest(raw, "edit", spliceSchema())
     if !exists("policy/structured") && !resolveFirst() return text.Copy(raw)
     constrainRequest(raw, "proposal", schemaFor(focus))
 }
