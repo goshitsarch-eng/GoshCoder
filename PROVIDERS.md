@@ -239,13 +239,20 @@ a Codex CLI supporting `exec --output-schema`. Every scoped path becomes a
 required field. Only paths authorized for removal can have null values.
 The controller still validates the response before applying changes.
 
-With two existing, non-removable paths on `@openai-local`, the first failed
-check can trigger a one-file retry. This happens if both files received the
-same multiline text and its first nonblank line of at least eight bytes
-matches only one original. The controller asks for the other file, rejects
-extra fields and runs the checks on the combined result. The retained file
-has no independent approval. If the match is ambiguous, the full schema
-remains in effect. Retries consume the ordinary request budget.
+With two non-removable paths on `@openai-local`, the first failed check can
+trigger a one-file repair. If both files received identical multiline text,
+the controller compares its first nonblank line of at least eight bytes with
+the original files. A unique match identifies the copy to keep.
+
+For distinct proposals, a Python traceback naming just one writable file
+can narrow the reply if the Lead also named that file in the active task.
+If no writable file appears in the current trace, a unique baseline trace
+can identify an original stub. The Coder receives the original file and
+the latest diagnostics. A subsequent traceback can point to the other
+file once. Ambiguous cases keep the full schema.
+
+The controller rejects unexpected fields and checks the combined tree.
+Both files remain subject to review. Each retry uses the ordinary budget.
 
 ### Claude Code
 

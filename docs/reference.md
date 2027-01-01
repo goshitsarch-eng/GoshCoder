@@ -25,6 +25,7 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `history`, `events [--json]`, `logs` | Show the journal or its event summary. JSON events print one object per line and exit. |
 | `diff`, `verify`, `review` | Show the candidate diff, latest check or verdict. Verify is an inspection command. |
 | `usage`, `settle EVENT MICROUSD`, `extend-requests COUNT` | Inspect reservations, record a terminal receipt or explicitly add requests. |
+| `profile economy\|balanced\|quality\|sustained\|custom` | Choose [review intervals and correction limits](../CONFIGURATION.md#choose-how-often-the-lead-reviews-work) before setup. |
 | `merge`, `export` | Integrate an approved checkpoint locally or create a branch in the original repository. |
 | `reconcile WORKSPACE` | [Prepare an updated draft](../CONFIGURATION.md#when-the-source-advances) after the original branch moves. Requires a new absolute directory. |
 | `recover`, `archive` | Reconcile one unpublished event or archive a terminal record. |

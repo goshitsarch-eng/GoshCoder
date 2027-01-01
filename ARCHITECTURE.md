@@ -17,6 +17,8 @@ Each numbered event includes the previous digest. The controller publishes the e
 
 Project tasks are serial. The simple paired-file policy can run two workers in a bounded pool before combined verification. A terminal worker dispatches the same CLI under the controller lock. Read-only panels do not own transitions. Stop and pause requests are cooperative.
 
+A project revision binds the proposed files, baseline, current test summary, review and feedback. A request extension preserves the binding. A mismatch stops the next retry before dispatch. Older journals lack this additional check. Restore the original files before resuming. A fresh proposal still needs verification and review.
+
 ## Assurance
 
 The compiler enforces ownership and distinguishes candidate, verified and reviewed values. Trusted package code can construct those values. The controller must validate provenance and current evidence. The runtime reports process results. The OS enforces filesystem and network isolation for sandboxed children. Provider identity, response truth and service charges still depend on external systems. See [security boundaries](SECURITY-REVIEW.md).
@@ -26,6 +28,8 @@ The compiler enforces ownership and distinguishes candidate, verified and review
 Project review starts with the objective, amendments, assignment lines, approved checks, relevant files, combined diff and controller evidence. It excludes the free-form planning conversation. The Lead normally performs review on a fresh call. This separation provides another assessment by the same model. A separate reviewer is optional.
 
 For each passing project candidate, replay locates its testing and optional confirmation events. The controller reconstructs the accepted summaries from complete gate logs before review, checkpoint, integration and export. Amendments invalidate the candidate verdict and require new authorization. Archived JSON reports are read-only summaries. Their hashes record earlier decisions. Use `status --json` for current validity.
+
+Optional [profiles](CONFIGURATION.md#choose-how-often-the-lead-reviews-work) schedule interim reviews. The controller records an intermediate result separately from final acceptance. Approval at this point creates a provisional task reference, clears the temporary verification status and advances one assignment. The final gate and cumulative review remain mandatory when configured. A failed check or rejected review leaves the previous provisional reference in place.
 
 ## Reusing work after the source advances
 

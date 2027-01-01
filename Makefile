@@ -15,6 +15,11 @@ test: build
 	python3 tests/projects.py
 	python3 tests/transfer.py
 	python3 tests/repair.py
+	python3 tests/cadence.py
+	python3 tests/profiles.py
+	python3 tests/limits.py
+	python3 tests/diagnostics.py
+	python3 tests/export_atomic.py
 	python3 tests/apple.py
 	python3 tests/decisions.py
 	python3 tests/standby.py
@@ -55,3 +60,8 @@ endif
 dev-package: build
 	python3 tests/package.py
 	python3 tools/dev_archive.py
+
+.PHONY: deb-package
+deb-package: build
+	python3 tests/debian.py
+	python3 tools/debian_package.py

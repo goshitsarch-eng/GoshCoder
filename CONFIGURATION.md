@@ -26,6 +26,21 @@ Use `HEAD` instead of a branch name to take the current committed revision, incl
 
 The last arguments are exact writable paths. New paths are allowed. Prefix a path with `-` to permit its deletion, for example `-old.txt`. Authorize both the old and new name for a rename. Keep acceptance checks outside the writable set whenever possible.
 
+## Choose how often the Lead reviews work
+
+Run `goshcoder profile balanced` in the private project workspace before setup to choose a preset. The Lead handles the extra reviews unless you have selected a separate reviewer. Every preset requires a fresh review of the final result.
+
+| Profile | Corrections per assignment | Dispute calls per mission | Additional review |
+| --- | ---: | ---: | --- |
+| `economy` | 2 | 1 | None |
+| `balanced` | 6 | 6 | Every third assignment |
+| `quality` | 8 | 12 | Every assignment |
+| `sustained` | 5 | 24 | Every tenth assignment |
+
+Use `goshcoder profile custom` to remove a preset. Individual settings take precedence and survive profile changes. Without a preset or overrides, the controller requires a final review, allows up to six correction rounds including interrupted attempts and uses the overall budget to limit dispute calls. Explicit correction limits count feedback rounds separately from transport retries and lookups. Repeated identical failures can stop earlier. A zero limit stops the mission when that kind of intervention is needed.
+
+A review at a milestone can request changes before the next assignment. It cannot approve integration. Extra reviews consume ordinary requests and any Lead or reviewer allocation. For example, three assignments need at least five requests in economy mode and seven in quality mode. A final assignment receives one final review in either case, unless the reviewer requests more work or evidence. No profile increases the financial or request budget.
+
 ## Inspect and approve
 
 Read the generated files in `policy/` before setup. They specify the objective, verification command, routes, source repository and branch. The default request cap is 24 and the deadline is 14,400 seconds from setup. Review [model and financial controls](PROVIDERS.md) before using any paid account.
@@ -40,10 +55,12 @@ Read the generated files in `policy/` before setup. They specify the objective, 
 | `final` | Second mandatory Bash check on the original snapshot and the last candidate of the plan. |
 | `confirm` | Optional extra Bash check the reviewer can request once per candidate. |
 | `check-timeout` | Per-check deadline in seconds, 1–3600. Default 120. |
+| `revisions`, `arbitrations` | Optional integer correction limit per assignment (0–100) and dispute call limit per mission (0–1000). |
+| `review-every` | Number of assignments between reviews (1–256). Use 0 for final review only. |
 | `decisions` | Require structured technical guidance when resolving a dispute. |
 | `local-timeout`, `stream`, `standby` | Local call deadline, Chat Completions streaming and replica selection. See [provider controls](PROVIDERS.md). |
 | `single-task` | Presence groups the Lead’s plan into one assignment. Use this when only a combined change can pass the check. Corrections and review still run. |
-| `structured` | Presence requests strict JSON Schema output from a compatible local Chat Completions Coder. It requests all scoped files in each reply. Omit it for other servers. |
+| `structured` | Presence requests strict JSON Schema output from a compatible local Chat Completions Coder. The initial reply must include every scoped file. A [focused repair](PROVIDERS.md) can narrow one subsequent reply at a time. Omit it for other servers. |
 | `deadline` | Elapsed seconds allowed at controller boundaries. A running child can finish after the deadline. |
 | `lead`, `coder` | Required role routes. |
 | `advisor`, `arbitrator` | Optional additional routes. Absent files reuse the Lead. |
@@ -85,7 +102,7 @@ If you paused, use `goshcoder resume` in place of `step`. A stop at the new auth
 
 Read the `comparison` field in `goshcoder verify`. Each required check compares its own exit code and exact captured output with the corresponding baseline. A failure after a pass is new. An identical failure is marked `same-failure`. A different exit or different output is marked `changed-failure`. This can include timestamps or other incidental differences. A pass after failure is marked `passed-after-failure`. A confirmation is an additional check without a baseline.
 
-To distinguish failures within one command, print a stable line such as `GOSH_FAIL invoices.rounding` per failed case. The controller also recognizes lines starting with `FAIL: `, `ERROR: ` and `FAILED `. The diagnostic counts `priorIds` and `newIds` use exact lines, up to 64 unique entries of at most 256 bytes per run. These are clues for assessing regressions. Every mandatory check must still exit zero.
+To distinguish failures within one command, print a stable line such as `GOSH_FAIL invoices.rounding` per failed case. The controller compares `GOSH_FAIL ` and pytest `FAILED ` lines exactly. It ignores unittest summaries starting with `FAILED (` and treats `FAIL: ` and `ERROR: ` for the same test description as one ID. `priorIds` counts current IDs seen in the baseline and `newIds` counts the others. Each run contributes up to 64 unique IDs from lines of at most 256 bytes. These are clues for assessing regressions. Every mandatory check must still exit zero.
 
 ## Review a decision
 
@@ -95,7 +112,7 @@ When `policy/decisions` exists, the decision maker must return a JSON object wit
 
 ## Export the result
 
-After a successful run, use `goshcoder export` to create a new `goshcoder/<mission-id>` branch in the original repository. Inspect it there and use your normal integration process. If the original revision moved, export refuses. The controller never switches your checkout or pushes.
+After a successful run, use `goshcoder export` to create a new `goshcoder/<mission-id>` branch in the original repository. Inspect it there and use your normal integration process. Git verifies the source and creates the destination in one reference transaction. Export refuses a moved source, an existing unrelated branch or a destination checked out in another worktree. The preliminary local fetch can leave unreferenced objects after a refusal. The controller never switches your checkout or pushes.
 
 ### When the source advances
 

@@ -49,3 +49,21 @@ tar -xzf "$name.tar.gz"
 Run the executable directly or copy it into a private directory on PATH. Keep its documentation and license files. The checksum checks archive integrity. It does not authenticate the publisher.
 
 The installed program runs without the SDK or Python unless you select a check that needs them. Git, the platform sandbox, shell utilities and any configured clients must remain available. Preserve the whole workspace and binary together before changing versions. There is no guaranteed journal compatibility between development builds.
+
+## Build a private Debian package
+
+On Debian 13, install the build prerequisites above plus `dpkg-dev` and `binutils`. Run `make deb-package` on the target architecture. This checks two builds, extracts an unsigned package in a private directory and exercises the installed CLI without changing system packages. The resulting files are under `build/packages/`.
+
+For example, to inspect and try the amd64 package as an ordinary user, run these commands from the source checkout.
+
+```sh
+cd build/packages
+file=goshcoder_0.1.0~dev_amd64.deb
+sha256sum -c "$file.sha256"
+dpkg-deb --info "$file"
+prefix=$(mktemp -d)
+dpkg-deb -x "$file" "$prefix"
+"$prefix/usr/bin/goshcoder" doctor
+```
+
+The Debian layout places documentation in `/usr/share/doc/goshcoder` and data in `/usr/share/goshcoder`. The dependency list covers the local controller. HTTP routes need curl and the appropriate certificates. Verification tools and any installed model clients depend on the project and routes you choose.
