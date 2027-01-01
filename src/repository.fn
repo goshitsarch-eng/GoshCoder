@@ -1,4 +1,5 @@
 package gosh.coder
+import std.bytes
 import std.fs
 import std.io
 import std.process
@@ -86,14 +87,120 @@ fn exportBranch() i32 {
         print("Source moved. Export refused. Use reconcile /absolute/new/workspace.")
         return 6
     }
+    if !sessionKey(s.id) return 6
     const branch = "refs/heads/goshcoder/" + s.id
-    if git(["-C", text.Copy(repo), "rev-parse", "--verify", text.Copy(branch)]) != s.object {
+    const existing = git(["-C", text.Copy(repo), "rev-parse", "--verify", text.Copy(branch)])
+    if existing != "" && existing != s.object return 6
+    if existing == "" {
         if !checkedGit(["-C", text.Copy(repo), "fetch", "--no-tags", "--no-write-fetch-head",
                 "--no-auto-maintenance", text.Copy(root), text.Copy(s.object)]) return 1
-        if sourceRef(repo, ref) != s.base return 6
-        if !checkedGit(["-C", text.Copy(repo), "update-ref", "--no-deref", text.Copy(branch),
-                text.Copy(s.object), ""]) return 6
+    }
+    if sourceRef(repo, ref) != s.base return 6
+    const key = if ref == "HEAD" { "HEAD" } else { "refs/heads/" + ref }
+    const operation = if existing == "" { "create" } else { "verify" }
+    const transaction = "start\nverify " + key + " " + s.base + "\noption no-deref\n" +
+        operation + " " + branch + " " + s.object + "\nprepare\n"
+    if !publishBranch(repo, branch, transaction, existing == "") {
+        print("Export refused. Check the source, destination, worktrees and Git locks.")
+        return 6
     }
     print(branch)
     0
+}
+
+// A no-deref create can replace a dangling symref. Check for it after prepare,
+// while Git holds both ref locks. A missing branch may also be an unborn HEAD.
+fn exportDestination(repo String, branch String, creating bool) bool {
+    const symbolic = execute("/usr/bin/git", ["-C", text.Copy(repo), "symbolic-ref",
+            "--quiet", "--no-recurse", text.Copy(branch)], 3000)
+    if symbolic.code != 1 return false
+    if !creating return true
+    const trees = execute("/usr/bin/git", ["-C", text.Copy(repo), "worktree",
+            "list", "--porcelain"], 3000)
+    if trees.code != 0 || trees.body == "" return false
+    for line in split.Lines(trees.body) {
+        if line == "branch " + branch return false
+    }
+    true
+}
+
+fn publishBranch(repo String, branch String, request String, creating bool) bool {
+    const options = process.Options {
+        WorkingDirectory = .None
+        InheritEnvironment = false
+        OutputLimit = 65536
+    }
+    const created = process.Open("/usr/bin/git", $options) else { return false }
+    var cmd = created
+    if !gitOptions(&cmd, "/usr/bin/git") return false
+    for arg in ["-C", text.Copy(repo), "update-ref", "--stdin"] {
+        cmd.AddArgument(arg) else { return false }
+    }
+    for env in ["PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"] {
+        cmd.AddEnvironment(env) else { return false }
+    }
+    const launch = spawn process.Start($cmd)
+    const child = $launch.wait() else { return false }
+    const process.Child { Stdin Stdout Stderr Controller Waiter } = child
+    const Channel { sender receiver } = channel<bool>(1)
+    const watch = spawn exportDeadline($Controller, $receiver)
+    const committed = exchangeRefs($Stdin, $Stdout, request, repo, branch, creating)
+    const exit = spawn process.Wait($Waiter)
+    const result = $exit.wait()
+    const finished = spawn finishExport($sender)
+    $finished.wait()
+    $watch.wait()
+    discard Stderr
+    const status = result else { return false }
+    status == 0 && committed
+}
+
+// Git aborts an explicit transaction on EOF without commit. Never send the
+// commit command unless preparation succeeded and the locked ref is safe.
+fn exchangeRefs(
+    $input own process.Writer,
+    $output own process.Reader,
+    request String,
+    repo String,
+    branch String,
+    creating bool
+) bool {
+    const send = spawn process.Write($input, bytes.FromText(request))
+    const process.WriteOutcome { Writer Value } = $send.wait()
+    Value else { return false }
+    var reader = output
+    for expected in ["start: ok", "prepare: ok"] {
+        const pending = spawn process.ReadLine($reader, 64)
+        const process.ReadLineOutcome { Reader as next Value as result } = $pending.wait()
+        reader = next
+        const option = result else { return false }
+        const response = option else { return false }
+        if response != expected return false
+    }
+    if !exportDestination(repo, branch, creating) return false
+    const submit = spawn process.Write($Writer, bytes.FromText("commit\n"))
+    const process.WriteOutcome { Writer as last Value as sent } = $submit.wait()
+    sent else { return false }
+    var close = last
+    if !close.Close() return false
+    const reply = spawn process.ReadLine($reader, 64)
+    const process.ReadLineOutcome { Reader as end Value as done } = $reply.wait()
+    discard end
+    const final = done else { return false }
+    const status = final else { return false }
+    status == "commit: ok"
+}
+
+// Streaming processes require an explicit timeout instead of Capture's timer.
+task exportDeadline($control own process.Controller, $signal Receiver<bool>) void {
+    var child = control
+    select {
+        const done = signal.receive(): { discard done }
+        timeout 15.seconds: { discard child.Abort() }
+        else error: { discard error discard child.Abort() }
+    }
+}
+
+task finishExport($signal Sender<bool>) void {
+    discard signal.send(true)
 }
