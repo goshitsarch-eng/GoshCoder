@@ -67,6 +67,27 @@ class Monitor(unittest.TestCase):
         self.assertEqual(self.snapshot()['remainingAssignments'], 0)
         self.assertIsNone(self.snapshot()['activeAssignment'])
 
+    def test_replaying_a_historical_merge_does_not_attest_stale_evidence(self):
+        self.init()
+        self.start()
+        self.cli('run')
+        self.cli('run')
+        summary = json.loads(self.cli('report'))
+        self.assertEqual(summary['originalObjective'],projects.OBJECTIVE)
+        self.assertGreater(summary['verificationEvent'],summary['baselineEvent'])
+        self.assertEqual(summary['arbitrations'],0)
+        review = self.journal/'review'
+        saved = review.read_bytes()
+        review.write_bytes(b'untested verdict')
+        self.assertEqual(self.snapshot()['blocker'], 'approval-changed')
+        self.assertIn('Historical merge only',self.cli('run', code=6))
+        review.write_bytes(saved)
+        self.cli('run')
+        self.git('update-ref','refs/heads/main',self.base,cwd=self.work)
+        self.assertEqual(self.snapshot()['blocker'], 'target-changed')
+        self.cli('run',code=6)
+        self.assertEqual(json.loads(self.cli('report')),summary)
+
     def test_invalid_cursor_or_mission(self):
         self.init()
         self.cli('setup')

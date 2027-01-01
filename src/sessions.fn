@@ -120,6 +120,10 @@ fn summaryFor(dir String, s state) i32 {
         ",\"candidateTree\":" + quote(s.tree) + ",\"policy\":" + quote(s.policy) +
         ",\"detail\":" + quote(record[6]) + ",\"decisions\":[" + decisions + "]" +
         f",\"events\":${s.seq},\"requests\":${s.attempts},\"extraRequests\":${s.extra}" +
+        ",\"originalObjective\":" + quote(read(dir + "/objective")) +
+        ",\"criteria\":" + quote(read(dir + "/criteria")) +
+        f",\"corrections\":${s.corrections},\"arbitrations\":${s.arbitrations}" +
+        f",\"baselineEvent\":${s.baselineAt},\"verificationEvent\":${s.testedAt}" +
         ",\"tasks\":" + assignmentSummary(dir, s) +
         ",\"plan\":" + quote(read(dir + "/" + s.planFile)) +
         ",\"amendments\":" + quote(s.terms) +

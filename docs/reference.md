@@ -91,3 +91,9 @@ One command captures up to 1 MiB. Keep reports and requests smaller to allow for
 For an active terminal record use `goshcoder report --jsonl`. For an archive use `goshcoder session ID --jsonl`. Both write one JSON object per line. Redirect the output to a private file outside the project. For example, run `(umask 077 && goshcoder report --jsonl > "$HOME/mission.jsonl")` with an unused filename. The command holds the workspace lock and refuses unfinished missions.
 
 The first line is the summary. Subsequent lines contain the relative record name, SHA-256 digest in unpadded base64url and original text. The last line gives the final event digest and count. Check for that last line and a successful exit before consuming a report. Text can include confidential prompts, source, check output, usage and receipts. Review it before sharing. The record supports inspection only. Keep the complete private repository for recovery.
+
+### Historical completion and current evidence
+
+`report` and `session ID` show the recorded objective, amendments, criteria, task states, decision events and evidence digests. The summary includes `corrections`, `arbitrations`, `baselineEvent` and `verificationEvent`. A zero event means the stage has no recorded result. Reports can contain private text and approved commands.
+
+A completed phase remains in history if someone later changes the workspace. Check `status --json` for a current assessment. A later `run` returns 6 if the target, approval, policy or verification evidence no longer matches. This never rolls back the original merge.

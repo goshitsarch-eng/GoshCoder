@@ -54,6 +54,7 @@ fn nextDispatch(s state) String {
 fn blocker(s state, valid bool) String {
     if s.phase == "blocked" return text.Copy(s.detail)
     if s.phase == "diverged" return "diverged"
+    if s.phase == "merged" return completionBlocker(s, valid)
     if terminalPhase(s.phase) return ""
     if exists("mission/stop") return "stop-requested"
     if paused(s) return "paused"
@@ -96,6 +97,8 @@ fn assignmentText(s state) String {
         "requests-exhausted": "Inspect usage before extend-requests."
         "call-cap": "Inspect the role and provider caps in config."
         "financial-cap" | "token-limit" | "ledger-invalid": "Inspect reservations in usage."
+        "approval-changed": "Restore the reviewed evidence. Inspect verify and review."
+        "target-changed": "Inspect main before using the recorded result."
         "diverged": "Preserve the checkpoint and inspect main."
         "paused": "Use resume to continue."
         "policy-changed": "Restore the authorized policy."
@@ -130,4 +133,11 @@ fn progressJson(s state, valid bool) String {
 fn showProgress(s state) void {
     const detail = assignmentText(s)
     if detail != "" { print(detail) }
+}
+
+fn completionBlocker(s state, valid bool) String {
+    if !valid return "policy-changed"
+    if current() != s.object return "target-changed"
+    if !approvalCurrent(s) return "approval-changed"
+    ""
 }

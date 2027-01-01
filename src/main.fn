@@ -38,7 +38,10 @@ fn requestStop() i32 {
 
 fn preflight(s state, cmd String) i32 {
     if s.phase == "merged" {
-        if current() != s.object return 6
+        if completionBlocker(s, fingerprint() == s.policy) != "" {
+            print("Historical merge only. Check the current target, policy and evidence.")
+            return 6
+        }
         if cmd == "run" return 0
         return 1
     }
