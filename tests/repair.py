@@ -18,6 +18,39 @@ class Repair(unittest.TestCase):
     snapshot = projects.Project.snapshot
     start = projects.Project.start
 
+    def test_sparse_strict_response_cannot_pass_a_green_check(self):
+        requests = []
+        fixed = self.files['src/total.py']
+
+        class Provider(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                requests.append(request['response_format']['json_schema']['schema']['required'])
+                answer = json.dumps({'src/total.py': fixed})
+                data = json.dumps(dict(model='worker',choices=[dict(
+                    message=dict(content=answer),finish_reason='stop')])).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        server = http.server.HTTPServer(('127.0.0.1', 0), Provider)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever,args=(.02,),daemon=True).start()
+        self.init(lead="""if grep -q 'Actual Git diff' "$1"; then echo APPROVE; else echo TASK Fix; fi""",
+                  coder=f'@openai-local worker {server.server_port}',check='python3 check.py',
+                  paths=['src/total.py','-obsolete'],requests=3)
+        (self.policy/'structured').touch()
+        self.start()
+        self.cli('step')
+        self.assertEqual(requests, [['src/total.py','obsolete']])
+        self.assertEqual(self.snapshot()['phase'],'revision')
+        self.assertEqual(self.git('rev-parse','main',cwd=self.work), self.base)
+
     def exercise(self, mode):
         first, second = 'src/total.py', 'test_total.py'
         initial = 'from src.total import total\nraise NotImplementedError\n'

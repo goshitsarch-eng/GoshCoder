@@ -23,11 +23,7 @@ fn participant(role String) String {
     if settings == "@native" return programDigest(physicalRole(role))
     if text.StartsWith(settings, "@") {
         const tokens = split.Fields(settings)
-        if len(tokens) == 2 && tokens[0] == "@opencode" {
-            const pair = text.Cut(tokens[1], "/") else { return "" }
-            return digest(pair.After)
-        }
-        if len(tokens) == 2 && installedAdapter(tokens[0]) return digest(tokens[1])
+        if len(tokens) == 2 && installedAdapter(tokens[0]) return roleKey(settings)
         if len(tokens) != 3 return ""
         return digest(tokens[1])
     }
@@ -118,10 +114,12 @@ fn arbitrate(s state) bool {
 fn decisionInstructions() String {
     if spliceMode() {
         return "\nReturn JSON with decision (confirm, modify, alternative or investigate), " +
-            "reasoning, action, acceptance and uncertainty. In reasoning, calculate the existing " +
-            "and expected results of the boundary example explicitly. In action, give a " +
-            "concrete corrected expression in the original programming language. " +
-            "Validate it by substitution. Use exact operations and preserve every unrelated line."
+            "reasoning, action, acceptance and uncertainty. Derive the fix from the failing " +
+            "assertion. In reasoning show the actual values at each step of the corrected " +
+            "calculation, including the boundary and its immediate neighbor. Check the " +
+            "result against the expected value. In action give only the corrected expression " +
+            "in the original language. Respect all required types and forbidden operations. " +
+            "Preserve unrelated lines and documentation."
     }
     if !structuredDecision() {
         return "\nGive a correction, rationale and acceptance criteria."

@@ -45,6 +45,9 @@ else echo '{OBJECT}'; fi'''
         self.assertIn('AssertionError', (self.journal/'input-7').read_text())
         self.assertIn(OBJECT, (self.journal/'input-7').read_text())
         self.assertIn(ANSWER['action'], (self.journal/'input-9').read_text())
+        self.assertIn('Test the suggested action against the failing input',
+                      (self.journal/'input-9').read_text())
+        self.assertNotIn('suggested action', (self.journal/'input-13').read_text())
         for n in (5,7,9,13):
             prompt = (self.journal/f'input-{n}').read_text()
             self.assertIn(projects.OBJECTIVE, prompt)

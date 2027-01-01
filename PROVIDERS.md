@@ -141,9 +141,9 @@ privately. A complete response, HTTP 200 and a clean transport exit are
 required before any text can become a plan, patch or review. Interrupted
 streams, tool requests, refusals and identity changes fail the attempt.
 A failed attempt still consumes its reservation and can lack usage data.
-There is no live display of partial tokens. The controller checks for a
-stop request between stream lines. A stalled connection can still take
-until the configured deadline to close.
+There is no live display of partial tokens. A separate watcher aborts the
+streaming curl process when a stop request arrives, even when the server
+has sent no data or only part of a line. The provider may continue processing.
 
 ## Opt in to direct HTTPS
 
@@ -671,7 +671,14 @@ failures and retries. Verification runs separately. Optional `policy/caps`
 rows contain a key and a request count. For example, `model.planner 4`
 covers every use of that model and `advisor 2` covers the review role alone.
 Other keys include `coder`, `lead`, `arbitrator`, adapter names and
-`provider.NAME` from a matching provider pin.
+`provider.NAME` from a matching provider pin. For an installed client, use its exact
+adapter or requested model, for example `@opencode` or
+`model.local/worker`. The latter is separate from `model.worker` for
+accounting. The review independence check treats both as the same model.
+A provider cap requires a matching `policy/models` row. Parallel missions
+enforce their own limits independently. Budget for the sum of their caps.
+The mission deadline is checked at action boundaries, and an in-flight
+request remains subject to its own timeout.
 
 Use integer millionths of a US dollar in `policy/finance`. The example
 reserves up to $0.05 per Lead call and assumes an unmetered Coder.

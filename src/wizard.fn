@@ -142,6 +142,10 @@ fn roleKey(value String) String {
     const spec = text.Trim(value)
     const words = split.Fields(spec)
     if len(words) < 2 || !text.StartsWith(spec, "@") return digest(spec)
+    if words[0] == "@opencode" {
+        const pair = text.Cut(words[1], "/") else { return "" }
+        return digest(pair.After)
+    }
     digest(words[1])
 }
 

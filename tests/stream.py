@@ -1,5 +1,6 @@
 """Loopback SSE contracts. Every case uses an isolated local mission."""
 import http.server
+import subprocess as sp
 import json
 import threading
 import unittest
@@ -111,6 +112,58 @@ class Streaming(unittest.TestCase):
             self.assertFalse(list(self.m.glob('breakdown-*')))
         if expect_abort:
             self.assertTrue(closed.is_set(), 'client waited for EOF on an already invalid event')
+
+    def stalled(self, prefix):
+        waiting = threading.Event()
+        closed = threading.Event()
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers['Content-Length']))
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/event-stream')
+                self.end_headers()
+                self.wfile.write(prefix)
+                waiting.set()
+                self.connection.settimeout(8)
+                try:
+                    if not self.connection.recv(1):
+                        closed.set()
+                except ConnectionError:
+                    closed.set()
+                except TimeoutError:
+                    pass
+
+        with http.server.HTTPServer(('127.0.0.1', 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(.02,), daemon=True)
+            thread.start()
+            try:
+                self.start(advisor=f'@openai-local judge {server.server_port}', stream='',
+                           models='advisor @openai-local judge fixture')
+                with sp.Popen([integration.APP, 'run'], cwd=self.root, stdout=sp.PIPE,
+                              stderr=sp.PIPE, text=True) as proc:
+                    self.assertTrue(waiting.wait(10))
+                    self.call('cancel')
+                    self.assertTrue(closed.wait(3), 'curl remained blocked waiting for a line')
+                    out, err = proc.communicate(timeout=4)
+                    self.assertIn('Stopped during provider stream.', out, err)
+                    self.assertNotEqual(proc.returncode, 0)
+            finally:
+                server.shutdown()
+                thread.join()
+        state = json.loads(sp.check_output([integration.APP, 'status', '--json'], cwd=self.root))
+        self.assertEqual((state['phase'], state['requests']), ('cancelled', 3))
+        self.assertFalse(state['approvalCurrent'])
+        self.unchanged()
+
+    def test_cancel_before_first_event(self):
+        self.stalled(b'')
+
+    def test_cancel_mid_line(self):
+        self.stalled(b'data: {"id":"unfinished')
 
     def test_two_models(self):
         self.exercise()

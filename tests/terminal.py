@@ -541,6 +541,17 @@ class Terminal(unittest.TestCase):
         self.assertEqual(roles['coder']['route']['endpoint'], 'http://127.0.0.1:18157/v1')
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_wizard_opencode_identity(self):
+        self.project_routes()
+        pin = self.client_pin('client/opencode')
+        self.see(b'Draft updated', b'1\ri'+b'j'*6+b'\rlocal/worker '+pin+b' 18156\r')
+        self.see(b'Draft updated', b'2\r\rworker 18157\r')
+        self.prepare_routes()
+        self.see(b'Choose different Lead and Coder models', b'9\r')
+        self.assertFalse(self.destination.exists())
+        self.quit()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
     def test_wizard_rejects_stale_client_before_import(self):
         self.project_routes()
         pin = self.client_pin('client/agent')

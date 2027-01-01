@@ -155,6 +155,11 @@ fn dispatchAssignment(s state, prompt String, focus String) bool {
     if text.StartsWith(result.body, "OBJECT ") {
         return correction(pending, result.body, "coder-objection")
     }
+    if exists("policy/structured") && !spliceMode() &&
+        !strictProposal(result.body, schemaFor(focus)) {
+        return correction(pending, "Return every required path and no extra paths. " +
+            projectInstruction(), "invalid-proposal")
+    }
     const change = if spliceMode() { spliceProposal(s, result.body) }
     else { text.Copy(result.body) }
     const tree = scopedTree(s, change, focus)

@@ -152,16 +152,21 @@ fn streamCall(role String, model String, args [String], seq u64, cfg requestLimi
     const process.Child { Stdin Stdout Stderr Controller Waiter } = child
     discard Stdin
     discard Stderr
-    var control = Controller
+    // A silent connection or incomplete line cannot wake ReadLine.
+    // Observe cancellation independently while curl owns the socket.
+    const Channel { sender receiver } = channel<bool>(1)
+    const watch = spawn watchRequest($Controller, $receiver, (cfg.seconds + 5) * 10)
     const tag = if billingGroup(role) == "@chat" { "" } else { providerId(role) }
     var s = chatStream { model = text.Copy(model) provider = tag }
     var body = text.NewBuilder()
     const valid = readStream($Stdout, &s, &body)
-    if !valid { discard control.Abort() }
+    const end = spawn clientDone($sender, valid)
+    $end.wait()
+    const completed = $watch.wait()
     const exit = spawn process.Wait($Waiter)
     const code = $exit.wait() else { return failed() }
-    if !valid {
-        if exists("mission/stop") { print("Stopped during provider stream.") return failed() }
+    if exists("mission/stop") { print("Stopped during provider stream.") return failed() }
+    if !valid || !completed {
         if transient(code) return httpOutcome(outcome { code = code body = "" })
         print("Rejected incomplete or invalid Chat Completions stream.")
         return failed()

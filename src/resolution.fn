@@ -49,8 +49,9 @@ fn assignmentGuide(role String, focus String) String {
             "<impact> | Alternative: <recommendation>."
     }
     if decisionRequest(role, focus) {
-        return "Resolve the conflict independently. Use the actual baseline and objective. " +
-            "Check the boundary case by hand. Respond in concise JSON, one sentence per field."
+        return "Resolve the conflict independently. Follow the authorized objective where " +
+            "it explicitly supersedes legacy guidance. Work through the failing assertion " +
+            "with the proposed fix before recommending it. Respond in concise JSON."
     }
     if role == "lead" && resolveFirst() {
         return "Plan the work in at most 80 words. Describe the scope, risks and acceptance. " +
@@ -94,6 +95,15 @@ fn opinion(s state) String {
     body
 }
 
+// A decision resolves which requirement applies. Its implementation advice
+// can still be wrong, even when the decision structure is valid.
+fn decisionCheck() String {
+    "\nUse the authorized objective and the required checks as the acceptance criteria. " +
+        "Test the suggested action against the failing input yourself. " +
+        "If it gives the wrong result, correct the implementation. " +
+        "Preserve the resolved requirement. Do not repeat a failed edit.\n"
+}
+
 fn resolvedAssignment(s state, refs String, files String, job String) String {
     const decision = opinion(s)
     if decision == "" return ""
@@ -104,12 +114,12 @@ fn resolvedAssignment(s state, refs String, files String, job String) String {
     if spliceMode() {
         const base = original(s.anchor, scope()) else { return "" }
         return reviewBrief(s) + refs + "\n" + decision + repair +
-            "\nThe dispute has been decided. Implement the required behavior.\n" +
+            decisionCheck() +
             "Original " + scope() + "\n" + base + "\n" + spliceInstruction()
     }
     reviewBrief(s) + refs + "\nCurrent assignment\n" + job + files + "\n" +
-        decision + repair + "\nThe objection and decision stages are complete. " +
-        "Apply the decision now. Keep all unaffected content exactly as written. " +
+        decision + repair + decisionCheck() +
+        "Keep all unaffected content exactly as written. " +
         "Return only the JSON path-to-source object with full file contents."
 }
 

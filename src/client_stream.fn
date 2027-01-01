@@ -45,10 +45,10 @@ task receiveClient($stream own process.Reader, seq u64) Option<String> {
     .Some(content)
 }
 
-task watchClient($control own process.Controller, $signal Receiver<bool>) bool {
+task watchRequest($control own process.Controller, $signal Receiver<bool>, ticks u64) bool {
     var child = control
     var inbox = signal
-    for i in 0..1200 {
+    for i in 0..ticks {
         if exists("mission/stop") break
         select {
             const done = inbox.receive(): {
@@ -73,7 +73,7 @@ fn runClientStream($cmd own process.Command, prompt String, seq u64, adapter Str
     const child = $launch.wait() else { return failed() }
     const process.Child { Stdin Stdout Stderr Controller Waiter } = child
     const Channel { sender receiver } = channel<bool>(1)
-    const watch = spawn watchClient($Controller, $receiver)
+    const watch = spawn watchRequest($Controller, $receiver, 1200)
     const feed = spawn feedClient($Stdin, text.Copy(prompt))
     const stdout = spawn receiveClient($Stdout, seq)
     const stderr = spawn receiveClient($Stderr, 0)
