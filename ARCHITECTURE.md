@@ -26,3 +26,7 @@ The compiler enforces ownership and distinguishes candidate, verified and review
 Project review starts with the objective, amendments, assignment lines, approved checks, relevant files, combined diff and controller evidence. It excludes the free-form planning conversation. The Lead normally performs review on a fresh call. This separation provides another assessment by the same model. A separate reviewer is optional.
 
 For each passing project candidate, replay locates its testing and optional confirmation events. The controller reconstructs the accepted summaries from complete gate logs before review, checkpoint, integration and export. Amendments invalidate the candidate verdict and require new authorization. Archived JSON reports are read-only summaries. Their hashes record earlier decisions. Use `status --json` for current validity.
+
+## Reusing work after the source advances
+
+Reconciliation checks the merged record and compares Git entries at the old base, accepted tree and current source. Identical incoming edits and untouched paths drop out. Any overlap requires fresh coding with the previous diff and new source. Otherwise a journaled transfer plan can move directly from authorization to a generated tree. Verification, review, checkpoint and integration still apply. The new workspace has separate spending limits and a separate journal. An amendment invalidates the shortcut.

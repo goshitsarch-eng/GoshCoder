@@ -1,6 +1,6 @@
 # Install GoshCoder
 
-The current preview has been built and exercised on Debian 13 x86-64 as a non-root user. Linux project verification requires user namespaces, bubblewrap, a merged `/usr` installation and the selected project tools under `/usr`. ARM64 Linux and macOS have native build paths without current runtime certification. The experimental macOS project verifier requires explicit opt-in and supports read-only checks. Windows is unsupported.
+The current preview has been built and exercised on Debian 13 x86-64 as a non-root user. Linux project verification requires user namespaces, bubblewrap, a merged `/usr` installation and the selected project tools under `/usr`. A Linux ARM64 cross-build passed version and help checks under QEMU. Native ARM64 and macOS execution remain unverified. The experimental macOS project verifier requires explicit opt-in and supports read-only checks. Windows is unsupported.
 
 ## Build from source
 

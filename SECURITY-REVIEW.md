@@ -14,7 +14,7 @@ The operator controls verification and role routes. Instructions in the project 
 
 On Debian, project checks run as the invoking user inside bubblewrap with separate namespaces, a clean environment, a disposable writable checkout, private temporary storage and a read-only host `/usr`. They can execute programs available there. The host home, source Git directory, controller policy and host network are absent. Do not put private data under the mounted runtime. Checks can consume CPU, storage and memory. This is not a hardened multi-tenant service. Use additional OS resource controls for untrusted workloads.
 
-Simple role scripts and native adapters have a narrower sandbox. Their approved input is a file named by the first argument. macOS uses sandbox-exec for these simple roles. Direct HTTPS, loopback and installed subscription clients have different trust boundaries. Codex read-only settings depend on its implementation. An alias or a dishonest endpoint can misstate physical model identity or usage.
+Simple role scripts and native adapters have a narrower sandbox. Their approved input is a file named by the first argument. macOS uses sandbox-exec for these simple roles and has a separate [opt-in read-only project profile](INSTALL.md#experimental-macos-project-checks) without native qualification. Direct HTTPS, loopback and installed subscription clients have different trust boundaries. Codex and Claude Code restrictions depend on the installed implementations. Trust both the pinned executable and its configuration. An alias or a dishonest endpoint can misstate physical model identity or usage.
 
 ## Interruptions
 
@@ -23,3 +23,5 @@ Cancellation is cooperative. A process may continue until its deadline. Shutdown
 Read-only references and optional library lookups expose selected source to providers. Treat file contents, project instructions and model messages as untrusted data. A line selection limits direct prompt content. It cannot redact output from checks that read the whole project. New requirements and approval never extend the configured file list or grant a model the right to select a shell command.
 
 Local streaming validates the response as it arrives. The controller only acts on a complete reply. A configured replica receives the same prompt and needs the same trust as the primary. A failed or interrupted request may still incur charges.
+
+The optional Context7 client sends an explicit question and library ID to a local server before setup. The server can transmit these externally and use its own account. Inspect the returned text before sharing it with the team. It receives no controller permissions.

@@ -57,6 +57,7 @@ Use **m** or `/amend` in the private workspace. You can add instructions after p
 3. Use `/step` to request a new plan, or `/resume` if paused. Inspect `/plan`, then use `/authorize` and `/run` when ready.
 
 Recording the amendment uses no model requests. Replanning counts against the existing budget. Completed assignments remain provisional. Prior authorization and verification expire. To change writable paths, checks, models or spending policy, use a new workspace.
+![Confirming an amendment while keeping the original objective visible](screenshots/amend.png)
 
 ## Follow a correction
 
