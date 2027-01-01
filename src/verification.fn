@@ -32,6 +32,11 @@ fn reportsIn(dir String, s state) bool {
         if last == "" return false
         expected += "\n" + last
     }
+    if !s.interim && exists("policy/criteria") {
+        const checks = restoredCriteria(dir, s.testedAt)
+        if checks == "" return false
+        expected += checks
+    }
     if s.confirmed {
         const extra = restoredGate(dir, "confirm", s.confirmedAt)
         if extra == "" return false

@@ -27,7 +27,7 @@ fn optionalPolicy() String {
     const seed = routeDigest(digest(root + digest(read("policy/caps"))))
     const limited = correctionPolicy(seed)
     if limited == "" return ""
-    extraPolicy(limited)
+    criteriaPolicy(extraPolicy(limited))
 }
 
 fn extraPolicy(seed String) String {
@@ -189,10 +189,17 @@ fn setup() bool {
     const references = contextFor(base) else { return false }
     discard references
     const source = originals(base) else { return false }
+    beginJournal(source, base, policy)
+}
+
+fn beginJournal(source String, base String, policy String) bool {
     fs.CreateDirectory("mission") else { return false }
     fs.CreateDirectory("mission/events") else { return false }
     if !write("mission/original", source) return false
     if !write("mission/objective", read("policy/objective")) return false
+    if exists("policy/criteria") && !write("mission/criteria", read("policy/criteria")) {
+        return false
+    }
     var s = initial()
     s.base = text.Copy(base)
     s.policy = text.Copy(policy)

@@ -2,7 +2,7 @@
 
 GoshCoder runs a coding mission from your terminal. An Engineering Lead makes a plan, a Coder proposes changes and the controller runs your checks. The Lead reviews the verified diff by default. You can configure a separate reviewer.
 
-**Experimental preview for Debian 13 x86-64.** Use a trusted, non-sensitive project. GoshCoder creates a private snapshot of a committed revision. Local integration updates that snapshot. Export creates a new branch in the source repository and leaves your checkout alone. There is no remote publication.
+**Experimental preview for Debian 13 x86-64.** Use a trusted, non-sensitive project. GoshCoder creates a private snapshot of a committed revision. Local integration updates that snapshot. Export creates a new branch in the source repository and leaves your checkout alone. After export, an explicit `integrate BRANCH` can fast-forward the selected local branch when no worktree has it checked out. There is no remote publication.
 
 ![A live two-model mission reviewing a verified calculation fix](docs/screenshots/live-overview.png)
 

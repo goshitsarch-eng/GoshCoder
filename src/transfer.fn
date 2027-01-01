@@ -54,7 +54,8 @@ fn pendingChanges(s state, repo String, next String) Option<transfer> {
 fn transferPolicy(dest String, goal String) bool {
     fs.CreateDirectory(dest) else { return false }
     for name in ["file", "files", "lead", "coder", "advisor", "arbitrator", "verify",
-        "final", "confirm", "check-timeout", "repository", "ref", "requests", "deadline",
+        "final", "confirm", "criteria", "check-timeout", "repository", "ref", "requests",
+        "deadline",
         "finance", "tokens", "models", "caps", "decisions", "local-timeout", "standby",
         "structured", "single-task", "context", "library", "attachments", "stream",
         "revisions", "arbitrations", "review-every", "profile", "resolve-first",

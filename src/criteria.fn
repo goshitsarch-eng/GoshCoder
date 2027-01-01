@@ -1,0 +1,123 @@
+package gosh.coder
+import std.fs
+import std.split
+import std.text
+
+// Each line binds a short requirement ID, a human-readable acceptance
+// criterion and an operator-approved command. Neither the repository nor
+// a model gets to select an executable or waive a required check.
+fn criteriaPolicy(seed String) String {
+    if seed == "" || !exists("policy/criteria") return text.Copy(seed)
+    if !projectMode() return ""
+    const kind = fs.Kind("policy/criteria") else { return "" }
+    match kind { File: {} _: { return "" } }
+    const raw = read("policy/criteria")
+    if text.Trim(raw) == "" || text.ByteLen(raw) > 32768 return ""
+    const rows = split.Lines(text.Trim(raw))
+    if len(rows) > 12 return ""
+    var seen = "\n"
+    for line in rows {
+        const parts = split.Split(line, "\t")
+        if len(parts) != 3 || !validSegment(parts[0]) || text.ByteLen(parts[0]) > 48 return ""
+        if text.Trim(parts[1]) == "" || text.Trim(parts[2]) == "" return ""
+        const key = text.Lower(parts[0])
+        if text.Contains(seen, "\n" + key + "\n") return ""
+        seen += key + "\n"
+    }
+    digest(seed + "criteria" + digest(raw))
+}
+
+fn criteriaPlan() String {
+    if !exists("policy/criteria") return ""
+    "\nWhole-objective acceptance checks (ID, requirement, command)\n" +
+        text.Trim(read("policy/criteria"))
+}
+
+fn criterionName(line String) String {
+    const fields = split.Split(line, "\t")
+    if len(fields) != 3 || !validSegment(fields[0]) return ""
+    "criterion-" + fields[0]
+}
+
+fn objectiveChecks(tree String, seq u64, origin u64) outcome {
+    var code i32 = 0
+    var body = ""
+    for line in split.Lines(text.Trim(read("policy/criteria"))) {
+        const name = criterionName(line)
+        if name == "" || exists("mission/stop") return failed()
+        const parts = split.Split(line, "\t")
+        const result = runCommandGate(tree, seq, name, origin, parts[2])
+        if result.body == "" return failed()
+        if code == 0 { code = result.code }
+        body += "\n" + result.body
+    }
+    outcome { code = code body = text.Copy(body) }
+}
+
+fn restoredCriteria(dir String, seq u64) String {
+    const raw = read(dir + "/criteria")
+    if raw == "" || raw != read("policy/criteria") return ""
+    var body = ""
+    for line in split.Lines(text.Trim(raw)) {
+        const name = criterionName(line)
+        if name == "" return ""
+        const gate = restoredGate(dir, name, seq)
+        if gate == "" return ""
+        body += "\n" + gate
+    }
+    body
+}
+
+fn exportCriteria(dir String, seq u64) bool {
+    if !exists(dir + "/criteria") || !exists(f"${dir}/verify-${seq}") return true
+    for line in split.Lines(text.Trim(read(dir + "/criteria"))) {
+        const name = criterionName(line)
+        if name == "" || !recordPart(dir, f"${name}-${seq}") return false
+    }
+    true
+}
+
+fn criterionStatus(name String, seq u64) String {
+    const path = f"mission/${name}-${seq}"
+    if !exists(path) return "pending"
+    const gate = text.Cut(read(path), "\n") else { return "unavailable" }
+    for item in split.Fields(gate.Before) {
+        if text.StartsWith(item, "result=") return text.Replace(item, "result=", "")
+    }
+    "unavailable"
+}
+
+fn showCriteria(machine bool) i32 {
+    const s = replay(false) else { return 4 }
+    if s.policy != fingerprint() || read("policy/criteria") != read("mission/criteria") return 6
+    const current = verificationCurrent(s) && !s.interim
+    const included = if current { "true" } else { "false" }
+    var rows = ""
+    if exists("policy/criteria") {
+        for line in split.Lines(text.Trim(read("mission/criteria"))) {
+            const parts = split.Split(line, "\t")
+            const name = criterionName(line)
+            if name == "" return 4
+            const baseline = criterionStatus(name, s.baselineAt)
+            const last = criterionStatus(name, s.testedAt)
+            if !machine {
+                print(parts[0] + "  " + baseline + " -> " + last + "   " + safe(parts[1], 512))
+            }
+            if rows != "" { rows += "," }
+            rows += "{\"id\":" + quote(parts[0]) + ",\"requirement\":" + quote(parts[1]) +
+                ",\"baseline\":" + quote(baseline) + ",\"latest\":" + quote(last) + "}"
+        }
+    }
+    if machine {
+        print("{\"mission\":" + quote(s.id) + f",\"testEvent\":${s.testedAt}" +
+            ",\"verificationCurrent\":" + included + ",\"criteria\":[" + rows + "]}")
+    } else if rows == "" { print("No additional criteria configured.") }
+    else if !current { print("No current whole-mission verification.") }
+    0
+}
+
+fn criteriaCommand(args [String]) i32 {
+    if len(args) == 1 return showCriteria(false)
+    if len(args) == 2 && args[1] == "--json" return showCriteria(true)
+    2
+}

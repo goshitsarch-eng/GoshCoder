@@ -27,3 +27,9 @@ Read-only references and optional library lookups expose selected source to prov
 Local streaming validates the response as it arrives. The controller only acts on a complete reply. A configured replica receives the same prompt and needs the same trust as the primary. A failed or interrupted request may still incur charges.
 
 The optional Context7 client sends an explicit question and library ID to a local server before setup. The server can transmit these externally and use its own account. Inspect the returned text before sharing it with the team. It receives no controller permissions.
+
+## Combining and integrating work
+
+Use `parallel` only with trusted, operator-created private workspaces. Each subprocess starts the same executable with its own workspace and the caller's environment. The usual child and provider restrictions apply inside each controller. Check the sum of the individual financial allowances before launch. Authorization and acceptance remain separate in each workspace. Combining child proposals gives the integration workspace no additional file access.
+
+`export` creates a review branch. Only an explicit `integrate BRANCH` can advance the original named branch after export. Keep the repository idle until it returns. Git transactions protect the selected refs and existing checkout heads. Git cannot atomically exclude concurrent worktree administration. If the base has moved, use `reconcile` and review the new result.

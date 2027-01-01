@@ -111,6 +111,7 @@ fn adjustments(args [String]) i32 {
     if args[0] == "parallel" return parallel(args)
     if len(args) == 3 && args[0] == "contribution" return contribution(args[1], args[2])
     if len(args) == 2 && args[0] == "worktree" return reviewWorktree(args[1])
+    if len(args) == 2 && args[0] == "integrate" return integrateBranch(args[1])
     if args[0] == "extend-requests" {
         if len(args) == 2 return extendRequests(args[1], "")
         if len(args) != 4 || args[2] != "--at" || args[3] == "" return 2

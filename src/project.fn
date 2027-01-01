@@ -192,7 +192,10 @@ fn checkLabel(code i32) String {
 // Every gate gets a separate checkout. Keep full reports apart, bind the
 // verdict to their digests and expose the tail of each to the next role.
 fn runGate(tree String, seq u64, gate String, origin u64) outcome {
-    const program = read("policy/" + gate)
+    runCommandGate(tree, seq, gate, origin, read("policy/" + gate))
+}
+
+fn runCommandGate(tree String, seq u64, gate String, origin u64, program String) outcome {
     const start = time.Now().Unix()
     const result = snapshotTest(tree, program)
     const finish = time.Now().Unix()
@@ -218,6 +221,12 @@ fn projectReport(tree String, seq u64, finalGate bool, origin u64) outcome {
         report += "\n" + last.body
         if code == 0 { code = last.code }
     }
+    if finalGate && exists("policy/criteria") && !exists("mission/stop") {
+        const extra = objectiveChecks(tree, seq, origin)
+        if extra.body == "" return failed()
+        report += extra.body
+        if code == 0 { code = extra.code }
+    }
     if !write(f"mission/report-${seq}", report) return failed()
     outcome { code = code body = text.Copy(report) }
 }
@@ -229,7 +238,7 @@ fn gatePlan() String {
             commands += "\nGate " + name + ":\n" + read("policy/" + name)
         }
     }
-    commands
+    commands + criteriaPlan()
 }
 
 // For compatible local servers, constrain generation as well as validating

@@ -27,11 +27,13 @@ fn recordPart(dir String, name String) bool {
 fn emitRecord(dir String, s state) i32 {
     if !terminalPhase(s.phase) return 1
     if summaryFor(dir, s) != 0 return 4
-    for file in ["objective", "original", "baseline", "plan", "source", "test", "review"] {
+    for file in ["objective", "criteria", "original", "baseline", "plan", "source", "test",
+        "review"] {
         if !recordPart(dir, file) return 4
     }
     for i in 1..s.seq + 1 {
         if !recordPart(dir, f"events/${i}") return 4
+        if !exportCriteria(dir, i) return 4
         for part in ["terms", "plan", "input", "output", "tokens", "breakdown", "receipt",
             "verify", "final", "confirm", "report", "decision"] {
             if !recordPart(dir, f"${part}-${i}") return 4
