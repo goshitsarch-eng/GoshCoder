@@ -1,0 +1,106 @@
+package gosh.coder
+import std.fs
+import std.map
+import std.process
+import std.split
+import std.text
+
+// Only the operator can opt in, before setup. Bind the exact policy and
+// generated profile to the journal, including every executable grant.
+fn appleProjectPolicy() String {
+    if hostPlatform() != 1 || !projectHost() return ""
+    const kind = fs.Kind("policy/apple-project") else { return "" }
+    match kind { File: {} _: { return "" } }
+    const consent = read("policy/apple-project")
+    if consent != "experimental-v1" && consent != "experimental-v1\n" return ""
+    digest(consent + appleProfile())
+}
+
+// The disposable checkout is read-only. Never interpolate a user-controlled
+// name into Seatbelt syntax. Keep executable grants separate from file reads.
+fn appleProfile() String {
+    var tools = ""
+    for name in ["/bin/bash", "/bin/cat", "/bin/sleep", "/usr/bin/grep", "/usr/bin/diff",
+        "/usr/bin/wc", "/usr/bin/sort", "/usr/bin/tr", "/usr/bin/sed", "/usr/bin/awk",
+        "/usr/bin/head", "/usr/bin/tail"] {
+        tools += " (literal \"" + name + "\")"
+    }
+    "(version 1) (deny default) (allow process-fork) (allow process-exec" + tools +
+        ") (allow file-read*" + tools + " (subpath (param \"SNAPSHOT\")) " +
+        "(subpath \"/usr/lib\") (subpath \"/System/Library\") " +
+        "(subpath \"/System/Volumes/Preboot/Cryptexes/OS/usr/lib\") " +
+        "(literal \"/dev/null\") (literal \"/dev/urandom\") (literal \"/dev/random\")) " +
+        "(allow file-write-data (literal \"/dev/null\")) " +
+        "(allow file-read-metadata (literal \"/\") (literal \"/bin\") (literal \"/usr/bin\"))"
+}
+
+// Prevent symlinks, submodules and case-folded aliases even on insensitive
+// volumes. Git quotes control bytes and non-ASCII names with core.quotePath.
+fn appleTree(tree String) bool {
+    const listing = execute("/usr/bin/git", ["-c", "core.quotePath=true",
+            "ls-tree", "-r", "-t", text.Copy(tree)], 15000)
+    if listing.code != 0 return false
+    var names = map.NewText<bool>()
+    for row in split.Lines(listing.body) {
+        if !text.StartsWith(row, "100644 blob ") && !text.StartsWith(row, "100755 blob ") &&
+            !text.StartsWith(row, "040000 tree ") return false
+        const parts = text.Cut(row, "\t") else { return false }
+        if text.StartsWith(parts.After, "\"") || parts.After == "" return false
+        const key = text.Lower(parts.After)
+        if names.Has(key) return false
+        discard names.Place($key, true)
+    }
+    true
+}
+
+// A new process options object avoids forwarding controller Git settings,
+// the index location, client homes and credentials to the verification shell.
+fn appleProject(dir String, program String, seconds u64) outcome {
+    if appleProjectPolicy() == "" || !text.StartsWith(dir, "/private/tmp/") return failed()
+    const resolved = fs.Canonicalize(dir) else { return failed() }
+    if resolved != dir return failed()
+    const options = process.Options {
+        WorkingDirectory = .Some(text.Copy(dir))
+        InheritEnvironment = false
+        OutputLimit = 1048576
+    }
+    const created = process.Open("/usr/bin/sandbox-exec", $options) else { return failed() }
+    var cmd = created
+    for arg in ["-D", "SNAPSHOT=" + dir, "-p", appleProfile(), "/bin/bash",
+        "--noprofile", "--norc", "-euo", "pipefail", "-c", text.Copy(program)] {
+        cmd.AddArgument(arg) else { return failed() }
+    }
+    for env in ["PATH=/usr/bin:/bin", "HOME=" + dir, "TMPDIR=" + dir, "LC_ALL=C"] {
+        cmd.AddEnvironment(env) else { return failed() }
+    }
+    cmd.MergeStderr() else { return failed() }
+    cmd.SetTimeout(seconds * 1000) else { return failed() }
+    const captured = cmd.Capture() else { return failed() }
+    const body = captured.StdoutText() else { return failed() }
+    outcome { code = captured.ExitCode body = text.Copy(body) }
+}
+
+fn probeProjectHost() bool {
+    if hostPlatform() == 2 return true
+    if appleProjectPolicy() == "" {
+        print("macOS project checks require explicit consent. See INSTALL.md.")
+        return false
+    }
+    const base = fs.CreateTempDirectory("/private/tmp", "goshcoder") else { return false }
+    const dir = base + "/probe"
+    const passed = probeApple(dir, base)
+    fs.RemoveTree(base, 16, 4) else { return false }
+    if !passed { print("macOS read-only sandbox probe failed. Setup refused.") }
+    passed
+}
+
+fn probeApple(dir String, base String) bool {
+    fs.CreateDirectory(dir) else { return false }
+    if !write(dir + "/test", "ok") || !write(base + "/outside", "private") return false
+    const program = "grep -qx ok test; cat test >/dev/null; " +
+        "if cat ../outside >/dev/null 2>&1; then exit 1; fi; " +
+        "if (echo wrong > test) 2>/dev/null; then exit 1; fi; " +
+        "cat test"
+    const result = appleProject(dir, program, 5)
+    result.code == 0 && result.body == "ok" && read(dir + "/test") == "ok"
+}

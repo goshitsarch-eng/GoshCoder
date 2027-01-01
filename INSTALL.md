@@ -1,10 +1,10 @@
 # Install GoshCoder
 
-The current preview has been built and exercised on Debian 13 x86-64 as a non-root user. Project verification requires Linux user namespaces, bubblewrap, a merged `/usr` installation and the selected project tools under `/usr`. ARM64 Linux and macOS have native build paths without current runtime certification. The project verifier is unavailable on macOS. Windows is unsupported.
+The current preview has been built and exercised on Debian 13 x86-64 as a non-root user. Linux project verification requires user namespaces, bubblewrap, a merged `/usr` installation and the selected project tools under `/usr`. ARM64 Linux and macOS have native build paths without current runtime certification. The experimental macOS project verifier requires explicit opt-in and supports read-only checks. Windows is unsupported.
 
 ## Build from source
 
-Install Git, Bash, GNU Make, GCC, Python 3.13, curl, shasum, diff, grep and bubblewrap. On Debian the packages include `build-essential git python3 curl libdigest-sha-perl diffutils grep bubblewrap`. For CMake workers use CMake 3.22 or newer. Install [Foundation SDK 1.7.11](https://github.com/mirkobrombin/foundation-lang/releases/tag/v1.7.11) for your host. Verify the release checksum and put the extracted SDK's `bin` directory on PATH. Keep the rest of the SDK beside it.
+On Linux, install Git, Bash, GNU Make, GCC, Python 3.13, curl, shasum, diff, grep and bubblewrap. On Debian the packages include `build-essential git python3 curl libdigest-sha-perl diffutils grep bubblewrap`. For CMake workers use CMake 3.22 or newer. Install [Foundation SDK 1.7.11](https://github.com/mirkobrombin/foundation-lang/releases/tag/v1.7.11) for your host. Verify the release checksum and put the extracted SDK's `bin` directory on PATH. Keep the rest of the SDK beside it.
 
 ```sh
 foundationc --version
@@ -14,6 +14,25 @@ make build
 ```
 
 Expect `foundationc 1.7.11` and `GoshCoder 0.1.0-dev`. A namespace error means your host cannot provide the required isolation. Use a supported host with user namespaces enabled.
+
+## Experimental macOS project checks
+
+There is no native macOS test result for this build. Linux testing covered Foundation source checks and C generation for the macOS target, the generated profile text and the tree validator. Native compiler compatibility, Seatbelt enforcement, child cleanup and runtime behavior remain unverified on both Apple Silicon and Intel.
+
+For evaluation on a disposable test Mac, install Xcode Command Line Tools, GNU Make, Python 3 and a matching native Foundation SDK. Confirm that `/usr/bin/sandbox-exec` is installed. This deprecated macOS utility may disappear or reject a profile on a different system version. Run the source build above and `python3 tests/apple.py -v` on the Mac. The native test requires a successful opt-in mission, rejects policy changes and checks that a fixture outside the checkout, an inherited descriptor and an environment marker stay unavailable. A skipped test does not demonstrate confinement.
+
+Use a trusted, non-sensitive test project. Create a workspace with `mission` and select a read-only check such as `grep -qx 42 answer.txt`. In the new private workspace, explicitly enable the backend **before setup**.
+
+```sh
+printf '%s\n' experimental-v1 > policy/apple-project
+goshcoder setup
+```
+
+Setup binds that exact file and the profile to the mission. It runs a local probe that must read a fixture, reject a write and deny reading an adjacent file. If the probe fails, stop. No unsandboxed fallback is available.
+
+Each gate gets a fresh private checkout under `/private/tmp`. The sandbox profile permits reads of the checkout, system runtime and listed utilities. It grants no network access and permits writes only to `/dev/null` with output captured by the controller. The shell receives a fresh environment with `HOME` and `TMPDIR` set to the read-only checkout. Use Bash builtins or the system versions of `cat`, `sleep`, `grep`, `diff`, `wc`, `sort`, `tr`, `sed`, `awk`, `head` and `tail`. Checks that compile, create files or use installed developer tools require Linux.
+
+The macOS verifier rejects symlinks, submodules, case-insensitive name collisions, Git-quoted paths (including non-ASCII names) and recursive Git tree listings above 1 MiB. External document attachments remain Linux-only.
 
 ## Install a private build
 

@@ -37,7 +37,8 @@ fn inScope(name String, removing bool) bool {
 }
 
 fn validManifest() bool {
-    if paired() || hostPlatform() != 2 return false
+    if paired() || !projectHost() return false
+    if hostPlatform() == 1 && appleProjectPolicy() == "" return false
     const files = split.Lines(fileList())
     if len(files) == 0 || len(files) > 128 || fileKey(files[0]) != scope() return false
     var seen = "\n"
@@ -126,6 +127,8 @@ fn checkSeconds() u64 {
 fn sandboxProject(root String, program String) outcome {
     const seconds = checkSeconds()
     if seconds == 0 || text.Trim(program) == "" return failed()
+    if hostPlatform() == 1 return appleProject(root, program, seconds)
+    if hostPlatform() != 2 return failed()
     captureOutput("/usr/bin/bwrap", [
             "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
             "--new-session", "--cap-drop", "ALL", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
@@ -156,7 +159,10 @@ fn exactFiles(tree String, dir String) bool {
 
 fn snapshotTest(tree String, program String) outcome {
     const cwd = process.WorkingDirectory() else { return failed() }
-    const dir = fs.CreateTempDirectory(cwd + "/mission", "snapshot") else { return failed() }
+    const apple = hostPlatform() == 1
+    if apple && !appleTree(tree) return failed()
+    const parent = if apple { "/private/tmp" } else { cwd + "/mission" }
+    const dir = fs.CreateTempDirectory(parent, "snapshot") else { return failed() }
     const ready = checkedGit(["read-tree", text.Copy(tree)]) &&
         checkedGit(["--work-tree=" + dir, "checkout-index", "--all", "--prefix=" + dir + "/"])
     const result = if ready && exactFiles(tree, dir) { sandboxProject(dir, program) }
@@ -182,8 +188,9 @@ fn runGate(tree String, seq u64, gate String, origin u64) outcome {
     const start = time.Now().Unix()
     const result = snapshotTest(tree, program)
     const finish = time.Now().Unix()
+    const location = if hostPlatform() == 1 { "private-snapshot" } else { "/project" }
     const header = f"tree=${tree} start=${start} end=${finish} exit=${result.code}" +
-        " cwd=/project sandbox=" + sandboxName() + " gate=" + gate +
+        " cwd=" + location + " sandbox=" + sandboxName() + " gate=" + gate +
         " result=" + checkLabel(result.code) + " command=" + digest(program) +
         " comparison=" + gateDelta(gate, origin, result)
     const report = header + "\n" + result.body

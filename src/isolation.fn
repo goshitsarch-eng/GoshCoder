@@ -15,6 +15,10 @@ fn sandboxName() String {
     }
 }
 
+fn projectHost() bool {
+    hostPlatform() == 2 || hostPlatform() == 1 && exists("/usr/bin/sandbox-exec")
+}
+
 // Debian's ELF loader and multiarch paths depend on the compiled binary,
 // never on an environment variable or an untrusted request.
 extern c fn linuxX64() i32 as gc_linux_x64

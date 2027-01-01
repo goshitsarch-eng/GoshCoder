@@ -10,7 +10,31 @@
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <errno.h>
+
+// std.process launches via posix_spawnp. Preserve any open file in the
+// controller, but do not let a child inherit the launcher's descriptors.
+static int private_descriptors(void) {
+    const int limit = getdtablesize();
+    if (limit < 3) return 0;
+    for (int fd = 3; fd < limit; ++fd) {
+        const int flags = fcntl(fd, F_GETFD);
+        if (flags < 0) {
+            if (errno != EBADF) return 0;
+            continue;
+        }
+        if (!(flags & FD_CLOEXEC) &&
+            fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) return 0;
+    }
+    return 1;
+}
+#endif
+
 int gc_lock(void) {
+#ifdef __APPLE__
+    if (!private_descriptors()) return 0;
+#endif
     umask(077);
     int fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return 0;
