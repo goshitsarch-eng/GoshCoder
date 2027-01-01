@@ -64,3 +64,20 @@ Read counts range from 1 to 40. Search text is limited to 256 bytes. Each excerp
 The Coder gets three lookups per assignment. Refused paths and malformed lookup arguments use an attempt. A fourth lookup blocks the mission. The Coder still has to submit a valid proposal and pass verification and review.
 
 Use up to 32 distinct regular text files, at most 256 KiB each, one path per line. The same path restrictions as attached references apply. No globs, directories, ranges, writable paths or already attached files are allowed. Omit `policy/structured` when using this feature because its JSON-only response format cannot express a lookup. Remove `policy/library` before setup to disable on-demand access.
+
+## Attach a document from outside the repository
+
+From a private Linux project workspace, provide a text document before `setup`. Review the content first. **The first planning request already sends the document to the configured Lead.** Later requests can share it with the rest of the team. Leave out credentials, confidential records and any text you lack permission to share.
+
+```sh
+goshcoder attach requirements.md /home/me/reviewed/requirements.md
+printf '%s\n' 'Round each line item to two decimals.' | goshcoder attach rounding.txt
+```
+
+Each command prints the document name and SHA-256 digest in base64url. The plan lists these identifiers. GoshCoder copies the text once into the private `policy/attachments` file. It does not save the source path or reopen it during the mission. To discard all external documents before setup, remove `policy/attachments`. The separate `discover clear` command only clears repository references. Setup binds the attachments to the mission policy. Changes afterward block execution.
+
+- Choose unique names of up to 64 ASCII letters, digits, dots, underscores or hyphens. Names cannot begin with a dot or hyphen or end with a dot. Case differences alone do not distinguish names.
+- Use UTF-8 text up to 32 KiB per document, with up to eight documents and 64 KiB total including names, digests and JSON escaping. Only tab, carriage return and newline are accepted among ASCII control characters.
+- A file argument must be a canonical absolute path outside the workspace to a regular file you own, with a single link and mode 400, 440, 444, 600, 640 or 644. Keep source directories under your control. For standard input you choose the byte stream yourself, so the source path and its permissions cannot be checked.
+
+Documents appear in prompts as quoted, untrusted reference text. They grant no permission to write paths or run commands. They stay outside the Git tree and verification checkout. Treat the workspace, including transcripts, as private.
