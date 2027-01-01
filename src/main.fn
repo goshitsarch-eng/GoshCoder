@@ -1,6 +1,8 @@
 package gosh.coder
 import std.text
 
+extern c fn protectDescriptors() i32 as gc_protect_descriptors
+
 fn step(s state) bool {
     match s.phase {
         "setup" | "amended" | "plan-pending": plan(s)
@@ -89,6 +91,7 @@ fn control(cmd String) i32 {
 }
 
 fn main(args [String]) i32 {
+    if protectDescriptors() != 1 { print("Cannot isolate inherited descriptors") return 3 }
     if len(args) > 0 && args[0] == "amend" return amendCommand(args)
     if (len(args) == 3 || len(args) == 4) && args[0] == "import" return migrate(args)
     if len(args) > 0 && args[0] == "attach" return attachDocument(args)

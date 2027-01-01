@@ -217,6 +217,7 @@ fn clientPath() String {
 
 fn clientReport(args [String]) i32 {
     const probe = len(args) > 1 && args[1] == "probe"
+    if probe && detachInput() != 1 return 3
     const claude = probe && len(args) > 2 && args[2] == "claude"
     const selected = if claude { "claude" } else { "codex" }
     const count usize = if claude { 3 } else if probe { 2 } else { 1 }

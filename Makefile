@@ -33,6 +33,7 @@ test: build
 	python3 tests/sessions.py
 ifeq ($(shell uname -s),Linux)
 	python3 tests/resilience.py
+	python3 tests/descriptors.py
 endif
 	python3 tests/terminal.py
 	python3 tests/finance.py
