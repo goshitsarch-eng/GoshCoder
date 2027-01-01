@@ -82,7 +82,7 @@ task readKeys($input own terminal.Reader, $out Sender<keyEvent>) void {
     var reader = input
     var tail = bytes.FromText("")
     while true {
-        const pending = spawn terminal.Read($reader, 1024)
+        const pending = spawn terminal.Read($reader, terminalChunk)
         const result = $pending.wait()
         const terminal.ReadOutcome { Reader as nextReader Value } = result
         reader = nextReader
@@ -206,13 +206,14 @@ fn dashboard(wizard bool) i32 {
     const esc = builder.Finish() else { return 2 }
     discard io.WriteStdoutText(esc + "[?1049h" + esc + "[?2004h" + esc + "[?25l")
     const Channel { sender receiver } = channel<keyEvent>(32)
-    const pool = worker.NewPool(1)
-    pool.Start(spawn readKeys($Reader, $sender))
+    // The SDK already offloads the blocking terminal read. Keep decoding and
+    // rendering on the same executor so key strings can reuse the same cache.
+    const input = spawn readKeys($Reader, $sender)
     const watch = spawn display($receiver, Size, text.Copy(esc), wizard)
     const ui = $watch.wait()
     discard io.WriteStdoutText(esc + "[?2004l" + esc + "[?25h" + esc + "[?1049l")
     discard controller.Close()
-    pool.Shutdown()
+    $input.wait()
     const interrupted = terminalSignal()
     if interrupted != 0 return 128 + interrupted
     if ui.save {

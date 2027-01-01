@@ -1,4 +1,11 @@
-"""Measure the dashboard alone, with no agent children or provider calls."""
+"""Measure the dashboard alone, with no agent children or provider calls.
+
+Repeat the short Linux memory regression check with
+python3 tests/terminal_metrics.py --frames 6000 --max-rss-growth-kib 2048
+or use --frames 60000 without a ceiling for a longer trend. RSS includes
+allocator caches. The short-run ceiling is specific to the reproduction above.
+"""
+import argparse
 import fcntl
 import json
 import sys
@@ -14,7 +21,7 @@ import termios
 import time
 
 
-def metrics():
+def metrics(frames=30, max_growth=None):
     root = Path(sp.check_output(['sh', 'tests/fixture.sh'], text=True).strip())
     app = Path('goshcoder').resolve()
     master, slave = pty.openpty()
@@ -37,6 +44,16 @@ def metrics():
             stat = (Path('/proc')/str(ui.pid)/'stat').read_text().rsplit(')', 1)[1].split()
             seconds = (int(stat[11]) + int(stat[12])) / os.sysconf('SC_CLK_TCK')
             rss_kib = int(stat[21]) * os.sysconf('SC_PAGE_SIZE') // 1024
+            # Small per-frame changes can be hidden by batched process RSS counters.
+            # Ask for a page-table walk when available on the local Linux host.
+            try:
+                rollup = (Path('/proc')/str(ui.pid)/'smaps_rollup').read_text()
+                for line in rollup.splitlines():
+                    if line.startswith('Rss:'):
+                        rss_kib = int(line.split()[1])
+                        break
+            except OSError:
+                pass
             return seconds, rss_kib
         cpu, rss = sp.check_output(['ps', '-o', 'time=,rss=', '-p', str(ui.pid)],
                                    text=True).split()
@@ -57,17 +74,29 @@ def metrics():
         cpu2, rss2 = sample()
         elapsed = time.monotonic() - start
         times = []
-        for key in [b'6', b'9', b'1'] * 10:
-            os.write(master, key)
+        navigation = [b'6', b'9', b'1']
+        samples = []
+        interval = max(300, frames // 40)
+        for index in range(frames):
+            os.write(master, navigation[index % len(navigation)])
             times.append(receive(b'q quit'))
+            if (index + 1) % interval == 0 or index + 1 == frames:
+                _, rss = sample()
+                samples.append([index + 1, rss])
         os.write(master, b'q')
         receive(b'\x1b[?1049l')
         if ui.wait(timeout=3) != 0:
             raise RuntimeError('abnormal dashboard exit')
-        print(json.dumps(dict(startup_ms=startup_ms, idle_seconds=elapsed,
-                              cpu_seconds=cpu2 - cpu1, rss_kib=[rss1, rss2],
-                              navigation_ms=times, median_ms=statistics.median(times),
-                              max_ms=max(times))))
+        growth = max(0, max(rss for _, rss in samples) - rss2)
+        result = dict(startup_ms=startup_ms, idle_seconds=elapsed,
+                      cpu_seconds=cpu2 - cpu1, rss_kib=[rss1, rss2],
+                      frames=frames, frame_rss_kib=samples, rss_growth_kib=growth,
+                      median_ms=statistics.median(times), max_ms=max(times))
+        if frames <= 300:
+            result['navigation_ms'] = times
+        print(json.dumps(result))
+        if max_growth is not None and growth > max_growth:
+            raise SystemExit(f'RSS grew {growth} KiB, above {max_growth} KiB')
     finally:
         if ui is not None and ui.poll() is None:
             ui.kill()
@@ -78,4 +107,10 @@ def metrics():
 
 
 if __name__ == '__main__':
-    metrics()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--frames', type=int, default=30)
+    parser.add_argument('--max-rss-growth-kib', type=int)
+    args = parser.parse_args()
+    if args.frames < 1 or (args.max_rss_growth_kib is not None and args.max_rss_growth_kib < 0):
+        parser.error('Use a positive frame count and a nonnegative RSS ceiling.')
+    metrics(args.frames, args.max_rss_growth_kib)

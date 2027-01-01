@@ -3,10 +3,15 @@ import std.bytes
 import std.text
 import std.unicode
 
+// SDK 1.7.11 allocates the entire read buffer on a blocking thread, then
+// releases it on the event loop. Stay above the Linux small-block cache
+// (up to 1032 bytes) so released input buffers can return to the allocator.
+const terminalChunk u64 = 2048
+
 // A terminal read can split a code point. Keep only a possible UTF-8 suffix.
 // Invalid bytes must not silently turn a paste into executable key bindings.
 fn keyChunk(&tail bytes.Bytes, keys bytes.Bytes) Option<String> {
-    const start = bytes.NewBuilder(1030) else { return .None }
+    const start = bytes.NewBuilder(terminalChunk + 3) else { return .None }
     var builder = start
     builder.Write(tail) else { return .None }
     builder.Write(keys) else { return .None }
