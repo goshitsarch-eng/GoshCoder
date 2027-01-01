@@ -1,0 +1,61 @@
+package gosh.coder
+import std.parse
+import std.text
+
+// An explicit setting always takes precedence, including malformed input.
+// The profile itself is bound separately. Missions without new settings
+// keep their original policy digest and revision guard.
+fn correctionSetting(name String) String {
+    const path = "policy/" + name
+    if exists(path) return text.Trim(read(path))
+    profileSetting(name)
+}
+
+fn correctionPolicy(before String) String {
+    var data = text.Copy(before)
+    for name in ["revisions", "arbitrations"] {
+        const path = "policy/" + name
+        const explicit = exists(path)
+        const raw = if explicit { read(path) } else { profileSetting(name) }
+        if !explicit && raw == "" continue
+        if !projectMode() return ""
+        const n = parse.U64(text.Trim(raw)) else { return "" }
+        if n > 1000 || name == "revisions" && n > 100 return ""
+        if explicit { data = digest(data + name + digest(raw)) }
+    }
+    data
+}
+
+fn revisionExhausted(s state) bool {
+    const raw = correctionSetting("revisions")
+    if raw == "" return s.failures >= 6
+    const n = parse.U64(raw) else { return true }
+    s.corrections >= n
+}
+
+fn arbitrationExhausted(s state) bool {
+    const raw = correctionSetting("arbitrations")
+    if raw == "" return false
+    const n = parse.U64(raw) else { return true }
+    s.arbitrations >= n
+}
+
+fn limitPlan() String {
+    const revisions = correctionSetting("revisions")
+    const decisions = correctionSetting("arbitrations")
+    var lines = ""
+    if revisions != "" { lines += "\nRevisions per assignment " + revisions }
+    if decisions != "" { lines += "\nArbitrations per mission " + decisions }
+    lines
+}
+
+fn limitUsage(s state) String {
+    const revisions = correctionSetting("revisions")
+    const decisions = correctionSetting("arbitrations")
+    if revisions == "" && decisions == "" return ""
+    if s.policy != fingerprint() return "\nPolicy changed. Correction limits unavailable."
+    var lines = ""
+    if revisions != "" { lines += f"\nAssignment revisions ${s.corrections} / " + revisions }
+    if decisions != "" { lines += f"\nMission arbitrations ${s.arbitrations} / " + decisions }
+    lines
+}

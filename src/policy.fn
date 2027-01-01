@@ -25,7 +25,9 @@ fn optionalPolicy() String {
     if !validRoutes() || !validCaps() return ""
     if projectMode() && !validManifest() return ""
     const seed = routeDigest(digest(root + digest(read("policy/caps"))))
-    extraPolicy(seed)
+    const limited = correctionPolicy(seed)
+    if limited == "" return ""
+    extraPolicy(limited)
 }
 
 fn extraPolicy(seed String) String {
