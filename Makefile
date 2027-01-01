@@ -23,6 +23,7 @@ test: build
 	python3 tests/apple.py
 	python3 tests/decisions.py
 	python3 tests/resolution.py
+	python3 tests/reconsideration.py
 	python3 tests/standby.py
 	python3 tests/library.py
 	python3 tests/stream.py

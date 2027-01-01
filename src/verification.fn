@@ -96,7 +96,7 @@ fn review(s state) bool {
         "\nAFTER\n" + source + "\nEVIDENCE\n" + excerpt(read("mission/test"))
     const extra = if projectMode() {
         "\nActual Git diff\n" + diff + reviewRisk(diff) +
-            reviewDirection(s) +
+            focusReview(s) + reviewDirection(s) +
             "Otherwise reply REVISE with specific corrections, ESCALATE with the conflict, " +
             "or UNABLE if assessment is impossible." + confirmationHint(s)
     } else { "" }
@@ -123,6 +123,7 @@ fn applyReview(s state, source String, result outcome) bool {
         if decision == "UNABLE" || text.StartsWith(decision, "UNABLE ") {
             return recordNext("reviewing", "blocked", s.object, "review-inconclusive")
         }
+        if decision != "APPROVE" && unclearFinding(decision) return clarifyReview(s)
         if text.StartsWith(decision, "ESCALATE ") {
             const pending = replay(false) else { return false }
             return correction(pending, decision, "review-escalation")
@@ -131,7 +132,7 @@ fn applyReview(s state, source String, result outcome) bool {
     if result.code != 0 || text.Trim(result.body) != "APPROVE" {
         if projectMode() {
             const pending = replay(false) else { return false }
-            return correction(pending, "review rejected\n" + result.body, "review-rejected")
+            return correction(pending, reviewCorrection(s, result.body), "review-rejected")
         }
         if !write("mission/feedback", "review rejected\n" + result.body) return false
         if result.code == 0 && exists("policy/arbitrator") {

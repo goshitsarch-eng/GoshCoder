@@ -1,0 +1,74 @@
+package gosh.coder
+import std.text
+import std.split
+
+// Reconstruct review history from published controller events. A model cannot
+// reset the dispute limit by paraphrasing its finding about an unchanged tree.
+fn rememberFindings(&s state, fields [String]) bool {
+    const next = text.Copy(fields[1])
+    if next == "milestone" || next == "amended" {
+        s.rejectedTree = ""
+        s.disputedTree = ""
+    }
+    if next == "generated" || next == "milestone" || next == "amended" {
+        s.clarifying = false
+    }
+    if fields[6] == "review-needs-detail" {
+        if s.phase != "reviewing" || next != "review-pending" ||
+            s.clarifying || fields[4] != s.verificationHash return false
+        s.clarifying = true
+    }
+    if s.phase == "reviewing" && (next == "revision" || next == "disputed") &&
+        (fields[6] == "review-rejected" || fields[6] == "review-escalation") {
+        s.rejectedTree = text.Copy(s.tree)
+        if next == "disputed" { s.disputedTree = text.Copy(s.tree) }
+    }
+    true
+}
+
+fn repeatedReview(s state) bool {
+    s.tree != "" && s.tree == s.rejectedTree
+}
+
+// Bare responses such as REVISION are neither approval nor usable advice.
+// Require a new request to the authorized reviewer on the same evidence.
+fn unclearFinding(decision String) bool {
+    if text.ByteLen(decision) <= 48 && len(split.Fields(decision)) < 2 return true
+    match text.Upper(decision) {
+        "REQUEST CHANGES" | "CHANGES REQUESTED" | "NEEDS WORK" | "NEEDS REVISION": true
+        _: false
+    }
+}
+
+fn clarifyReview(s state) bool {
+    if s.clarifying {
+        return recordNext("reviewing", "blocked", s.object, "review-inconclusive")
+    }
+    if revisionExhausted(s) {
+        return recordNext("reviewing", "blocked", s.object, "revision-limit")
+    }
+    recordNext("reviewing", "review-pending", s.object, "review-needs-detail")
+}
+
+// Keep the reviewer independent of planning, previous recommendations and
+// the Coder's self-assessment. Re-evaluate the actual proposed behavior.
+fn focusReview(s state) String {
+    if !repeatedReview(s) && !s.clarifying return ""
+    const cause = if s.clarifying {
+        "Review clarification. The last response lacked an actionable finding. "
+    } else { "Review reconsideration. This candidate is unchanged since a rejection. " }
+    "\n" + cause + "Independently trace a boundary case against AFTER. " +
+        "BEFORE and removed diff lines describe obsolete behavior. " +
+        "Check the expected result against the implementation and observed tests. " +
+        "Passing tests alone cannot establish completeness. " +
+        "For any blocking issue name the file, observed and expected behavior, " +
+        "evidence and specific change. Do not reject solely for optional improvements.\n"
+}
+
+fn reviewCorrection(s state, finding String) String {
+    "review rejected\n" + finding + "\nCurrent assignment\n" +
+        taskAt(s, s.completedTasks) + "\nCompare this finding with the rejected proposal, " +
+        "its required behavior and the controller checks below. Address the defect while " +
+        "preserving passing behavior. Do not repeat an unchanged proposal.\n" +
+        excerpt(read("mission/test"))
+}

@@ -60,14 +60,18 @@ fn taskAt(s state, index u64) String {
 
 fn correction(s state, reason String, detail String) bool {
     if !write("mission/feedback", reason) return false
-    const signal = if s.phase == "testing" { text.Copy(detail) } else { text.Copy(reason) }
+    const review = s.phase == "reviewing"
+    const signal = if s.phase == "testing" { text.Copy(detail) }
+    else if review { read("mission/review") }
+    else { text.Copy(reason) }
     const key = digest(read("mission/source") + digest(signal))
     const marker = f"mission/seen-${s.lastAmendment}-${s.completedTasks}-" + key
     if revisionExhausted(s) { return recordNext(s.phase, "blocked", key, "revision-limit") }
-    if exists(marker + ".resolved") {
+    if exists(marker + ".resolved") || review && s.tree != "" && s.tree == s.disputedTree {
         return recordNext(s.phase, "blocked", key, "no-progress")
     }
-    if exists(marker) || text.StartsWith(reason, "OBJECT ") || s.failures == 2 ||
+    if exists(marker) || review && repeatedReview(s) ||
+        text.StartsWith(reason, "OBJECT ") || s.failures == 2 ||
         text.StartsWith(reason, "ESCALATE ") {
         if arbitrationExhausted(s) {
             return recordNext(s.phase, "blocked", key, "arbitration-limit")
@@ -136,7 +140,10 @@ fn dispatchAssignment(s state, prompt String, focus String) bool {
     const result = dispatchScoped("coder", prompt, s.seq + 1, focus)
     if !retryCurrent(s) return false
     if result.code != 0 || result.body == "" {
-        if !write("mission/feedback", "Coder unavailable. Retry the same task.") return false
+        // A failed transport has no new findings. Keep the correction and
+        // any decision bound to the previous revision across this retry.
+        if s.phase != "revision" &&
+            !write("mission/feedback", "Coder unavailable. Retry the same task.") return false
         return retryRole("coding", "revision", result.code)
     }
     if focus == objectionScope return submitObjection(pending, result.body)

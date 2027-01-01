@@ -60,6 +60,12 @@ fn retryCurrent(s state) bool {
 
 fn arbitrationIssue() String {
     const feedback = read("mission/feedback")
+    if text.StartsWith(feedback, "review rejected\n") {
+        return "A reviewer rejected the tested proposal. Compare FINDINGS with PROPOSAL, " +
+            "not BASE. Trace a concrete input and check whether the requested correction " +
+            "is already present. Identify any remaining defect and precise next action. " +
+            "Only a fresh review can approve the result."
+    }
     if !text.StartsWith(feedback, "Required check failed. Compare the original baseline:") {
         return feedback
     }

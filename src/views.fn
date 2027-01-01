@@ -251,7 +251,9 @@ fn nextAction(s state) String {
     match s.phase {
         "amended": "Replan with /step, inspect /plan, then /authorize again."
         "plan-pending": "Lead unavailable. Use /resume to retry planning."
-        "review-pending": "Review unavailable. Use /resume to retry the same candidate."
+        "review-pending": if s.clarifying {
+            "Clarification needed. Use /resume for a fresh review."
+        } else { "Review unavailable. Use /resume to retry the same candidate." }
         "planning": "Engineering Lead is planning the mission."
         "coding": "Coder is preparing a proposal."
         "assisting": "Coder and specialist are working in parallel."
