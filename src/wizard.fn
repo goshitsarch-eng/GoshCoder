@@ -7,6 +7,9 @@ import std.text
 // Only workspaces without a mission can be edited. Advanced policies remain
 // inspectable. Creating a draft never authorizes a controller operation.
 struct draft {
+    spending String = ""
+    spendingDirty bool = false
+    httpCap String = "262144 4096"
     resolveFirst bool = false
     profile String = ""
     grouped bool = false
@@ -107,12 +110,6 @@ fn roleTitle(n u64) String {
     match n { 0: "lead" 1: "coder" 2: "advisor" _: "arbitrator" }
 }
 
-fn adapterAt(n u64) String {
-    const names = ["@ollama", "@openai-local", "@responses-local", "@anthropic-local",
-        "@google-local", "@vertex-local", "@bedrock-local", "@mistral-local", "@azure-local"]
-    text.Copy(names[usize.From(n)])
-}
-
 fn routeValid(value String) bool {
     const fields = split.Fields(value)
     if len(fields) != 3 || !transportKnown(fields[0]) || directAdapter(fields[0]) return false
@@ -139,8 +136,8 @@ fn shownRole(value String) String {
 
 fn roleKey(value String) String {
     const spec = text.Trim(value)
-    if !routeValid(spec) return digest(spec)
     const words = split.Fields(spec)
+    if len(words) < 2 || !text.StartsWith(spec, "@") return digest(spec)
     digest(words[1])
 }
 
@@ -148,15 +145,18 @@ fn reviewDraft(d draft) String {
     if d.previous == "" return "Read only / active mission or advanced policy"
     if d.base == "" return "Open a bare repository with a local main branch"
     if d.source != "" && d.workspace == "" return "Step 6 / choose a new workspace"
-    if d.source != "" && d.strictOutput && !text.StartsWith(d.coder, "@openai-local ") {
-        return "Step 2 / structured output needs OpenAI Chat"
+    if d.source != "" && d.strictOutput && !text.StartsWith(d.coder, "@openai-local ") &&
+        !text.StartsWith(d.coder, "@codex ") {
+        return "Step 2 / structured output needs local Chat or Codex"
     }
     if !validName(d.file) return "Step 4 / choose a valid file path"
     if text.Trim(d.objective) == "" return "Step 4 / enter the objective"
     const amount = parse.U64(d.requests) else { return "Step 5 / enter a request cap" }
     if amount < 3 || amount > 1000 return "Step 5 / choose 3 to 1000 requests"
     if text.Trim(d.verify) == "" return "Step 7 / choose a verification check"
-    reviewRoles(d)
+    const issue = reviewRoles(d)
+    if issue != "" return issue
+    budgetProblem(d)
 }
 
 fn reviewRoles(d draft) String {
@@ -176,7 +176,11 @@ fn reviewRoles(d draft) String {
         const spec = text.Trim(roleProgram(d, i))
         if i >= 2 && spec == "" continue
         if spec == "" return "Choose a model for " + roleTitle(i)
-        if text.StartsWith(spec, "@") && !routeValid(spec) return "Invalid model or port"
+        if text.StartsWith(spec, "@") && !routeValid(spec) {
+            if d.source == "" return "Invalid model or port"
+            const endpoint = draftEndpoint(spec) else { return "Invalid connection" }
+            discard endpoint
+        }
         if roleKey(spec) == roleKey(d.verify) return "Use a separate verifier"
     }
     ""
@@ -189,11 +193,8 @@ fn stageDraft(dir String, d draft) bool {
         const name = roleTitle(i)
         const value = roleProgram(d, i)
         if i >= 2 && value == "" continue
-        if !write(dir + "/" + name, value) return false
-        if routeValid(value) {
-            const row = split.Fields(value)
-            pins += name + " " + row[0] + " " + row[1] + "\n"
-        }
+        const row = stageRoute(dir, name, value) else { return false }
+        pins += row
     }
     if pins != "" && !write(dir + "/models", pins) return false
     if d.project && !copyProjectPolicy(dir) return false

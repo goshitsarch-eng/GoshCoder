@@ -1,0 +1,118 @@
+package gosh.coder
+import std.parse
+import std.split
+import std.text
+
+fn paidDraft(d draft) bool {
+    const count u64 = 4
+    for i in 0..count {
+        const parts = split.Fields(roleProgram(d, i))
+        if len(parts) > 0 && directAdapter(parts[0]) return true
+    }
+    false
+}
+
+fn limitHint(d draft) String {
+    const reviewer = if d.advisor == "" { "" } else { " REVIEW" }
+    const judge = if d.arbitrator == "" { "" } else { " JUDGE" }
+    "MISSION LEAD CODER" + reviewer + judge
+}
+
+fn budgetText(d draft) String {
+    if d.source == "" return "\n\nUse policy/finance for financial caps."
+    const policy = draftFinance(d, d.spending)
+    const value = if d.spending == "" { "No financial limits" }
+    else if policy == "" || d.spendingDirty { "Confirm limits for the current team" }
+    else { text.Trim(policy) }
+    const required = if paidDraft(d) {
+        "\nHTTPS requires a positive reservation for every paid role."
+    } else { "" }
+    "\n\nCtrl+B spending   Ctrl+L HTTPS limits\n" + value +
+        "\nEnter the mission cap, then each role's reservation per call in micro-USD." +
+        "\nUse price/cap for a lower role ceiling. Enter none to clear." + required +
+        "\nHTTPS request bytes and output tokens   " + d.httpCap
+}
+
+fn budgetSummary(d draft) String {
+    if d.source == "" return ""
+    const policy = draftFinance(d, d.spending)
+    const costs = if policy == "" { "" } else {
+        "\nReservations in micro-USD\n" + text.Trim(policy)
+    }
+    if !paidDraft(d) return costs
+    costs + "\nHTTPS bytes / output tokens   " + d.httpCap +
+        "\nSet private header files before planning. See PROVIDERS.md."
+}
+
+fn draftFinance(d draft, value String) String {
+    const fields = split.Fields(value)
+    if len(fields) != len(split.Fields(limitHint(d))) return ""
+    const ceiling = money(fields[0]) else { return "" }
+    var body = "mission " + fields[0] + "\n"
+    var field usize = 1
+    const count u64 = 4
+    for i in 0..count {
+        const route = split.Fields(roleProgram(d, i))
+        if i >= 2 && len(route) == 0 continue
+        const termParts = split.Split(fields[field], "/")
+        if len(termParts) < 1 || len(termParts) > 2 return ""
+        const amount = money(termParts[0]) else { return "" }
+        const max = if len(termParts) == 2 { text.Copy(termParts[1]) } else { text.Copy(fields[0]) }
+        const upper = money(max) else { return "" }
+        if amount > upper || upper > ceiling return ""
+        if amount == 0 && len(route) > 0 && directAdapter(route[0]) return ""
+        body += roleTitle(i) + " " + termParts[0] + " " + max + "\n"
+        field += 1
+    }
+    body
+}
+
+fn budgetProblem(d draft) String {
+    if d.source == "" return ""
+    if !independentPins(d) return "Check executable pins and Azure deployments"
+    if d.spending == "" && !paidDraft(d) return ""
+    if d.spendingDirty && d.spending != "" return "Step 5 / Ctrl+B to confirm new team costs"
+    if draftFinance(d, d.spending) == "" return "Step 5 / Ctrl+B to set spending limits"
+    if !validHttpCap(d.httpCap) return "Step 5 / Ctrl+L to set HTTPS limits"
+    ""
+}
+
+fn saveLimits(dir String, d draft) bool {
+    if budgetProblem(d) != "" return false
+    if paidDraft(d) && !write(dir + "/tokens", d.httpCap) return false
+    d.spending == "" || write(dir + "/finance", draftFinance(d, d.spending))
+}
+
+fn budgetEntry(&ui screen, key u64) bool {
+    if ui.stepNo != 4 || ui.form.source == "" || ui.form.previous == "" return false
+    if key != 2 && key != 12 return false
+    ui.mode = "edit"
+    ui.field = if key == 2 { 1 } else { 2 }
+    ui.input = if key == 2 { text.Copy(ui.form.spending) } else { text.Copy(ui.form.httpCap) }
+    ui.lossy = false
+    ui.offset = 0
+    true
+}
+
+fn budgetCommit(&ui screen, value String) bool {
+    if ui.field == 1 {
+        if value == "none" {
+            ui.form.spendingDirty = false
+            ui.form.spending = ""
+            return true
+        }
+        if draftFinance(ui.form, value) == "" return false
+        ui.form.spendingDirty = false
+        ui.form.spending = text.Copy(value)
+        return true
+    }
+    if ui.field == 2 {
+        if !validHttpCap(value) return false
+        ui.form.httpCap = text.Copy(value)
+        return true
+    }
+    const amount = parse.U64(value) else { return false }
+    if amount < 3 || amount > 1000 return false
+    ui.form.requests = text.Copy(value)
+    true
+}

@@ -1,5 +1,6 @@
 """Interactive terminal checks against the real native binary."""
 import fcntl
+import hashlib
 import http.server
 import json
 import threading
@@ -340,6 +341,180 @@ class Terminal(unittest.TestCase):
         self.see(b'Checkout changed', b'\x13')
         self.assertEqual(self.proc.wait(timeout=3), 1)
         self.assertFalse(self.destination.exists())
+
+    def project_routes(self):
+        self.root = self.root.parent/'src'
+        self.destination = self.root.parent/'project.git'
+        self.policy = self.destination/'policy'
+        self.start('wizard')
+        self.see(b'PROJECT DRAFT')
+
+    def prepare_routes(self):
+        self.see(b'Draft updated', b'4\rsolution.txt\r')
+        self.see(b'Draft updated', b'j\rFix solution\r')
+        self.see(b'Draft updated', b'6\r'+os.fsencode(self.destination)+b'\r')
+        self.see(b'Draft updated', b'7\rgrep -qx 42 solution.txt\r')
+
+    def save_routes(self, prepare=True):
+        if prepare:
+            self.prepare_routes()
+        self.see(b'Ctrl+S', b'9\r')
+        self.see(b'Policy saved.', b'\x13')
+        self.assertEqual(self.proc.wait(timeout=3), 0)
+        self.assertFalse((self.destination/'mission').exists())
+        self.root = self.destination
+        self.cli('setup')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_direct_provider_budget(self):
+        self.project_routes()
+        self.see(b'OpenAI Responses', b'1\rh')
+        self.see(b'@responses / MODEL', b'\r')
+        self.see(b'Invalid value', b'planner https://unexpected.invalid\r')
+        self.see(b'Draft updated', b'\x15planner\r')
+        self.see(b'Draft updated', b'2\r\rplanner 18151\r')
+        self.see(b'Draft updated', b'2\r\r\x15worker 18151\r')
+        self.see(b'MISSION LEAD CODER', b'5\x02')
+        self.see(b'Invalid value', b'500 0 0\r')
+        self.see(b'Invalid value', b'\x15500 50/30 0\r')
+        self.see(b'Draft updated', b'\x15500 50/300 0\r')
+        self.see(b'BYTES OUTPUT', b'\x0c')
+        self.see(b'Invalid value', b'\x151048577 512\r')
+        self.see(b'Draft updated', b'\x15262144 512\r')
+        self.save_routes()
+        self.assertEqual((self.policy/'lead').read_text(), '@responses planner https://api.openai.com')
+        self.assertEqual((self.policy/'models').read_text().splitlines(),
+                         ['lead @responses planner api.openai.com', 'coder @ollama worker'])
+        self.assertEqual((self.policy/'finance').read_text().splitlines(),
+                         ['mission 500', 'lead 50 300', 'coder 0 500'])
+        self.assertEqual((self.policy/'tokens').read_text(), '262144 512')
+        self.assertFalse((self.policy/'advisor').exists())
+        self.assertFalse((self.policy/'arbitrator').exists())
+        self.assertEqual(json.loads(self.cli_json('status'))['requests'], 0)
+
+    def cli_json(self, action):
+        return sp.check_output([APP, action, '--json'], cwd=self.root, timeout=8)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_multicloud_wizard(self):
+        self.project_routes()
+        self.see(b'MODEL RESOURCE DEPLOYMENT', b'1\rhjjjjjj\r')
+        self.see(b'Invalid value', b'planner resource.azure.com prod\r')
+        self.see(b'Draft updated', b'\x15planner resource prod\r')
+        self.see(b'MODEL REGION PROJECT', b'2\rhjjjjjjj\r')
+        self.see(b'Invalid value', b'worker global my-project\r')
+        self.see(b'Draft updated', b'\x15worker us-central1 my-project\r')
+        self.see(b'Draft updated', b'3\rhjjjjjjjj\rvendor.reviewer:0 us-west-2\r')
+        self.see(b'Draft updated', b'8\rhjjjjj\rvendor/arb provider\r')
+        self.see(b'MISSION LEAD CODER REVIEW JUDGE', b'5\x02')
+        self.see(b'Invalid value', b'800 200 25 90 0\r')
+        self.see(b'Draft updated', b'\x15800 200 25 90 100/250\r')
+        self.save_routes()
+        self.assertEqual((self.policy/'models').read_text().splitlines(), [
+            'lead @azure planner resource.openai.azure.com prod',
+            'coder @vertex worker us-central1-aiplatform.googleapis.com my-project',
+            'advisor @bedrock vendor.reviewer:0 bedrock-runtime.us-west-2.amazonaws.com',
+            'arbitrator @openrouter vendor/arb provider'])
+        team = json.loads(self.cli_json('team'))
+        self.assertEqual(team['capMicrousd'], 800)
+        roles = team['roles']
+        self.assertEqual(roles['lead']['route']['deployment'], 'prod')
+        self.assertEqual(roles['coder']['route']['project'], 'my-project')
+        self.assertEqual(roles['advisor']['headerVariable'],
+                         'GOSHCODER_ADVISOR_BEDROCK_US_WEST_2_HEADERS')
+        self.assertEqual(roles['arbitrator']['route']['provider'], 'provider')
+        self.assertEqual(roles['arbitrator']['capMicrousd'], 250)
+        self.assertEqual(json.loads(self.cli_json('models')), team)
+        self.assertEqual(json.loads(self.cli_json('providers')), team)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_wizard_reprice_after_role_edit(self):
+        self.project_routes()
+        self.see(b'Draft updated', b'1\rhjj\rbrain\r')
+        self.see(b'Draft updated', b'2\rhjjj\rworker\r')
+        self.prepare_routes()
+        self.see(b'Ctrl+B to set spending', b'9\r')
+        self.see(b'Draft updated', b'5\x02400 30 10\r')
+        self.see(b'Draft updated', b'2\rj\rworker\r')
+        self.see(b'Ctrl+B to confirm new team', b'9\r')
+        self.assertFalse(self.destination.exists())
+        self.see(b'Draft updated', b'5\x02\x15400 30 20\r')
+        self.save_routes(False)
+        self.assertEqual((self.policy/'coder').read_text(), '@mistral worker https://api.mistral.ai')
+        roles = json.loads(self.cli_json('team'))['roles']
+        self.assertEqual(roles['coder']['perCallMicrousd'], 20)
+        self.assertEqual(roles['advisor']['connection'], 'lead')
+        self.assertEqual(roles['arbitrator']['allocation'], 'lead')
+        self.assertEqual(roles['advisor']['headerVariable'], 'GOSHCODER_LEAD_ANTHROPIC_HEADERS')
+        (self.policy/'coder').write_text('@mistral other https://api.mistral.ai')
+        result = sp.run([APP, 'team', '--json'], cwd=self.root, capture_output=True, timeout=6)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, b'')
+
+    def client_pin(self, relative):
+        path = self.root.parent / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f'#!/bin/sh\ntouch "{self.root.parent}/launched"\nexit 1\n')
+        path.chmod(0o700)
+        return os.fsencode(path)+b' '+hashlib.sha256(path.read_bytes()).hexdigest().encode()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_wizard_installed_routes(self):
+        self.project_routes()
+        claude = self.client_pin('client/claude')
+        codex = self.client_pin('client/codex')
+        gemini = self.client_pin('package/bundle/gemini.js')
+        copilot = self.client_pin('client/copilot')
+        home = self.root.parent/'.gemini'
+        home.mkdir()
+        self.see(b'Invalid value', b'1\rij\rbrain /no/client invalid\r')
+        self.see(b'Draft updated', b'\x15brain '+claude+b'\r')
+        self.see(b'Draft updated', b'2\ri\rworker '+codex+b'\r')
+        self.see(b'Strict JSON requested', b'\x07')
+        self.see(b'Invalid value', b'3\rijj\rreview '+gemini+b'\r')
+        self.see(b'Draft updated', b' '+os.fsencode(home)+b'\r')
+        self.see(b'Invalid value', b'8\rijjj\rjudge '+copilot+b' 80\r')
+        self.see(b'Draft updated', b'\x15judge '+copilot+b' 18155\r')
+        self.save_routes()
+        self.assertFalse((self.root.parent/'launched').exists())
+        for name, pin in [('claude', claude), ('codex', codex), ('gemini', gemini),
+                          ('copilot', copilot)]:
+            self.assertEqual((self.policy/name).read_bytes(), pin)
+        self.assertEqual((self.policy/'gemini-home').read_bytes(), os.fsencode(home))
+        self.assertEqual((self.policy/'copilot-local').read_text(), '18155')
+        self.assertFalse((self.policy/'copilot-home').exists())
+        self.assertFalse((self.policy/'models').exists())
+        self.assertTrue((self.policy/'structured').exists())
+        team = self.cli_json('team')
+        self.assertNotIn(os.fsencode(self.root.parent), team)
+        self.assertEqual(json.loads(team)['roles']['arbitrator']['route']['endpoint'],
+                         'http://127.0.0.1:18155/v1')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_wizard_rejects_stale_client_before_import(self):
+        self.project_routes()
+        pin = self.client_pin('client/agent')
+        self.see(b'Draft updated', b'1\ri\rbrain '+pin+b'\r')
+        self.see(b'Draft updated', b'2\r\rworker 18991\r')
+        self.prepare_routes()
+        self.see(b'Ctrl+S', b'9\r')
+        (self.root.parent/'client/agent').write_text('#!/bin/false\n')
+        self.see(b'Check executable path and SHA-256 for lead', b'\x13')
+        self.assertEqual(self.proc.wait(timeout=3), 1)
+        self.assertFalse(self.destination.exists())
+
+    def test_team_json_excludes_commands(self):
+        (self.policy/'lead').write_text('echo SECRET_MARKER')
+        route = self.cli_json('team')
+        self.assertNotIn(b'SECRET_MARKER', route)
+        draft = json.loads(route)
+        self.assertIsNone(draft['mission'])
+        self.assertIsNone(draft['capMicrousd'])
+        self.assertIsNone(draft['roles']['lead']['route'])
+        self.cli('setup')
+        active = json.loads(self.cli_json('team'))
+        self.assertEqual(active['mission'], json.loads(self.cli_json('status'))['mission'])
+        self.assertEqual(active['roles'], draft['roles'])
 
     def import_project(self):
         self.source = self.root.parent/'src'

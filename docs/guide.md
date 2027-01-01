@@ -8,11 +8,11 @@ On macOS the wizard requires `/usr/bin/sandbox-exec`. Project verification is ex
 
 Use Tab and Shift+Tab to change steps, or jump with a number. Press Enter to edit and Enter again to apply a field. **Two models are the recommended default.** Tab skips the two optional roles at steps 3 and 8. You can press **a** in the wizard to see both in Advanced team.
 
-1. **Engineering Lead**. Choose a local provider. Enter the model ID and port separated by a space, such as `qwen-coder-3 18152` for a local OpenAI Chat server advertising that alias.
-2. **Coder**. Choose a different model, such as `qwen-coder-1.5 18151`. Ctrl+G requests strict JSON from a compatible local OpenAI Chat server. Only use trusted, unmetered endpoints. The wizard pins model IDs and checks each response.
+1. **Engineering Lead**. Choose a [connection](#choose-a-connection). For a local server, enter its model ID and port separated by a space, such as `qwen-coder-3 18152` for a local OpenAI Chat server advertising that alias.
+2. **Coder**. Choose a different model, such as `qwen-coder-1.5 18151`. Ctrl+G requests strict JSON from a compatible local OpenAI Chat server or Codex. Use only trusted, unmetered local endpoints.
 3. **Advanced reviewer**. The Lead reviews in a fresh context by default. A separate Reviewer uses the `advisor` policy slot.
 4. **Mission**. Enter exact writable paths separated by spaces, such as `shapes.py README.md`. A leading minus permits deletion. Ctrl+T groups dependent changes into one assignment. Press Down to edit the objective.
-5. **Budget**. Set the request limit, including retries. The default is 24. The project deadline is four hours from setup. Before importing, Ctrl+P cycles through economy, balanced, quality, sustained and the original policy defaults. Inspect the revision limits and review frequency. Selecting a profile leaves the request cap unchanged.
+5. **Budget**. Set the request limit, including retries. The default is 24. Use Ctrl+B for spending and Ctrl+L for [HTTPS limits](#set-spending-limits). The project deadline is four hours from setup. Before importing, Ctrl+P cycles through economy, balanced, quality, sustained and the original policy defaults. Inspect the revision limits and review frequency. Selecting a profile leaves the request cap unchanged.
 6. **Git permissions**. Enter a new absolute directory outside the checkout. Its parent must exist.
 7. **Verification**. Enter a Bash check such as `python3 check.py && grep -qi area README.md`. It runs from the root of each isolated snapshot. Use nonzero exits for failures. Keep secrets out of commands and diagnostics.
 8. **Advanced arbitrator**. The Lead resolves technical disagreements by default.
@@ -21,6 +21,32 @@ Use Tab and Shift+Tab to change steps, or jump with a number. Press Enter to edi
 Open the printed workspace and run `goshcoder tui`. Review the generated policy, including read-only context, before starting. An eligible root `AGENTS.md` is included automatically. Before setup, use the wizard to change local roles, objective or request cap. Source, path permissions and verification are fixed in the wizard after import. Active missions and advanced policies, including financial controls, are read-only there.
 
 ![Reviewing a two-model workspace before import](screenshots/project-draft.png)
+
+### Choose a connection
+
+In a new checkout draft, press Enter on a role. Use the arrows, **j** and **k**, or jump to local servers with **l**, HTTPS with **h** and installed clients with **i**. Press Enter on the adapter, then enter the fields in order, separated by spaces. Use the model ID that the service actually supports. Never enter a credential in the wizard.
+
+| Connection | Fields |
+| --- | --- |
+| Local server | Model and loopback port |
+| OpenAI Responses or Chat, Anthropic, Gemini or Mistral over HTTPS | Model |
+| OpenRouter | Vendor/model and provider slug |
+| Azure | Model, resource name and deployment |
+| Vertex | Model, region and project ID |
+| Bedrock | Regional model ID and region |
+| Codex or Claude Code | Model, absolute executable path and lowercase SHA-256 |
+| Gemini CLI on Linux | Model, path to `bundle/gemini.js`, SHA-256 and absolute path to `.gemini` |
+| GitHub Copilot CLI on Linux | Model, executable path, SHA-256 and absolute path to `.copilot` or a loopback server port |
+
+For installed clients, use canonical paths without spaces. Sign in with the vendor directly if required. Ctrl+S checks the executable hash before importing. Reusing a client requires the same pin and profile for all roles. The picker cannot verify account access, model availability or subscription terms. Consult the [client requirements](../PROVIDERS.md) before planning.
+
+### Set spending limits
+
+Direct HTTPS adapters are experimental. Set an account-side spending limit, then press **Ctrl+B** in step 5. Enter a mission cap followed by a reservation per call for the Lead, Coder and any separate Reviewer or Arbitrator. The editor shows the roles in order. Amounts are integer millionths of a US dollar. Give each HTTPS role a positive reservation. The default Reviewer and Arbitrator share the Lead's allocation.
+
+For example, `200000 50000/150000 0` allows $0.20 for the mission. Each Lead call reserves $0.05 against a $0.15 Lead cap. The local Coder is unmetered. A role without a separate cap uses the mission cap. Choose conservative amounts for your services. A reservation does not measure a vendor charge. Reconfirm reservations after changing roles. Enter `none` to clear them when no role uses direct HTTPS.
+
+**Ctrl+L** sets the HTTPS request byte limit and output token limit, initially `262144 4096`. After saving, run `goshcoder team --json` in the workspace to see which environment variables need [private header file paths](../PROVIDERS.md#opt-in-to-direct-https). Configure them before planning. Saving a draft and running setup make no model requests.
 
 ### Advanced team
 

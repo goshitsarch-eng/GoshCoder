@@ -1,7 +1,6 @@
 package gosh.coder
 import std.text
 import std.split
-import std.parse
 
 const upKey u64 = 1114113
 const downKey u64 = 1114114
@@ -199,8 +198,10 @@ fn editField(&ui screen) void {
         ui.mode = "picker"
         ui.provider = 0
         const parts = split.Fields(roleProgram(ui.form, ui.stepNo))
-        if len(parts) == 3 {
-            while ui.provider < 8 && adapterAt(ui.provider) != parts[0] { ui.provider += 1 }
+        if len(parts) >= 2 {
+            while ui.provider + 1 < pickerCount(ui.form) && adapterAt(ui.provider) != parts[0] {
+                ui.provider += 1
+            }
             if adapterAt(ui.provider) != parts[0] { ui.provider = 0 }
         }
         return
@@ -213,20 +214,25 @@ fn editField(&ui screen) void {
         }
         else { startPrompt(&ui) }
     }
-    if ui.stepNo == 4 { ui.input = text.Copy(ui.form.requests) }
+    if ui.stepNo == 4 { ui.field = 0 ui.input = text.Copy(ui.form.requests) }
     if ui.stepNo == 5 { ui.input = text.Copy(ui.form.workspace) }
     if ui.stepNo == 6 && ui.form.project { ui.input = text.Copy(ui.form.verify) }
 }
 
 fn pickKey(&ui screen, key u64) void {
     if key == 27 { ui.mode = "wizard" return }
-    if key == upKey || key == 107 { ui.provider = previous(ui.provider, 9) }
-    if key == downKey || key == 106 { ui.provider = (ui.provider + 1) % 9 }
+    const count = pickerCount(ui.form)
+    if key == upKey || key == 107 { ui.provider = previous(ui.provider, count) }
+    if key == downKey || key == 106 { ui.provider = (ui.provider + 1) % count }
+    if key == 108 || key == homeButton { ui.provider = 0 }
+    if key == 104 && count > localChoices { ui.provider = localChoices }
+    if key == 105 && count > agentStart { ui.provider = agentStart }
+    if key == endButton { ui.provider = count - 1 }
     if key == 13 || key == 10 {
         ui.mode = "edit"
-        const parts = split.Fields(roleProgram(ui.form, ui.stepNo))
-        if len(parts) == 3 && adapterAt(ui.provider) == parts[0] {
-            ui.input = parts[1] + " " + parts[2]
+        const current = text.Trim(roleProgram(ui.form, ui.stepNo))
+        if const selected = text.Cut(current, " ") {
+            if selected.Before == adapterAt(ui.provider) { ui.input = text.Copy(selected.After) }
         }
     }
 }
@@ -244,11 +250,7 @@ fn commitField(&ui screen) bool {
                 storePrompt(&ui)
             }
         }
-        4: {
-            const n = parse.U64(value) else { return false }
-            if n < 3 || n > 1000 return false
-            ui.form.requests = text.Copy(value)
-        }
+        4: { return budgetCommit(&ui, value) }
         5: {
             if !workspacePath(ui.form.source, value) return false
             ui.form.workspace = text.Copy(value)
@@ -320,11 +322,12 @@ fn enterStep(&ui screen) void {
 fn wizardKey(&ui screen, key u64) void {
     if teamShortcut(&ui, key) return
     if key == 27 { ui.mode = "home" return }
-    if projectToggle(&ui, key) return
+    if budgetEntry(&ui, key) || projectToggle(&ui, key) return
     if key == 21 && (ui.stepNo == 2 || ui.stepNo == 7) {
         if ui.form.previous == "" { ui.notice = "Read only" return }
         ui.offset = 0
         ui.follow = false
+        if roleProgram(ui.form, ui.stepNo) != "" { ui.form.spendingDirty = true }
         if ui.stepNo == 2 { ui.form.advisor = "" } else { ui.form.arbitrator = "" }
         ui.notice = "Using the Engineering Lead"
         return
@@ -377,7 +380,9 @@ fn exitKey(mode String, key u64) bool {
 
 fn setRoute(&ui screen, value String) bool {
     const route = adapterAt(ui.provider) + " " + value
-    if !routeValid(route) return false
+    const parsed = draftEndpoint(route) else { return false }
+    discard parsed
+    if roleProgram(ui.form, ui.stepNo) != route { ui.form.spendingDirty = true }
     match ui.stepNo {
         0: { ui.form.lead = text.Copy(route) }
         1: { ui.form.coder = text.Copy(route) }

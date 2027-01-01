@@ -42,7 +42,7 @@ Expect a merged mission and the value `42`. Run `"$app" tui` to browse the evide
 
 ## Work on your own project
 
-On Linux, run `goshcoder wizard` in the checkout to [create a project workspace](docs/guide.md#create-a-workspace-from-a-checkout) from committed HEAD. The wizard needs two local models and a verification command. You can inspect the draft before saving.
+On Linux, run `goshcoder wizard` in the checkout to [create a project workspace](docs/guide.md#create-a-workspace-from-a-checkout) from committed HEAD. Choose a Lead, a different Coder and a verification command. The [provider picker](docs/guide.md#choose-a-connection) supports local servers, direct HTTPS services and pinned installed clients. Review model IDs and limits before saving.
 
 Follow the [first project mission](CONFIGURATION.md) to choose two models, pin files, check a baseline, authorize implementation and export a reviewed branch. **Planning already runs your check and sends project context to the Lead.** Inspect the policy before the first step.
 

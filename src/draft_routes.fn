@@ -1,0 +1,227 @@
+package gosh.coder
+import std.split
+import std.text
+
+// Existing policies remain read only if they contain more than simple
+// loopback routes. New projects can stage the complete policy together.
+const localChoices u64 = 9
+const agentStart u64 = 18
+
+fn selectClient(adapter String) bool {
+    installedAdapter(adapter) && (!boxedAdapter(adapter) || hostPlatform() == 2)
+}
+
+fn pickerCount(d draft) u64 {
+    if d.source == "" return localChoices
+    var count = agentStart
+    for adapter in ["@codex", "@claude", "@gemini-cli", "@copilot"] {
+        if selectClient(adapter) { count += 1 }
+    }
+    count
+}
+
+fn adapterAt(n u64) String {
+    const names = ["@ollama", "@openai-local", "@responses-local", "@anthropic-local",
+        "@google-local", "@vertex-local", "@bedrock-local", "@mistral-local", "@azure-local",
+        "@responses", "@chat", "@anthropic", "@gemini", "@mistral", "@openrouter",
+        "@azure", "@vertex", "@bedrock"]
+    if n < agentStart return text.Copy(names[usize.From(n)])
+    var index = agentStart
+    for adapter in ["@codex", "@claude", "@gemini-cli", "@copilot"] {
+        if !selectClient(adapter) continue
+        if n == index return text.Copy(adapter)
+        index += 1
+    }
+    ""
+}
+
+fn protocolLabel(n u64) String {
+    const names = ["Ollama", "OpenAI Chat", "OpenAI Responses", "Anthropic Messages",
+        "Google Gemini", "Google Vertex", "Amazon Bedrock", "Mistral", "Azure Responses",
+        "HTTPS OpenAI Responses", "HTTPS OpenAI Chat", "HTTPS Anthropic", "HTTPS Gemini",
+        "HTTPS Mistral", "HTTPS OpenRouter", "HTTPS Azure", "HTTPS Vertex", "HTTPS Bedrock"]
+    if n < agentStart return text.Copy(names[usize.From(n)])
+    const policy = clientPolicy(adapterAt(n))
+    const name = text.Cut(policy, "/") else { return "Installed client" }
+    "Client " + clientName(name.After)
+}
+
+fn providerHint(n u64) String {
+    const tag = adapterAt(n)
+    if tag == "@gemini-cli" return "MODEL /PATH SHA256 /HOME/.gemini"
+    if tag == "@copilot" return "MODEL /PATH SHA256 /HOME/.copilot|PORT"
+    if installedAdapter(tag) return tag + " / MODEL /PATH SHA256"
+    if !directAdapter(tag) return tag + " / MODEL PORT"
+    match tag {
+        "@azure": "MODEL RESOURCE DEPLOYMENT"
+        "@vertex": "MODEL REGION PROJECT"
+        "@bedrock": "MODEL REGION"
+        "@openrouter": "VENDOR/MODEL PROVIDER"
+        _: tag + " / MODEL"
+    }
+}
+
+fn pickerHelp(ui screen) String {
+    if ui.form.source == "" return "Loopback protocols only"
+    if ui.provider < localChoices return "l local   h HTTPS   i installed"
+    if adapterAt(ui.provider) == "@gemini-cli" return "Pin bundle/gemini.js and .gemini path."
+    if adapterAt(ui.provider) == "@copilot" return "Pin .copilot path or local server port."
+    if ui.provider >= agentStart return "Pin a trusted executable. No sign-in data."
+    const host = origin(adapterAt(ui.provider))
+    if host != "" return host + "   No keys"
+    "Public region or resource. No keys."
+}
+
+// Keep user input separate from the canonical role body and pins. Never
+// infer an endpoint from an unrecognized adapter or accept an arbitrary URL.
+struct routeDraft {
+    body String
+    pin String = ""
+    client String = ""
+    account String = ""
+}
+
+fn draftEndpoint(value String) Option<routeDraft> {
+    const parts = split.Fields(value)
+    if len(parts) < 2 return .None
+    const tag = text.Copy(parts[0])
+    const model = text.Copy(parts[1])
+    const route = tag + " " + model
+    if installedAdapter(tag) return installedDraft(parts, route)
+    if !directAdapter(tag) {
+        if !routeValid(value) return .None
+        return .Some(routeDraft { body = route + " " + parts[2] pin = route })
+    }
+    if tag == "@azure" || regional(tag) return cloudDraft(parts, route)
+    const base = origin(tag)
+    const host = text.Cut(base, "https://") else { return .None }
+    if tag == "@openrouter" {
+        if len(parts) != 3 || !validName(model) || !text.Contains(model, "/") ||
+            !validSegment(parts[2]) return .None
+        return .Some(routeDraft { body = route + " " + base pin = route + " " + parts[2] })
+    }
+    if len(parts) != 2 || !validSegment(model) return .None
+    .Some(routeDraft { body = route + " " + base pin = route + " " + host.After })
+}
+
+fn installedDraft(parts [String], route String) Option<routeDraft> {
+    const tag = text.Copy(parts[0])
+    const model = text.Copy(parts[1])
+    const scoped = boxedAdapter(tag)
+    if !selectClient(tag) || !validSegment(model) return .None
+    if scoped && (len(parts) != 5 || model == "auto") return .None
+    if !scoped && len(parts) != 4 return .None
+    if !text.StartsWith(parts[2], "/") || text.ByteLen(parts[3]) != 64 return .None
+    if tag == "@gemini-cli" && !text.EndsWith(parts[2], "/bundle/gemini.js") return .None
+    const profile = if scoped { text.Copy(parts[4]) } else { "" }
+    if scoped && !(tag == "@copilot" && copilotPort(profile) != "") {
+        const last = if tag == "@copilot" { "/.copilot" } else { "/.gemini" }
+        if !text.StartsWith(profile, "/") || !text.EndsWith(profile, last) return .None
+    }
+    for i in 0..text.ByteLen(parts[3]) {
+        const ch = text.ByteAt(parts[3], i) else { return .None }
+        if !(ch >= 48 && ch <= 57 || ch >= 97 && ch <= 102) return .None
+    }
+    return .Some(routeDraft { body = text.Copy(route) client = parts[2] + " " + parts[3]
+        account = text.Copy(profile) })
+}
+
+fn cloudDraft(parts [String], route String) Option<routeDraft> {
+    if len(parts) < 3 || len(parts) > 4 return .None
+    const name = text.Copy(parts[2])
+    if !cloudLabel(name) return .None
+    const host = match parts[0] {
+        "@azure": name + ".openai.azure.com"
+        "@vertex": name + "-aiplatform.googleapis.com"
+        "@bedrock": "bedrock-runtime." + name + ".amazonaws.com"
+        _: { return .None }
+    }
+    const suffix = if len(parts) == 4 { " " + parts[3] } else { "" }
+    const pin = route + " " + host + suffix
+    if !validPinShape(split.Fields("lead " + pin)) return .None
+    .Some(routeDraft { body = route + " https://" + host pin = pin })
+}
+
+fn draftLabel(d draft, slot u64) String {
+    const spec = roleProgram(d, slot)
+    if d.source == "" || spec == "" || routeValid(spec) return shownRole(spec)
+    const route = draftEndpoint(spec) else { return "Check route" }
+    if route.client != "" {
+        const profile = if route.account == "" { "" }
+        else if copilotPort(route.account) != "" { "\nLocal server port   " + route.account }
+        else { "\nClient profile   " + route.account }
+        return route.body + "\nExecutable and SHA-256   " + route.client + profile
+    }
+    const fields = split.Fields(spec)
+    const scope = if fields[0] == "@openrouter" { "   via " + fields[2] }
+    else if fields[0] == "@azure" { "   deployment " + fields[3] }
+    else if fields[0] == "@vertex" { "   project " + fields[3] }
+    else { "" }
+    route.body + scope
+}
+
+fn independentPins(d draft) bool {
+    const count u64 = 4
+    for i in 0..count {
+        const current = split.Fields(roleProgram(d, i))
+        if len(current) < 4 continue
+        for j in 0..i {
+            const other = split.Fields(roleProgram(d, j))
+            if len(other) < 4 || current[0] != other[0] continue
+            if installedAdapter(current[0]) && (current[2] != other[2] ||
+                current[3] != other[3] || len(current) != len(other) ||
+                len(current) == 5 && current[4] != other[4]) return false
+            if current[0] == "@azure" && current[2] == other[2] &&
+                text.Upper(current[3]) == text.Upper(other[3]) &&
+                current[1] != other[1] return false
+        }
+    }
+    true
+}
+
+// Hash each trusted executable only after explicit confirmation, before
+// creating a workspace. Never execute it or open any account files here.
+fn draftClientProblem(d draft) String {
+    const count u64 = 4
+    for i in 0..count {
+        const spec = roleProgram(d, i)
+        const parts = split.Fields(spec)
+        if len(parts) < 2 || !installedAdapter(parts[0]) continue
+        const route = draftEndpoint(spec) else { return "Invalid installed route." }
+        if verifyInstalledPin(route.client) == "" {
+            return "Check executable path and SHA-256 for " + roleTitle(i) + "."
+        }
+        if route.account == "" || copilotPort(route.account) != "" continue
+        if !clientProfilePath(parts[0], route.account) || route.account == d.source ||
+            text.StartsWith(route.account, d.source + "/") ||
+            text.StartsWith(d.source, route.account + "/") ||
+            text.StartsWith(d.workspace, route.account + "/") {
+            return "Check profile path outside project and workspace for " + roleTitle(i) + "."
+        }
+    }
+    ""
+}
+
+fn stageRoute(dir String, name String, value String) Option<String> {
+    if !text.StartsWith(text.Trim(value), "@") {
+        if !write(dir + "/" + name, value) return .None
+        return .Some("")
+    }
+    const route = draftEndpoint(value) else { return .None }
+    if !write(dir + "/" + name, route.body) return .None
+    if route.client == "" return .Some(name + " " + route.pin + "\n")
+    const tag = split.Fields(value)
+    const file = text.Cut(clientPolicy(tag[0]), "/") else { return .None }
+    const pin = dir + "/" + file.After
+    if exists(pin) {
+        if read(pin) != route.client return .None
+    } else if !write(pin, route.client) { return .None }
+    if route.account != "" {
+        const suffix = if copilotPort(route.account) != "" { "-local" } else { "-home" }
+        const path = pin + suffix
+        if exists(path) {
+            if read(path) != route.account return .None
+        } else if !write(path, route.account) { return .None }
+    }
+    .Some("")
+}

@@ -21,7 +21,7 @@ fn roleCount(d draft) String {
     if reviewRoles(d) != "" return "Check role assignments"
     for role in [text.Copy(d.lead), text.Copy(d.coder), text.Copy(d.advisor),
         text.Copy(d.arbitrator)] {
-        if role != "" && !routeValid(role) return "Operator configured routes"
+        if role != "" && !text.StartsWith(text.Trim(role), "@") return "Operator configured routes"
     }
     if reviewerSharesLead(d) && d.arbitrator == "" return "2 models   /   recommended"
     if reviewerSharesLead(d) return "3 models   /   separate Arbitrator"
@@ -64,8 +64,8 @@ fn teamShortcut(&ui screen, key u64) bool {
 }
 
 fn advancedText(d draft, step u64) String {
-    const reviewer = if d.advisor == "" { "Engineering Lead" } else { shownRole(d.advisor) }
-    const judge = if d.arbitrator == "" { "Engineering Lead" } else { shownRole(d.arbitrator) }
+    const reviewer = if d.advisor == "" { "Engineering Lead" } else { draftLabel(d, 2) }
+    const judge = if d.arbitrator == "" { "Engineering Lead" } else { draftLabel(d, 3) }
     const verdict = if reviewerSharesLead(d) {
         "The Lead reviews in a fresh context using the same model."
     } else { "A separate route reviews the change and verification evidence." }
@@ -81,8 +81,8 @@ fn advancedText(d draft, step u64) String {
     fieldLabel("Reviewer", reviewer) + "\n" + fieldLabel("Arbitrator", judge) +
         "\n" + fieldLabel("Disagreements", conflictRule(d)) +
         "\n\n" + subject + "\n" + roleHelp(step) + advice + caution + "\n\nROLES\n" +
-        fieldLabel("Engineering Lead", shownRole(d.lead)) + "\n" +
-        fieldLabel("Coder", shownRole(d.coder)) + "\n\n" + verdict + "\n" + opinion +
+        fieldLabel("Engineering Lead", draftLabel(d, 0)) + "\n" +
+        fieldLabel("Coder", draftLabel(d, 1)) + "\n\n" + verdict + "\n" + opinion +
         "\nThe Coder cannot review its own work. Decisions never bypass verification." +
         "\n\nEnter edits the selected role. Ctrl+U returns it to the Lead." +
         "\nReview all changes in step 9 before saving."

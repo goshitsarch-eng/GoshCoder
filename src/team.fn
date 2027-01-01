@@ -9,43 +9,49 @@ fn fieldLabel(label String, value String) String {
 fn roleLines(ui screen) String {
     const value = roleProgram(ui.form, ui.stepNo)
     const optional = ui.stepNo == 2 || ui.stepNo == 7
-    const spec = if optional && value == "" { "Use Engineering Lead" } else { shownRole(value) }
+    const spec = if optional && value == "" { "Use Engineering Lead" }
+    else if ui.form.source != "" && value == "" { "Choose a model" }
+    else { draftLabel(ui.form, ui.stepNo) }
     const reset = if optional { "\nCtrl+U restores the two-model default." }
     else if ui.stepNo == 1 && ui.form.source != "" {
-        "\nCtrl+G toggles strict JSON for compatible OpenAI Chat servers.\n" +
+        "\nCtrl+G toggles strict JSON for local Chat or Codex.\n" +
             outputPolicy(ui.form)
     } else { "" }
     const role = if optional && value == "" { "lead" } else { roleTitle(ui.stepNo) }
+    const parts = split.Fields(value)
     const program = if routeValid(value) { "Loopback model" }
-    else if value == "" { "Local default" } else if text.StartsWith(value, "@codex ") ||
-        text.StartsWith(value, "@claude ") {
-        "Installed agent"
-    } else if text.StartsWith(value, "@") && text.Contains(value, "https://") {
-        "HTTPS provider"
-    } else { "Local policy" }
+    else if value == "" { "Local default" }
+    else if len(parts) > 0 && installedAdapter(parts[0]) { "Installed agent" }
+    else if len(parts) > 0 && directAdapter(parts[0]) { "HTTPS provider" }
+    else { "Local policy" }
+    const hint = if ui.form.source == "" {
+        "Enter selects a local provider, model and port.\nOnly use trusted unmetered endpoints."
+    } else {
+        "Enter selects a provider. Choose a trusted, unmetered local server, " +
+            "a direct HTTPS service or a trusted installed client. Never enter credentials."
+    }
     const usage = if optional && value == "" { "Shared with Lead" } else { text.Copy(program) }
     fieldLabel("Model", spec) + "\n" + fieldLabel("Execution", usage) +
         "\n" + fieldLabel("Policy", "policy/" + role) + "\n\nRESPONSIBILITY\n" +
-        roleHelp(ui.stepNo) + reset + "\n\n" +
-        "Enter selects a local provider, model and port.\nOnly use trusted unmetered endpoints."
+        roleHelp(ui.stepNo) + reset + "\n\n" + hint
 }
 
 fn summaryLines(d draft) String {
     const problem = reviewDraft(d)
     const validation = if problem == "" { "Ready for workspace checks" } else { text.Copy(problem) }
-    const review = if d.advisor == "" { "Engineering Lead" } else { shownRole(d.advisor) }
-    const decision = if d.arbitrator == "" { "Engineering Lead" } else { shownRole(d.arbitrator) }
+    const review = if d.advisor == "" { "Engineering Lead" } else { draftLabel(d, 2) }
+    const decision = if d.arbitrator == "" { "Engineering Lead" } else { draftLabel(d, 3) }
     const footer = if d.source != "" {
         "Save imports committed HEAD and pins model IDs. No requests or authorization."
     } else { "Save changes to policy/ only.\nExisting settings get a private backup." }
     fieldLabel("Team", roleCount(d)) + "\n" +
-        fieldLabel("Engineering Lead", shownRole(d.lead)) + "\n" +
-        fieldLabel("Coder", shownRole(d.coder)) + "\n" +
+        fieldLabel("Engineering Lead", draftLabel(d, 0)) + "\n" +
+        fieldLabel("Coder", draftLabel(d, 1)) + "\n" +
         fieldLabel("Reviewer", review) + "\n" +
         fieldLabel("Arbitrator", decision) + "\n\n" +
         scopeLines(d) + "\n" + fieldLabel("Objective", d.objective) + "\n" +
         fieldLabel("Request cap", d.requests) + "\n" +
-        destinationLines(d) + projectOptions(d) + "\n" +
+        destinationLines(d) + projectOptions(d) + budgetSummary(d) + "\n" +
         fieldLabel("Verification", verifyName(d)) + "\n\nVALIDATION\n" +
         validation + "\n\n" + footer
 }
@@ -71,7 +77,7 @@ fn wizardLines(ui screen, d draft) String {
                 "Authorize the plan separately." }
         4: fieldLabel("Request cap", d.requests) +
             "\n\nLIMITS\n3 to 1000 calls including retries.\nReservations survive interruptions." +
-            draftLimits(d) + "\n\nUse policy/finance for financial caps."
+            budgetText(d) + draftLimits(d)
         5: if d.project {
             if d.source == "" { destinationLines(d) + "\n\nSource fixed at import." }
             else {
@@ -106,10 +112,12 @@ fn stepRail(ui screen, c String, i u64) String {
 
 fn editHint(ui screen) String {
     match ui.stepNo {
-        0 | 1 | 2 | 7: adapterAt(ui.provider) + " / MODEL PORT"
+        0 | 1 | 2 | 7: providerHint(ui.provider)
         3: if ui.form.project { "Paths / e.g. src/a.py test_a.py -old.py" }
         else { "Repository file / e.g. src/main.fn" }
-        4: "Request cap / 3 to 1000"
+        4: if ui.field == 1 { limitHint(ui.form) + " / micro-USD" }
+        else if ui.field == 2 { "HTTPS / BYTES OUTPUT" }
+        else { "Request cap / 3 to 1000" }
         5: "New absolute path outside checkout"
         _: if ui.form.project { "Bash check / e.g. python3 check.py" }
         else { "Expected text / no single quotes" }
@@ -126,18 +134,21 @@ fn wizardHint(ui screen) String {
     if ui.form.previous == "" return "Read only  /  j/k scroll  Esc back"
     if ui.stepNo == 8 return "Enter review  j/k scroll  Esc back"
     if ui.stepNo == 3 return "Up/down field  Enter edit  j/k scroll"
+    if ui.stepNo == 4 && ui.form.source != "" {
+        return "Enter calls  Ctrl+B cost  Ctrl+L HTTPS  Ctrl+P profile  j/k scroll"
+    }
     if ui.width < 82 return "Enter  Tab next  j/k scroll  Esc back"
     "Enter edit   Tab next   Shift+Tab back   1-9 jump   j/k scroll   Esc back"
 }
 
 fn wizardRow(ui screen, c String, i u64, value String, width u64) String {
     if ui.mode == "picker" {
-        if i >= 9 return paint(c, baseBg) + cell("", width)
+        if i >= pickerCount(ui.form) return paint(c, baseBg) + cell("", width)
         const bg = if i == ui.provider { focusBg } else { baseBg }
         const marker = if i == ui.provider { " > " } else { "   " }
         const fg = if i == ui.provider { aqua } else { light }
-        return paint(c, bg) + paint(c, fg) + cell(marker + protocolLabel(i), 24) +
-            paint(c, faint) + cell(adapterAt(i), width - 24)
+        return paint(c, bg) + paint(c, fg) + cell(marker + protocolLabel(i), 26) +
+            paint(c, faint) + cell(adapterAt(i), width - 26)
     }
     const selected = ui.stepNo != 8 && i == ui.field
     const header = value != "" && text.Upper(value) == value
@@ -193,7 +204,7 @@ fn wizardPanel(&ui screen, c String, width u64) String {
     frame += bar(c, width - left, heading)
     frame += wizardBody(&ui, c, left, width)
     const hint = if ui.mode == "edit" { editHint(ui) }
-    else if ui.mode == "picker" { "Loopback protocols only" }
+    else if ui.mode == "picker" { pickerHelp(ui) }
     else if ui.mode == "confirm" && ui.form.source != "" { "Import HEAD? No authorization." }
     else if ui.mode == "confirm" { "Save policy only? No authorization." }
     else if ui.stepNo == 8 { reviewDraft(ui.form) }
@@ -214,12 +225,6 @@ fn roleHelp(n u64) String {
         2: "Override the Lead for review only. Defaults to the Lead."
         _: "Resolve disputes independently. Decisions still require fresh verification."
     }
-}
-
-fn protocolLabel(n u64) String {
-    const names = ["Ollama", "OpenAI Chat", "OpenAI Responses", "Anthropic Messages",
-        "Google Gemini", "Google Vertex", "Amazon Bedrock", "Mistral", "Azure Responses"]
-    text.Copy(names[usize.From(n)])
 }
 
 fn scopeLines(d draft) String {

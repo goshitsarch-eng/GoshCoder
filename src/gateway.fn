@@ -77,7 +77,11 @@ fn paidRoute(role String, parts [String]) bool {
 }
 
 fn validTokens() bool {
-    const terms = split.Fields(read("policy/tokens"))
+    validHttpCap(read("policy/tokens"))
+}
+
+fn validHttpCap(value String) bool {
+    const terms = split.Fields(value)
     if len(terms) != 2 return false
     const bytes = parse.U64(terms[0]) else { return false }
     const output = parse.U64(terms[1]) else { return false }

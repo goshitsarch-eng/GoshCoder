@@ -69,11 +69,15 @@ fn newProject(d draft) String {
     if git(["rev-parse", "--show-toplevel"]) != d.source || sourceRef(d.source, "HEAD") != d.base {
         return "Checkout changed. Reopen the wizard."
     }
+    const clientIssue = draftClientProblem(d)
+    if clientIssue != "" return clientIssue
+    const lead = draftEndpoint(d.lead) else { return "Invalid Lead." }
+    const coder = draftEndpoint(d.coder) else { return "Invalid Coder." }
     var args = array.New<String>()
     // The leading blank forces literal text through objectiveArg even when
     // the operator's first character is @ or the entire objective is "-".
     for field in ["mission", text.Copy(d.workspace), "HEAD", " " + d.objective,
-        text.Copy(d.verify), text.Copy(d.lead), text.Copy(d.coder)] {
+        text.Copy(d.verify), text.Copy(lead.body), text.Copy(coder.body)] {
         args.Push(text.Copy(field))
     }
     for name in split.Lines(text.Trim(d.paths)) { args.Push(text.Copy(name)) }
@@ -89,7 +93,7 @@ fn stageOptions(dir String, d draft) bool {
     if d.profile != "" && !write(dir + "/profile", d.profile + "\n") return false
     if d.grouped && !write(dir + "/single-task", "") return false
     if d.strictOutput && !write(dir + "/structured", "") return false
-    true
+    saveLimits(dir, d)
 }
 
 fn projectToggle(&ui screen, key u64) bool {
@@ -105,8 +109,9 @@ fn projectToggle(&ui screen, key u64) bool {
         return true
     }
     if ui.stepNo != 1 || key != 7 return false
-    if !ui.form.strictOutput && !text.StartsWith(ui.form.coder, "@openai-local ") {
-        ui.notice = "Choose OpenAI Chat first."
+    if !ui.form.strictOutput && !text.StartsWith(ui.form.coder, "@openai-local ") &&
+        !text.StartsWith(ui.form.coder, "@codex ") {
+        ui.notice = "Choose local Chat or Codex first."
         return true
     }
     ui.form.strictOutput = !ui.form.strictOutput

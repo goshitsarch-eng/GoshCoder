@@ -6,7 +6,7 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | --- | --- |
 | `help`, `version`, `doctor` | Show commands, build identity or local prerequisites. Doctor does not authenticate clients. |
 | `mission WORKSPACE REF OBJECTIVE CHECK LEAD CODER PATH...` | Create a private bare snapshot and policy. See [project setup](../CONFIGURATION.md). |
-| `team`, `providers`, `models` | Show the configured routes and role reuse. |
+| `team [--json]`, `providers [--json]`, `models [--json]` | Show configured routes and role reuse. |
 | `catalog DATA_DIRECTORY PROVIDER MODEL` | Look up bundled metadata. Availability depends on the service. |
 | `wizard`, `tui` | Create a private project from committed HEAD, edit simple settings or open the dashboard. |
 | `discover [--json]`, `discover search TEXT [PATH]`, `discover show PATH` | Inspect project files without calling a model. |
@@ -36,6 +36,12 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `reconcile WORKSPACE` | [Prepare an updated draft](../CONFIGURATION.md#when-the-source-advances) after the original branch moves. Requires a new absolute directory. |
 | `recover`, `archive` | Reconcile one unpublished event or archive a terminal record. |
 | `import PATH PROFILE [TOKEN]` | Preview or confirm import of a profile's maxCalls only, before setup. |
+
+## Inspect configured routes
+
+`goshcoder team --json` reads the workspace policy. The `providers` and `models` commands are aliases. The result includes `mission` (null before setup), the optional `capMicrousd` and a `roles` object keyed by policy role. For the default two-model team, both `advisor` and `arbitrator` use the `lead` connection.
+
+Each entry includes the adapter, physical connection, configured route, header environment variable name, financial allocation, reservation per call and cumulative cap. Missing fields such as charges on an unpriced connection use null. Shell programs, executable paths and header contents are excluded. Use `usage --json` to inspect the actual endpoint after a retry. The command refuses invalid policy, corrupt journals and active missions whose configuration has changed.
 
 ## Monitor an unattended run
 

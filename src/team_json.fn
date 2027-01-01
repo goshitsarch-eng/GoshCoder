@@ -1,0 +1,42 @@
+package gosh.coder
+import std.split
+import std.text
+
+// Use the same role mapping, charges and route metadata as the controller
+// and usage report. Do not expose programs, pin paths or account locations.
+fn roleJson(role String) String {
+    const group = billingGroup(role)
+    const tag = if transportKnown(group) || installedAdapter(group) ||
+        group == "@native" || group == "sandbox" { quote(group) } else { "null" }
+    const key = allocation(role)
+    const route = usageRoute(role, 0)
+    const parts = split.Fields(roleSettings(role))
+    const variable = if len(parts) == 3 && directAdapter(group) {
+        headerVariable(role, group, parts[2], vertexProject(role))
+    } else { "" }
+    quote(role) + ":{\"adapter\":" + tag + ",\"connection\":" + quote(physicalRole(role)) +
+        ",\"route\":" + route + ",\"headerVariable\":" + optionalName(variable) +
+        ",\"allocation\":" + quote(key) + ",\"perCallMicrousd\":" + countJson(term(key, 1)) +
+        ",\"capMicrousd\":" + countJson(term(key, 2)) + "}"
+}
+
+fn teamJson() i32 {
+    const policy = fingerprint()
+    if policy == "" || !distinctRoles() return 1
+    var mission = "null"
+    if exists("mission") {
+        const s = replay(false) else { return 4 }
+        if s.policy != policy return 6
+        mission = quote(s.id)
+    }
+    var roles = ""
+    for role in ["lead", "coder", "advisor", "arbitrator", "specialist"] {
+        if role == "specialist" && !paired() continue
+        if roles != "" { roles += "," }
+        roles += roleJson(role)
+    }
+    const cap = countJson(term("mission", 1))
+    if fingerprint() != policy return 6
+    print("{\"mission\":" + mission + ",\"capMicrousd\":" + cap + ",\"roles\":{" + roles + "}}")
+    0
+}
