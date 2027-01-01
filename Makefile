@@ -14,6 +14,7 @@ test: build
 	python3 tests/integration.py
 	python3 tests/projects.py
 	python3 tests/transfer.py
+	python3 tests/repair.py
 	python3 tests/apple.py
 	python3 tests/decisions.py
 	python3 tests/standby.py

@@ -239,6 +239,14 @@ a Codex CLI supporting `exec --output-schema`. Every scoped path becomes a
 required field. Only paths authorized for removal can have null values.
 The controller still validates the response before applying changes.
 
+With two existing, non-removable paths on `@openai-local`, the first failed
+check can trigger a one-file retry. This happens if both files received the
+same multiline text and its first nonblank line of at least eight bytes
+matches only one original. The controller asks for the other file, rejects
+extra fields and runs the checks on the combined result. The retained file
+has no independent approval. If the match is ambiguous, the full schema
+remains in effect. Retries consume the ordinary request budget.
+
 ### Claude Code
 
 Use the official, unmodified executable with `--restricted` support

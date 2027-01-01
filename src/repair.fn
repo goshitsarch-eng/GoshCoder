@@ -1,0 +1,45 @@
+package gosh.coder
+import std.split
+import std.text
+
+// On the first failed check, detect a two-file answer that accidentally
+// overwrote one distinct module with a copy of the other. Only narrow the
+// next local schema when the opening line identifies a unique source.
+fn repairPath(s state) String {
+    if s.phase != "revision" || s.failures != 1 || s.testedAt + 1 != s.seq return ""
+    if !exists("policy/structured") || s.tree == "" return ""
+    const route = split.Fields(roleSettings("coder"))
+    if len(route) != 3 || route[0] != "@openai-local" return ""
+    const rows = split.Lines(fileList())
+    if len(rows) != 2 || text.StartsWith(rows[0], "-") || text.StartsWith(rows[1], "-") return ""
+    const first = original(s.tree, rows[0]) else { return "" }
+    const second = original(s.tree, rows[1]) else { return "" }
+    if first != second return ""
+    const header = text.Cut(text.Trim(first), "\n") else { return "" }
+    if text.ByteLen(header.Before) < 8 return ""
+    const a = original(s.anchor, rows[0]) else { return "" }
+    const b = original(s.anchor, rows[1]) else { return "" }
+    const left = text.StartsWith(text.Trim(a) + "\n", header.Before + "\n")
+    const right = text.StartsWith(text.Trim(b) + "\n", header.Before + "\n")
+    if left == right return ""
+    if left { text.Copy(rows[1]) } else { text.Copy(rows[0]) }
+}
+
+fn repairPrompt(s state, path String, refs String, job String) String {
+    const originalText = original(s.anchor, path) else { return "" }
+    const reason = read("mission/feedback")
+    const lines = split.Lines(reason)
+    var diagnostic = ""
+    for row in lines {
+        if text.Contains(row, path) || text.Contains(row, "Error:") {
+            if text.ByteLen(diagnostic) + text.ByteLen(row) <= 1024 { diagnostic += row + "\n" }
+        }
+    }
+    "Original objective\n" + goalText(s) + "\nAssignment\n" + job + refs +
+        "\nLatest failure\n" + diagnostic +
+        "\nBoth files received identical text. The other file is retained for verification." +
+        "\nRepair ONLY " + quote(path) + ". Start from the original below. " +
+        "Preserve its declarations. Return a JSON object with this one path and full file text." +
+        "\nORIGINAL " + quote(path) + "\n" + originalText +
+        "\nWrite only " + quote(path) + " now."
+}

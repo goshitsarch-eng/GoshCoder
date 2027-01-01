@@ -16,6 +16,10 @@ fn confinement() String {
 }
 
 fn dispatch(role String, input String, seq u64) outcome {
+    dispatchScoped(role, input, seq, "")
+}
+
+fn dispatchScoped(role String, input String, seq u64, focus String) outcome {
     const root = process.WorkingDirectory() else { return failed() }
     const path = f"${root}/mission/input-${seq}"
     if !write(path, input) return failed()
@@ -29,7 +33,7 @@ fn dispatch(role String, input String, seq u64) outcome {
     } else if len(route) > 0 && installedAdapter(route[0]) {
         installedCall(role, input, program, seq)
     } else if text.StartsWith(text.Trim(program), "@") {
-        modelCall(role, program, input, seq)
+        modelCall(role, program, input, seq, focus)
     } else { isolatedShell(path, program, seq) }
     if !write(f"mission/output-${seq}", result.body) return failed()
     result

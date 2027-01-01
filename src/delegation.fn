@@ -114,9 +114,12 @@ fn delegateTask(s state, refs String) bool {
     const goal = if exists("policy/structured") {
         "\nImplement now: " + goalText(s)
     } else { "" }
-    if !reserve(s, "coding") return false
+    const focus = repairPath(s)
+    const prompt = if focus == "" { context + previous + goal }
+    else { repairPrompt(s, focus, refs, job) }
+    if prompt == "" || !reserve(s, "coding") return false
     const pending = replay(false) else { return false }
-    const result = dispatch("coder", context + previous + goal, s.seq + 1)
+    const result = dispatchScoped("coder", prompt, s.seq + 1, focus)
     if result.code != 0 || result.body == "" {
         if !write("mission/feedback", "Coder unavailable. Retry the same task.") return false
         return retryRole("coding", "revision", result.code)
@@ -128,7 +131,7 @@ fn delegateTask(s state, refs String) bool {
     if text.StartsWith(result.body, "OBJECT ") {
         return correction(pending, result.body, "coder-objection")
     }
-    const tree = proposalTree(s, result.body)
+    const tree = scopedTree(s, result.body, focus)
     if tree == "" {
         return correction(pending, "Invalid, empty or out-of-scope proposal. " +
             projectInstruction(), "invalid-proposal")

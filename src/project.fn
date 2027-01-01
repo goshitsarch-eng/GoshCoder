@@ -90,15 +90,23 @@ fn applyFile(path String, $value json.Value) bool {
 
 // Always reconstruct from the last verified checkpoint, never a leftover index.
 fn proposalTree(s state, response String) String {
+    scopedTree(s, response, "")
+}
+
+fn scopedTree(s state, response String, focus String) String {
     const value = json.Parse(response) else { return "" }
     var fields = match value {
         Object(entries): entries
         _: { return "" }
     }
     if fields.Len() == 0 || fields.Len() > 128 return ""
-    if !checkedGit(["read-tree", text.Copy(s.anchor)]) return ""
+    // A narrow repair reuses only the preceding journaled tree. The
+    // combined candidate still needs all verification and fresh review.
+    const parent = if focus == "" { text.Copy(s.anchor) } else { text.Copy(s.tree) }
+    if !checkedGit(["read-tree", parent]) return ""
     while fields.Len() > 0 {
         const key = fields.FirstKey() else { return "" }
+        if focus != "" && key != focus return ""
         const file = fields.Take(key) else { return "" }
         if !applyFile(key, $file) return ""
     }
@@ -226,18 +234,21 @@ fn gatePlan() String {
 
 // For compatible local servers, constrain generation as well as validating
 // every response. The controller enforces the same scope without this hint.
-fn structuredRequest(role String, adapter String, raw String) String {
+fn structuredRequest(role String, adapter String, raw String, focus String) String {
     if role != "coder" || adapter != "@openai-local" || !projectMode() return text.Copy(raw)
     if !exists("policy/structured") return text.Copy(raw)
     const prefix = text.Slice(raw, 0, text.ByteLen(raw) - 1) else { return "" }
     prefix + ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{" +
-        "\"name\":\"proposal\",\"strict\":true,\"schema\":" + proposalSchema() + "}}}"
+        "\"name\":\"proposal\",\"strict\":true,\"schema\":" + schemaFor(focus) + "}}}"
 }
 
-fn proposalSchema() String {
+fn proposalSchema() String { schemaFor("") }
+
+fn schemaFor(focus String) String {
     var props = ""
     var required = ""
     for row in split.Lines(fileList()) {
+        if focus != "" && fileKey(row) != focus continue
         const key = quote(fileKey(row))
         const kind = if text.StartsWith(row, "-") { "[\"string\",\"null\"]" } else { "\"string\"" }
         if props != "" { props += "," required += "," }

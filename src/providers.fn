@@ -105,7 +105,7 @@ fn loopbackCall(role String, parts [String], path String, seq u64, streaming boo
     httpOutcome(result)
 }
 
-fn modelCall(role String, config String, input String, seq u64) outcome {
+fn modelCall(role String, config String, input String, seq u64, focus String) outcome {
     const parts = split.Fields(config)
     if len(parts) != 3 || instruction(role) == "" return failed()
     if !pinned(role, parts[0], parts[1]) return failed()
@@ -115,7 +115,7 @@ fn modelCall(role String, config String, input String, seq u64) outcome {
     const raw = wireBody(wire, parts[1], instruction(role), input)
     const body = if streaming { streamRequest(raw) } else { text.Copy(raw) }
     const request = if remote { remoteRequest(role, parts[0], body) } else {
-        structuredRequest(role, parts[0], body)
+        structuredRequest(role, parts[0], body, focus)
     }
     const path = f"mission/request-${seq}"
     if request == "" || !write(path, request) return failed()
