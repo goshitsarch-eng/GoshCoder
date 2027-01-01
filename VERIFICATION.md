@@ -19,7 +19,7 @@ Use a native Debian 13 x86-64 host with [the pinned SDK and prerequisites](INSTA
 | `make windows-package` | Build a static Windows x64 executable and a portable ZIP with MinGW-w64 |
 | `python tests/windows.py --app PATH` | Exercise a Windows package, the writer lock, content checks, evidence, correction and export |
 
-For native CMake workers, run `cmake -S . -B build/worker`, `cmake --build build/worker` and `ctest --test-dir build/worker --output-on-failure`. The worker adapter uses the same Makefile. Start from a clean build directory.
+For native CMake workers, run `cmake -S . -B build/worker`, `cmake --build build/worker` and `ctest --test-dir build/worker --output-on-failure`. The worker adapter uses the same Makefile. Start from a clean build directory. The Linux and Apple worker refreshes its private staged inputs before each build so deleted sources cannot survive a rebuild.
 
 ## Interpret the results
 
@@ -43,6 +43,6 @@ The first implementation turn must return one `OBJECT` line. An early edit is di
 
 Use `history`, `transcript EVENT` and `report --jsonl` to inspect the sequence. The controller validates the envelope, scope and evidence. Only verification and review can assess a model's technical judgment. Keep acceptance checks outside the writable scope whenever possible.
 
-For the additional Windows shell test and Linux compatibility test see [Windows x86-64](INSTALL.md#windows-x86-64). The Windows CMake path requires the pinned SDK, Python 3.10 or newer, MinGW-w64 and Git. It builds the archive under the worker build directory and runs the local Windows mission and identity checks. Use `tests/windows.py --wsl` separately on a host provisioned with Debian on WSL 2.
+For the additional Windows shell test and Linux compatibility test see [Windows x86-64](INSTALL.md#windows-x86-64). The Windows CMake path requires the pinned SDK, Python 3.10 or newer, MinGW-w64 and Git. It builds the archive under the worker build directory, checks its SHA-256 sidecar and exact inventory against the checkout, then runs the local Windows mission from a newly extracted copy. The executable must match the build. On Linux with Wine configured as in INSTALL.md, `make windows-test WINDOWS_TEST_ARGS="--wine /path/to/wine64 --drive /path/to/drive_c"` runs the same package check. Use `tests/windows.py --wsl` separately on a host provisioned with Debian on WSL 2.
 
 The ordinary Linux suite includes the content verification cases, temporary arbitration outage, interruption recovery and scripted installed-client fixtures. To qualify real Gemini and Copilot versions against offline responses use `python3 tests/vendor_contract.py --help`. Inspect the scope and exact versions in [the provider manual](PROVIDERS.md) first. This separate test does not measure model quality or subscription access.

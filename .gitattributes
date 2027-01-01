@@ -1,6 +1,3 @@
-# Auto detect text files and perform LF normalization
-* text=auto
-# Keep executable test programs and shell/Python scripts LF so shebangs execute cleanly across Linux, macOS, and WSL
-*.fn text eol=lf
-*.sh text eol=lf
-*.py text eol=lf
+# Preserve SDK pins, test inputs and package bytes on core.autocrlf checkouts.
+* text=auto eol=lf
+*.png binary

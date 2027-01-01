@@ -85,8 +85,9 @@ deb-package: build
 windows:
 	python3 tools/windows_build.py
 
-windows-test: windows
-	python3 tests/windows.py --app build/windows/goshcoder.exe $(WINDOWS_TEST_ARGS)
+windows-test: windows-package
+	python3 tests/windows.py --app build/windows/goshcoder.exe \
+		--archive build/packages/goshcoder-$(shell cat VERSION)-dev-windows-amd64.zip $(WINDOWS_TEST_ARGS)
 
 windows-package:
 	python3 tools/windows_build.py --package

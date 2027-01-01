@@ -1,6 +1,8 @@
 # GoshCI's native CLI adapter invokes CMake and CTest on the build host.
 # Keep compilation, type checks and behavior tests in the Foundation Makefile.
 cmake_minimum_required(VERSION 3.22)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+  VERSION foundation.package foundation.lock)
 file(STRINGS VERSION version LIMIT_COUNT 1)
 project(GoshCoder VERSION "${version}" LANGUAGES NONE)
 file(STRINGS foundation.package declared REGEX "^version ")
@@ -25,8 +27,10 @@ if(WIN32 AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
   enable_testing()
   add_test(NAME foundation_version COMMAND "${app}" --version)
   set_tests_properties(foundation_version PROPERTIES PASS_REGULAR_EXPRESSION "GoshCoder ${version}-dev")
+  set(archive "${CMAKE_CURRENT_BINARY_DIR}/packages/goshcoder-${version}-dev-windows-amd64.zip")
   add_test(NAME foundation_windows
-    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/windows.py" --app "${app}")
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/windows.py"
+            --app "${app}" --archive "${archive}")
   add_test(NAME foundation_identity COMMAND "${CMAKE_COMMAND}" -E compare_files
            "${app}" "${CMAKE_CURRENT_BINARY_DIR}/goshcoder.exe")
   return()
@@ -50,12 +54,17 @@ if(NOT sdk STREQUAL expected)
 endif()
 
 # Use a clean worker build directory. Keep the installed SDK and source tree unchanged.
-set(stage "${CMAKE_CURRENT_BINARY_DIR}/native")
-file(MAKE_DIRECTORY "${stage}")
+# Recreate only our private generated inputs on each build. A directory
+# overlay alone keeps deleted or renamed sources in incremental builds.
+set(stage "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/goshcoder-stage")
+set(worker_lock "${CMAKE_CURRENT_BINARY_DIR}/CMakeFiles/goshcoder.lock")
 file(READ foundation.lock lock)
 string(REPLACE "target linux" "target ${platform}" lock "${lock}")
-file(WRITE "${stage}/foundation.lock" "${lock}")
+file(WRITE "${worker_lock}" "${lock}")
 add_custom_target(foundation_cli ALL
+  COMMAND "${CMAKE_COMMAND}" -E rm -rf "${stage}"
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${stage}"
+  COMMAND "${CMAKE_COMMAND}" -E copy "${worker_lock}" "${stage}/foundation.lock"
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
           VERSION Makefile foundation.package native.c LICENSE NOTICE FOUNDATION-LICENSE
           INSTALL.md SECURITY-REVIEW.md CONFIGURATION.md PROVIDERS.md

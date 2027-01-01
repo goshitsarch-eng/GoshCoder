@@ -1,12 +1,43 @@
 """Exercise an actual PE executable, with Git for Windows and local HTTP fixtures."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import platform
 import subprocess as sp
 import tempfile
 import threading
+import sys
+import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
+from dev_archive import FILES, ROOT
+
+
+def installed_executable(archive, app, dest):
+    """Check exact payload and sidecar before running the installed copy."""
+    release = 'goshcoder-' + (ROOT/'VERSION').read_text().strip() + '-dev-windows-amd64'
+    if archive.name != release+'.zip':
+        raise ValueError('Unexpected archive version or target')
+    digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+    if archive.with_suffix('.zip.sha256').read_bytes() != (digest+'  '+archive.name+'\n').encode():
+        raise ValueError('Windows archive checksum mismatch')
+    expected = {release+'/'+('goshcoder.exe' if f=='goshcoder' else f):
+                app if f=='goshcoder' else ROOT/f for f in FILES}
+    with zipfile.ZipFile(archive) as z:
+        if z.namelist()!=list(expected):
+            raise ValueError('Unexpected Windows archive manifest')
+        for name, source in expected.items():
+            if z.read(name)!=source.read_bytes():
+                raise ValueError('Windows archive content mismatch for '+name)
+        z.extractall(dest)
+    exe = dest/release/'goshcoder.exe'
+    if exe.read_bytes()!=app.read_bytes():
+        raise ValueError('Extracted executable differs from build')
+    print('PASS Windows ZIP checksum, manifest and installed files', digest, flush=True)
+    return exe
 
 
 class LocalModel(BaseHTTPRequestHandler):
@@ -127,16 +158,21 @@ def exercise(options, server, root):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--app', type=Path, default=Path('goshcoder.exe'))
+    parser.add_argument('--archive', type=Path, help='Check the package and run its installed executable.')
     parser.add_argument('--wine', type=Path)
     parser.add_argument('--drive', type=Path)
     parser.add_argument('--wsl', action='store_true')
     args = parser.parse_args()
+    if not __debug__:
+        parser.error('Run with Python assertions enabled.')
     if args.wine and (not args.drive or args.wsl):
         parser.error('Emulation requires --drive and cannot exercise WSL.')
     if not args.wine and platform.system() != 'Windows':
         parser.error('Use a Windows host or specify Wine.')
     with HTTPServer(('127.0.0.1',0), LocalModel) as service, tempfile.TemporaryDirectory(
             dir=args.drive.resolve() if args.drive else None) as temp:
+        if args.archive:
+            args.app = installed_executable(args.archive, args.app, Path(temp)/'installed client')
         service.calls = []
         threading.Thread(target=service.serve_forever, daemon=True).start()
         try:
