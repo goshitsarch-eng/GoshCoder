@@ -2,7 +2,7 @@
 # Keep compilation, type checks and behavior tests in the Foundation Makefile.
 cmake_minimum_required(VERSION 3.22)
 file(STRINGS VERSION version LIMIT_COUNT 1)
-project(GoshCoderFoundation VERSION "${version}" LANGUAGES NONE)
+project(GoshCoder VERSION "${version}" LANGUAGES NONE)
 file(STRINGS foundation.package declared REGEX "^version ")
 if(NOT declared STREQUAL "version ${PROJECT_VERSION}")
   message(FATAL_ERROR "VERSION and foundation.package disagree")
@@ -10,8 +10,8 @@ endif()
 if(CMAKE_SOURCE_DIR STREQUAL CMAKE_BINARY_DIR OR CMAKE_CROSSCOMPILING)
   message(FATAL_ERROR "Configure a separate native build directory")
 endif()
-if(NOT CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64)$")
-  message(FATAL_ERROR "A native ARM64 host is required")
+if(NOT CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|x86_64|AMD64)$")
+  message(FATAL_ERROR "A native ARM64 or x86-64 host is required")
 endif()
 if(APPLE)
   set(platform macos)
@@ -25,19 +25,21 @@ find_program(foundation_compiler NAMES foundationc REQUIRED)
 execute_process(COMMAND "${foundation_compiler}" --version
                 OUTPUT_VARIABLE sdk OUTPUT_STRIP_TRAILING_WHITESPACE
                 COMMAND_ERROR_IS_FATAL ANY)
-if(NOT sdk STREQUAL "foundationc 1.7.10")
-  message(FATAL_ERROR "The verified worker SDK is Foundation 1.7.10")
+file(STRINGS foundation.package pinned REGEX "^sdk ")
+string(REPLACE "sdk " "foundationc " expected "${pinned}")
+if(NOT sdk STREQUAL expected)
+  message(FATAL_ERROR "The required compiler is ${expected}")
 endif()
 
 # Use a clean worker build directory. Keep the installed SDK and source tree unchanged.
 set(stage "${CMAKE_CURRENT_BINARY_DIR}/native")
 file(MAKE_DIRECTORY "${stage}")
 file(READ foundation.lock lock)
-string(REPLACE "target macos" "target ${platform}" lock "${lock}")
+string(REPLACE "target linux" "target ${platform}" lock "${lock}")
 file(WRITE "${stage}/foundation.lock" "${lock}")
 add_custom_target(foundation_cli ALL
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
-          Makefile foundation.package native.c LICENSE NOTICE FOUNDATION-LICENSE
+          VERSION Makefile foundation.package native.c LICENSE NOTICE FOUNDATION-LICENSE
           INSTALL.md SECURITY-REVIEW.md CONFIGURATION.md "${stage}"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory src "${stage}/src"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory unit "${stage}/unit"
@@ -49,6 +51,8 @@ add_custom_target(foundation_cli ALL
   BYPRODUCTS "${CMAKE_CURRENT_BINARY_DIR}/goshcoder"
   VERBATIM)
 enable_testing()
+add_test(NAME foundation_version COMMAND "${CMAKE_CURRENT_BINARY_DIR}/goshcoder" --version)
+set_tests_properties(foundation_version PROPERTIES PASS_REGULAR_EXPRESSION "GoshCoder ${version}-dev")
 add_test(NAME foundation_suite COMMAND "${make_cli}" -C "${stage}" test)
 add_test(NAME foundation_package COMMAND python3 tests/package.py WORKING_DIRECTORY "${stage}")
 add_test(NAME foundation_identity COMMAND "${CMAKE_COMMAND}" -E compare_files

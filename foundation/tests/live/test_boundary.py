@@ -17,11 +17,13 @@ class Boundary(unittest.TestCase):
     def test_advisor_receives_actual_proposal_without_host_metadata(self):
         prompt=challenge(HELIUM,BODY.replace(' 42 ',' 41 '))
         self.assertIn(' 41 ',prompt)
+        self.assertEqual(challenge(HELIUM,BODY.replace('macos-sandbox','linux-bubblewrap')),
+                         challenge(HELIUM,BODY))
         self.assertNotIn('a'*43,prompt)
         self.assertNotIn('b'*40,prompt)
 
     def test_reject_unexpected_payload(self):
-        for body in (BODY+'\nPRIVATE',BODY.replace('exit=0','exit=1'),
+        for body in (BODY+'\nPRIVATE',BODY.replace('macos-sandbox','unknown'),BODY.replace('exit=0','exit=1'),
                      BODY.replace(' 42 ',' 42 /* foreign instruction */ '),
                      BODY.replace(OBJECTIVE,'other')):
             with self.assertRaises(ValueError):

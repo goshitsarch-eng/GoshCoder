@@ -3,6 +3,10 @@ import std.text
 
 extern c fn hostPlatform() i32 as gc_platform
 
+extern c fn collectChildren() i32 as gc_finish_children
+
+fn finishChildren() bool { collectChildren() == 1 }
+
 fn sandboxName() String {
     match hostPlatform() {
         1: "macos-sandbox"
@@ -11,7 +15,21 @@ fn sandboxName() String {
     }
 }
 
-// Debian ARM64. No host root, home, working tree, procfs or inherited network.
+// Debian's ELF loader and multiarch paths depend on the compiled binary,
+// never on an environment variable or an untrusted request.
+extern c fn linuxX64() i32 as gc_linux_x64
+
+fn linuxLib() String {
+    if linuxX64() == 1 return "/lib/x86_64-linux-gnu"
+    "/lib/aarch64-linux-gnu"
+}
+
+fn linuxLoader() String {
+    if linuxX64() == 1 return "/lib64/ld-linux-x86-64.so.2"
+    "/lib/ld-linux-aarch64.so.1"
+}
+
+// Debian. No host root, home, working tree, procfs or inherited network.
 // Only the selected program, runtime libraries and one immutable input are mounted.
 fn isolatedShell(path String, program String, seq u64) outcome {
     if hostPlatform() == 1 {
@@ -26,8 +44,8 @@ fn isolatedShell(path String, program String, seq u64) outcome {
             "--unshare-all", "--unshare-user",
             "--disable-userns", "--die-with-parent", "--new-session",
             "--cap-drop", "ALL", "--clearenv", "--setenv", "PATH", "/bin",
-            "--ro-bind", "/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
-            "--ro-bind", "/lib/ld-linux-aarch64.so.1", "/lib/ld-linux-aarch64.so.1",
+            "--ro-bind", "/usr" + linuxLib(), linuxLib(),
+            "--ro-bind", linuxLoader(), linuxLoader(),
             "--ro-bind", "/bin/bash", "/bin/bash", "--ro-bind", "/bin/cat", "/bin/cat",
             "--ro-bind", "/bin/sleep", "/bin/sleep", "--ro-bind", "/usr/bin/grep", "/bin/grep",
             "--ro-bind", text.Copy(path), f"/input-${seq}", "--dev", "/dev",
@@ -43,8 +61,8 @@ fn linuxBinary(binary String, path String, compiler bool) outcome {
                 "--unshare-all", "--unshare-user",
                 "--disable-userns", "--die-with-parent", "--new-session",
                 "--cap-drop", "ALL", "--clearenv",
-                "--ro-bind", "/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
-                "--ro-bind", "/lib/ld-linux-aarch64.so.1", "/lib/ld-linux-aarch64.so.1",
+                "--ro-bind", "/usr" + linuxLib(), linuxLib(),
+                "--ro-bind", linuxLoader(), linuxLoader(),
                 "--ro-bind", text.Copy(binary), "/program",
                 "--ro-bind", text.Copy(path), "/input.fn",
                 "--dev", "/dev", "--remount-ro", "/", "--chdir", "/",
@@ -54,8 +72,8 @@ fn linuxBinary(binary String, path String, compiler bool) outcome {
             "--unshare-all", "--unshare-user",
             "--disable-userns", "--die-with-parent", "--new-session",
             "--cap-drop", "ALL", "--clearenv",
-            "--ro-bind", "/usr/lib/aarch64-linux-gnu", "/lib/aarch64-linux-gnu",
-            "--ro-bind", "/lib/ld-linux-aarch64.so.1", "/lib/ld-linux-aarch64.so.1",
+            "--ro-bind", "/usr" + linuxLib(), linuxLib(),
+            "--ro-bind", linuxLoader(), linuxLoader(),
             "--ro-bind", text.Copy(binary), "/program",
             "--ro-bind", text.Copy(path), "/input",
             "--dev", "/dev", "--remount-ro", "/", "--chdir", "/",

@@ -1,5 +1,9 @@
 #ifdef __linux__
 #define _GNU_SOURCE
+#include <errno.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <time.h>
 #endif
 #include <fcntl.h>
 // Keep the workspace lock until process exit, including error paths.
@@ -10,7 +14,38 @@ int gc_lock(void) {
     umask(077);
     int fd = open(".", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
     if (fd < 0) return 0;
-    return flock(fd, LOCK_EX | LOCK_NB) == 0;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return 0;
+    }
+#ifdef __linux__
+    // Adopt detached descendants of bubblewrap, including on timeout. Some
+    // container init processes never collect them. Only the controller opts in.
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
+        close(fd);
+        return 0;
+    }
+#endif
+    return 1;
+}
+
+// Called only after Foundation has joined all workers and collected their
+// direct children. Never steal a live process handle from std.process.
+int gc_finish_children(void) {
+#ifdef __linux__
+    const struct timespec tick = {0, 2000000};
+    for (int n = 0; n < 100; ++n) {
+        pid_t child;
+        do {
+            child = waitpid(-1, NULL, WNOHANG);
+        } while (child > 0);
+        if (child < 0 && errno == ECHILD) return 1;
+        nanosleep(&tick, NULL);
+    }
+    return 0;
+#else
+    return 1;
+#endif
 }
 
 int gc_detach_input(void) {
@@ -26,8 +61,16 @@ int gc_detach_input(void) {
 int gc_platform(void) {
 #if defined(__APPLE__)
     return 1;
-#elif defined(__linux__) && defined(__aarch64__)
+#elif defined(__linux__) && (defined(__aarch64__) || defined(__x86_64__))
     return 2;
+#else
+    return 0;
+#endif
+}
+
+int gc_linux_x64(void) {
+#if defined(__linux__) && defined(__x86_64__)
+    return 1;
 #else
     return 0;
 #endif

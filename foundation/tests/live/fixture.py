@@ -19,7 +19,7 @@ OBJECTIVE = 'Return the sum of 17 and 25 from main in example.fn. Keep package s
 BEFORE = 'package sample.code\nfn main() i32 { 0 }'
 CODE = re.compile(r'package sample\.code\nfn main\(\) i32 \{ [0-9]{1,3} \}')
 REPORT = re.compile(r'source=[A-Za-z0-9_-]{43} base=[0-9a-f]{40} policy=[A-Za-z0-9_-]{43} '
-                    r'start=\d+ end=\d+ exit=0 env=macos-sandbox command=policy/verify')
+                    r'start=\d+ end=\d+ exit=0 env=(?:macos-sandbox|linux-bubblewrap) command=policy/verify')
 
 
 def run_client(model, prompt):
@@ -84,8 +84,7 @@ def run(recovery=False):
     events=(5,9,11,15) if recovery else (5,9)
     expected=[LUNA,HELIUM]*(len(events)//2)
     os.umask(0o077)
-    compiler = Path(os.environ.get('FOUNDATIONC_NATIVE',Path.home()/
-                    '.local/opt/foundation-1.7.10-macos-aarch64/bin/foundationc')).resolve()
+    compiler = Path(os.environ.get('FOUNDATIONC_NATIVE',shutil.which('foundationc'))).resolve()
     with compiler.open('rb') as fh:
         checksum = hashlib.file_digest(fh,'sha256').hexdigest()
     work = Path(sp.check_output(['sh','tests/fixture.sh'],cwd=ROOT,text=True).strip())

@@ -15,22 +15,23 @@ FILES = ('goshcoder', 'LICENSE', 'NOTICE', 'FOUNDATION-LICENSE', 'INSTALL.md',
 
 
 def target():
-    pair = (platform.system(), platform.machine())
-    tag = {('Darwin', 'arm64'): 'macos', ('Linux', 'aarch64'): 'linux'}.get(pair)
-    if tag is None or 'target ' + tag not in (ROOT/'foundation.lock').read_text().splitlines():
-        raise RuntimeError('Use a matching ARM64 host and Foundation lock target')
-    if tag == 'linux' and not Path('/etc/debian_version').read_text().startswith('13.'):
-        raise RuntimeError('Only Debian 13 ARM64 has been exercised')
-    return 'debian13' if tag == 'linux' else tag
+    arch = {'arm64': 'arm64', 'aarch64': 'arm64', 'x86_64': 'amd64'}.get(platform.machine())
+    tag = {'Darwin': 'macos', 'Linux': 'debian13'}.get(platform.system())
+    if not tag or not arch:
+        raise RuntimeError('Use a native ARM64 or x86-64 build host')
+    if tag == 'debian13' and not Path('/etc/debian_version').read_text().startswith('13.'):
+        raise RuntimeError('Linux packages require a Debian 13 build host')
+    return tag + '-' + arch
 
 
 def archive(directory):
     os_name = target()
     version = subprocess.check_output([ROOT/'goshcoder', '--version'], cwd=ROOT,
                                       text=True, timeout=5).strip()
-    if version != 'GoshCoder Foundation 0.1.0-dev':
+    release = (ROOT/'VERSION').read_text().strip() + '-dev'
+    if version != 'GoshCoder ' + release:
         raise RuntimeError('Unexpected development binary version')
-    name = 'goshcoder-foundation-0.1.0-dev-' + os_name + '-arm64'
+    name = 'goshcoder-' + release + '-' + os_name
     dest = directory / (name + '.tar.gz')
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=directory) as staging:

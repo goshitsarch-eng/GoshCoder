@@ -463,9 +463,7 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
 
     def test_compiler_recovery(self):
         import hashlib
-        default=Path.home()/'.local/opt/foundation-1.7.10-macos-aarch64/bin/foundationc'
-        compiler=Path(os.environ.get('FOUNDATIONC_NATIVE',default if default.is_file()
-                                     else shutil.which('foundationc'))).resolve()
+        compiler=Path(os.environ.get('FOUNDATIONC_NATIVE',shutil.which('foundationc'))).resolve()
         with compiler.open('rb') as stream:
             digest=hashlib.file_digest(stream,'sha256').hexdigest()
         self.start(file='example.fn',verify=f'@foundation-check {compiler} {digest}',

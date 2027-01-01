@@ -1,6 +1,7 @@
 #!/bin/sh
 # Compare independent source trees, including Mach-O signatures.
 set -eu
+export FOUNDATION_NO_NATIVE_CACHE=1
 d=$(mktemp -d)
 trap 'rm -rf "$d"' EXIT
 for name in a b; do

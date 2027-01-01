@@ -2,8 +2,10 @@
 set -eu
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
+"${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/probes/native.c native.c -o "$dir/probe"
 cp tests/probes/platform.fn src/gates.fn "$dir"
 cd "$dir"
+printf ab | ./probe
 foundationc run platform.fn
 probe(){
     cat gates.fn > case.fn
@@ -30,7 +32,7 @@ cat >engine/foundation.package <<'MANIFEST'
 format foundation.package/v1
 name gosh.coder
 version 1.0.0
-sdk ^1.7.10
+sdk 1.7.11
 source src
 MANIFEST
 cd worker
@@ -38,7 +40,7 @@ cat >foundation.package <<'MANIFEST'
 format foundation.package/v1
 name test.worker
 version 1.0.0
-sdk ^1.7.10
+sdk 1.7.11
 source src
 dependency gosh.coder 1.0.0 path ../engine
 MANIFEST

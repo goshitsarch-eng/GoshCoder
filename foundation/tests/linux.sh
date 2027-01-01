@@ -1,16 +1,18 @@
 #!/bin/sh
-# Build in a private copy so the checked-in macOS lock stays untouched.
+# Build in a private copy so no build products are reused.
 set -eu
-test "$(uname -sm)" = "Linux aarch64"
+case $(uname -sm) in
+    'Linux x86_64'|'Linux aarch64') ;;
+    *) echo 'A native Linux x86-64 or ARM64 host is required' >&2; exit 1 ;;
+esac
 test -x /usr/bin/bwrap
 test "$(id -u)" != 0
 umask 077
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
-cp -R Makefile foundation.package foundation.lock src unit native.c tests tools \
+cp -R VERSION Makefile foundation.package foundation.lock src unit native.c tests tools \
     LICENSE NOTICE FOUNDATION-LICENSE INSTALL.md SECURITY-REVIEW.md CONFIGURATION.md "$dir/"
 cd "$dir"
-sed -i 's/^target macos$/target linux/' foundation.lock
 make test
 python3 tests/package.py
 make reproduce
