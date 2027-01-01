@@ -14,6 +14,7 @@ int gc_platform(void);
 int gc_watch_terminal(void);
 int gc_terminal_signal(void);
 int gc_linux_x64(void);
+int gc_protect_descriptors(void);
 int gc_lock(void);
 int gc_finish_children(void);
 int gc_detach_input(void);
@@ -28,6 +29,12 @@ int main(void) {
     assert(gc_linux_x64() == 1);
 #else
     assert(gc_linux_x64() == 0);
+#endif
+    // Match the real startup path, including read-only commands without a lock.
+    assert(gc_protect_descriptors() == 1);
+#ifdef __linux__
+    int at_start = 0;
+    assert(prctl(PR_GET_CHILD_SUBREAPER, &at_start, 0, 0, 0) == 0 && at_start);
 #endif
     assert(gc_lock() == 1);
     assert(umask(077) == 077);
