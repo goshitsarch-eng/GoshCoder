@@ -1,9 +1,9 @@
 """Run the real controller offline with curl replaced only inside a network namespace."""
-import subprocess
 import sys
 import unittest
 
 import integration
+import provider_sandbox
 
 ORIGIN = 'https://team-west.openai.azure.com'
 PIN = 'lead @azure model-test team-west.openai.azure.com release-42'
@@ -78,18 +78,7 @@ class Azure(unittest.TestCase):
         self.variable = VARIABLE
 
     def call(self, action, ok=True):
-        command = ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--ro-bind',
-                   '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib',
-                   '/lib', '--symlink', 'usr/lib64', '/lib64', '--proc', '/proc', '--dev',
-                   '/dev', '--tmpfs', '/tmp', '--bind', self.tmp, '/case', '--ro-bind',
-                   integration.APP, '/goshcoder', '--ro-bind', self.tmp/'fake', '/usr/bin/curl',
-                   '--chdir', '/case/work', '--', '/goshcoder', action]
-        r = subprocess.run(command, text=True, capture_output=True, timeout=15,
-                           env={'PATH':'/usr/bin:/bin', self.variable:'/case/key'})
-        self.assertNotIn('private-sentinel', r.stdout + r.stderr)
-        self.assertGreaterEqual(r.returncode, 0)
-        self.assertEqual(r.returncode == 0, ok, (action, r.stdout, r.stderr))
-        return r.stdout
+        return provider_sandbox.call(self, action, ok, {'PATH':'/usr/bin:/bin', self.variable:'/case/key'})
 
     def test_plan_and_shared_review(self):
         for action in ['setup', 'step', 'authorize', 'run']:

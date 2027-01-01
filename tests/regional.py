@@ -1,9 +1,9 @@
 """Offline two-model Vertex AI and Bedrock acceptance using a private curl stand-in."""
-import subprocess
 import sys
 import unittest
 
 import integration
+import provider_sandbox
 
 HOST = {'vertex':'us-central1-aiplatform.googleapis.com',
         'bedrock':'bedrock-runtime.us-east-1.amazonaws.com'}
@@ -121,17 +121,7 @@ class Regional(unittest.TestCase):
         (self.p/'finance').write_text(finance)
 
     def call(self, action, ok=True):
-        args = ['/usr/bin/bwrap', '--unshare-all', '--die-with-parent', '--ro-bind',
-                '/usr', '/usr', '--symlink', 'usr/bin', '/bin', '--symlink', 'usr/lib',
-                '/lib', '--symlink', 'usr/lib64', '/lib64', '--proc', '/proc', '--dev',
-                '/dev', '--tmpfs', '/tmp', '--bind', self.tmp, '/case', '--ro-bind',
-                integration.APP, '/goshcoder', '--ro-bind', self.tmp/'fake', '/usr/bin/curl',
-                '--chdir', '/case/work', '--', '/goshcoder', action]
-        r = subprocess.run(args, text=True, capture_output=True, timeout=15, env=self.env)
-        self.assertNotIn('private-sentinel', r.stdout + r.stderr)
-        self.assertGreaterEqual(r.returncode, 0)
-        self.assertEqual(r.returncode == 0, ok, (action, r.stdout, r.stderr))
-        return r.stdout
+        return provider_sandbox.call(self, action, ok, self.env)
 
     def private(self):
         for path in self.m.rglob('*'):
