@@ -8,7 +8,7 @@ fn help() i32 {
     print("  mission /ABSOLUTE/NEW/WORKSPACE REF OBJECTIVE CHECK LEAD CODER PATH...")
     print("  Use - for stdin or @FILE for an objective. Prefix removable paths with -.")
     print("  Context   discover [--json | search TEXT [PATH] | show PATH]")
-    print("            discover instructions | attach PATH... | clear")
+    print("            discover instructions | checks [--json] | attach PATH... | clear")
     print("            attach NAME [ABSOLUTE_FILE]  (default stdin)")
     print("            context7 NAME PORT /OWNER/LIBRARY QUESTION  (local MCP)")
     print("  Recheck   reconcile /ABSOLUTE/NEW/WORKSPACE  (after source changes)")

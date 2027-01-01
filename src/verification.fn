@@ -46,7 +46,7 @@ fn reportsIn(dir String, s state) bool {
 }
 
 fn verificationCurrent(s state) bool {
-    if s.verificationHash == "" || fingerprint() != s.policy return false
+    if s.verificationHash == "" || fingerprint() != s.policy || !priorEvidence(s) return false
     s.verificationHash == evidence(read("mission/source")) && retainedReports(s)
 }
 
@@ -163,4 +163,27 @@ fn confirmProject(s state) bool {
         return correction(s, "Requested check failed:\n" + result.body, "confirmation-failed")
     }
     recordNext("confirming", "verified", evidence(source), "confirmation-passed")
+}
+
+// The approved plan commits to the baseline captured before the planning
+// request. Reconstruct it from gate reports so a stale comparison cannot
+// silently change the rationale for another delegation or a later export.
+fn priorEvidence(s state) bool {
+    if s.opinionAt > 0 && resolveFirst() && opinion(s) == "" return false
+    if s.baselineHash == "" return true
+    const body = read("mission/baseline")
+    if digest(body) != s.baselineHash return false
+    var expected = restoredGate("mission", "verify", s.baselineAt)
+    if expected == "" return false
+    if exists("policy/final") {
+        const gate = restoredGate("mission", "final", s.baselineAt)
+        if gate == "" return false
+        expected += "\n" + gate
+    }
+    if exists("policy/criteria") {
+        const more = restoredCriteria("mission", s.baselineAt)
+        if more == "" return false
+        expected += more
+    }
+    expected == body
 }

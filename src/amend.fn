@@ -75,6 +75,7 @@ fn loadTerms(&s state, dir String, fields [String], number u64) bool {
         s.lastAmendment = number
         s.taskCount = 0
         s.hasPlan = false
+        s.baselineHash = ""
         s.failures = 0
         s.corrections = 0
         s.lookups = 0
@@ -88,6 +89,8 @@ fn loadTerms(&s state, dir String, fields [String], number u64) bool {
             if !text.StartsWith(line, "TASK ") break
             s.taskCount += 1
         }
+        if len(fields) > 8 return false
+        if len(fields) == 8 { s.baselineHash = text.Copy(fields[7]) }
         s.hasPlan = true
         s.planFile = text.Copy(name)
     }

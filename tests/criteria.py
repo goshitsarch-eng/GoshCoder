@@ -67,6 +67,23 @@ else {projects.emit(weak)}; fi''')
         self.cli('run')
         self.assertEqual(self.snapshot()['phase'],'merged')
 
+    def test_baseline_is_bound_before_delegation_and_after_acceptance(self):
+        self.init()
+        (self.policy/'criteria').write_text(self.checks)
+        self.start()
+        for name in ('baseline','verify-2','criterion-math-2','criteria'):
+            f = self.journal/name
+            saved = f.read_bytes()
+            f.write_bytes(saved+b'changed')
+            self.cli('step',code=6)
+            self.assertEqual(self.snapshot()['requests'],1)
+            f.write_bytes(saved)
+        self.cli('run')
+        self.assertTrue(self.snapshot()['approvalCurrent'])
+        (self.journal/'criterion-manual-2').unlink()
+        self.assertFalse(self.snapshot()['approvalCurrent'])
+        self.cli('export',code=6)
+
     def test_malformed_or_ambiguous_policy(self):
         self.init()
         for rows in ('', '../escape\tdesc\ttrue','x\t\ttrue','x\tcheck\t',

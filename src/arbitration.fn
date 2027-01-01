@@ -50,7 +50,7 @@ fn retrySeal() String {
 }
 
 fn retryCurrent(s state) bool {
-    if s.opinionAt > 0 && resolveFirst() && opinion(s) == "" return false
+    if !priorEvidence(s) return false
     if s.investigate && opinion(s) == "" return false
     if s.phase != "revision" || !projectMode() return true
     if s.retryEvidence != "" return s.retryEvidence == retrySeal()

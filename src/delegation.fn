@@ -47,7 +47,7 @@ fn projectPlan(s state) bool {
         financePlan() + limitPlan() + cadencePlan() + resolutionPlan()
     if !write("mission/" + planName(s), planText) return false
     const kind = if autoCarry(s) { "authorize-transfer" } else { "awaiting-authorization" }
-    recordNext("planning", "planned", digest(planText), kind)
+    recordNext("planning", "planned", digest(planText), kind + " " + digest(baseline.body))
 }
 
 fn taskAt(s state, index u64) String {

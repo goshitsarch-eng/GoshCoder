@@ -12,6 +12,7 @@ struct state {
     completedTasks u64 = 0
     unavailable u64 = 0
     baselineAt u64 = 0
+    baselineHash String = ""
     testedAt u64 = 0
     confirmedAt u64 = 0
     confirmed bool = false
