@@ -1,0 +1,62 @@
+package gosh.coder
+import std.split
+import std.text
+
+// Offsets are viewport positions, not commands to snap to the latest event.
+fn scrollKey(&ui screen, key u64) bool {
+    const page = if ui.height > 7 { ui.height - 7 } else { 1 }
+    match key {
+        106 | downKey: { ui.offset += 1 }
+        107 | upKey: { if ui.offset > 0 { ui.offset -= 1 } }
+        pageUp: { ui.offset = if ui.offset > page { ui.offset - page } else { 0 } }
+        pageDown: { ui.offset += page }
+        103 | homeButton: { ui.offset = 0 }
+        endButton: { ui.follow = true return true }
+        _: { return false }
+    }
+    ui.follow = false
+    true
+}
+
+fn browseHistory(&ui screen, older bool) void {
+    const s = replay(false) else { return }
+    ui.offset = 0
+    ui.follow = false
+    if older {
+        var n = if ui.eventNo > 0 { ui.eventNo } else { s.seq + 1 }
+        var skip = ui.eventNo == 0
+        while n > 1 {
+            n -= 1
+            if !exists(f"mission/input-${n}") continue
+            if skip { skip = false continue }
+            ui.eventNo = n
+            return
+        }
+        ui.notice = "First available exchange"
+        return
+    }
+    if ui.eventNo > 0 {
+        for i in ui.eventNo + 1..s.seq + 1 {
+            if !exists(f"mission/input-${i}") continue
+            ui.eventNo = i
+            return
+        }
+    }
+    ui.eventNo = 0
+    ui.notice = "Following latest exchange"
+}
+
+fn assignmentProgress(s state) String {
+    const tasks = split.Lines(read("mission/plan"))
+    var total u64 = 0
+    for line in tasks {
+        if !text.StartsWith(line, "TASK ") break
+        total += 1
+    }
+    if total == 0 return ""
+    if s.phase == "merged" return f"   /   ${total} of ${total} complete"
+    if s.completedTasks >= total return ""
+    const number = s.completedTasks + 1
+    const currentTask = text.Copy(tasks[usize.From(s.completedTasks)])
+    f"   /   ${number} of ${total}\n${currentTask}\n\nOBJECTIVE"
+}

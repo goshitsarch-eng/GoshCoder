@@ -12,19 +12,20 @@ fn commandToken(cmd String) String {
         return digest(base + policy)
     }
     const s = replay(false) else { return "" }
-    if cmd == "cancel" return text.Copy(s.id)
+    if cmd == "cancel" || cmd == "pause" return text.Copy(s.id)
     text.Copy(s.chain)
 }
 
 fn boundCommand(cmd String, token String) i32 {
     match cmd {
-        "setup" | "step" | "run" | "authorize" | "merge" | "cancel": {}
+        "setup" | "step" | "run" | "authorize" | "merge" | "cancel" | "pause" | "resume": {}
         _: { return 2 }
     }
     if token == "" || detachInput() != 1 return 2
-    if cmd != "cancel" && lockWorkspace() != 1 return 3
+    if cmd != "cancel" && cmd != "pause" && lockWorkspace() != 1 return 3
     if commandToken(cmd) != token return 6
     if cmd == "cancel" return requestStop()
+    if cmd == "pause" return requestPause()
     maintenance([text.Copy(cmd)])
 }
 
@@ -36,7 +37,10 @@ fn operationLabel(index u64) String {
 fn chooseCommand(&ui screen) void {
     const cmd = operationLabel(ui.menu)
     ui.mode = "home"
-    if ui.busy && cmd != "cancel" { ui.notice = "Controller busy. Use /cancel to stop." return }
+    if ui.busy && cmd != "cancel" && cmd != "pause" {
+        ui.notice = "Controller busy. Use /pause or /cancel."
+        return
+    }
     const token = commandToken(cmd)
     if token == "" {
         ui.notice = if cmd == "setup" && exists("mission") {
@@ -58,18 +62,16 @@ fn actionText(ui screen, s state) String {
         if s.phase != "planned" return "A planned mission is required. Press Esc to return."
         return heading + "Includes local integration into main.\n\n" + read("mission/plan")
     }
+    if cmd == "pause" return heading + "Keep this mission resumable. Continue with /resume."
     if cmd == "cancel" return heading + "The current child may run until its deadline."
     heading + "Target       main / local only\nState        " + s.phase +
         "\nAssignment   " + assignmentScope() + "\n\nMay advance local main after approval."
 }
 
 fn actionKey(&ui screen, key u64) void {
-    if key == downKey || key == 106 { ui.offset += 1 return }
-    if key == upKey || key == 107 {
-        if ui.offset > 0 { ui.offset -= 1 }
-        return
-    }
+    if scrollKey(&ui, key) return
     ui.mode = "home"
+    ui.follow = false
     ui.offset = 0
     if key != 25 || ui.height < 12 || ui.width < 42 return
     const cmd = operationLabel(ui.menu)
@@ -88,6 +90,8 @@ fn commandResult(cmd String, code i32) String {
         5: "Mission stopped"
         6: "Workspace or policy changed"
         7: "See /plan, then /authorize"
+        8: "Limit reached. Check /events."
+        9: "Paused. Use /resume."
         _: "Not completed. See /events."
     }
     const gap = if code == 0 { "    " } else { " " }

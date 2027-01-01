@@ -8,21 +8,31 @@ fn fieldLabel(label String, value String) String {
 
 fn roleLines(ui screen) String {
     const value = roleProgram(ui.form, ui.stepNo)
-    const spec = shownRole(value)
-    const role = roleTitle(ui.stepNo)
-    const program = if routeValid(value) { "Loopback model" } else { "Local policy" }
+    const optional = ui.stepNo == 2 || ui.stepNo == 7
+    const spec = if optional && value == "" { "Use Engineering Lead" } else { shownRole(value) }
+    const reset = if optional { "\nCtrl+U restores the two-model default." } else { "" }
+    const role = if optional && value == "" { "lead" } else { roleTitle(ui.stepNo) }
+    const program = if routeValid(value) { "Loopback model" }
+    else if value == "" { "Local default" } else if text.StartsWith(value, "@codex ") {
+        "Installed agent"
+    } else if text.StartsWith(value, "@") && text.Contains(value, "https://") {
+        "HTTPS provider"
+    } else { "Local policy" }
     fieldLabel("Model", spec) + "\n" + fieldLabel("Execution", program) +
         "\n" + fieldLabel("Policy", "policy/" + role) + "\n\nRESPONSIBILITY\n" +
-        roleHelp(ui.stepNo) + "\n\n" +
+        roleHelp(ui.stepNo) + reset + "\n\n" +
         "Enter selects a local provider, model and port.\nOnly use trusted unmetered endpoints."
 }
 
 fn summaryLines(d draft) String {
     const problem = reviewDraft(d)
     const validation = if problem == "" { "Ready for workspace checks" } else { text.Copy(problem) }
-    fieldLabel("Coder", shownRole(d.coder)) + "\n" +
-        fieldLabel("Advisor", shownRole(d.advisor)) + "\n" +
-        fieldLabel("Engineering Lead", shownRole(d.lead)) + "\n\n" +
+    const review = if d.advisor == "" { "Engineering Lead" } else { shownRole(d.advisor) }
+    const decision = if d.arbitrator == "" { "Engineering Lead" } else { shownRole(d.arbitrator) }
+    fieldLabel("Engineering Lead", shownRole(d.lead)) + "\n" +
+        fieldLabel("Coder", shownRole(d.coder)) + "\n" +
+        fieldLabel("Advisor", review) + "\n" +
+        fieldLabel("Arbitrator", decision) + "\n\n" +
         fieldLabel("File", d.file) + "\n" + fieldLabel("Objective", d.objective) + "\n" +
         fieldLabel("Request cap", d.requests) + "\n" +
         fieldLabel("Target", "main / local only") + "\n" +
@@ -39,11 +49,12 @@ fn verifyName(d draft) String {
 
 fn wizardLines(ui screen, d draft) String {
     match ui.stepNo {
-        0 | 1 | 2: roleLines(ui)
-        3: "SCOPE\nOne existing regular file in main.\nOther paths are excluded.\n" +
-            "Authorize the plan separately."
+        0 | 1 | 2 | 7: roleLines(ui)
+        3: if projectMode() { "SCOPE\n" + fileList() + "\nSee policy/files" }
+        else { "SCOPE\nOne existing regular file in main.\nOther paths are excluded.\n" +
+                "Authorize the plan separately." }
         4: fieldLabel("Request cap", d.requests) +
-            "\n\nLIMITS\n3 to 100 calls including retries.\nReservations survive interruptions." +
+            "\n\nLIMITS\n3 to 1000 calls including retries.\nReservations survive interruptions." +
             "\n\nUse policy/finance for financial caps.\nEditing advanced policies is disabled."
         5: fieldLabel("Target", "main") + "\n" + fieldLabel("Base", d.base) +
             "\n\nLOCAL ONLY\nRequires a bare target with no remotes.\nNo checkout of main." +
@@ -51,9 +62,6 @@ fn wizardLines(ui screen, d draft) String {
         6: fieldLabel("Verification", verifyName(d)) +
             "\n\nEVIDENCE\nThe engine checks the candidate, then\nrequests independent review." +
             "\n\nEnter sets a literal text check.\nKeep existing checks by skipping this step."
-        7: fieldLabel("Automatic switch", "Off") +
-            "\n\nBILLING\nFailures never select a different provider.\n" +
-            "Retries use the approved request budget.\n\nStart a new mission to change routes."
         _: summaryLines(d)
     }
 }
@@ -69,9 +77,9 @@ fn stepRail(ui screen, c String, i u64) String {
 
 fn editHint(ui screen) String {
     match ui.stepNo {
-        0 | 1 | 2: adapterAt(ui.provider) + " / MODEL PORT"
+        0 | 1 | 2 | 7: adapterAt(ui.provider) + " / MODEL PORT"
         3: if ui.field == 0 { "Repository file / e.g. src/main.fn" } else { "Mission objective" }
-        4: "Request cap / 3 to 100"
+        4: "Request cap / 3 to 1000"
         _: "Expected text / no single quotes"
     }
 }
@@ -82,12 +90,12 @@ fn wizardHint(ui screen) String {
     if ui.mode == "edit" && ui.lossy return "ASCII only, max 512. Ctrl+U to reset."
     if ui.mode == "edit" return "Enter apply  Ctrl+U clear  Esc cancel"
     if ui.mode == "picker" return "Up/down select  Enter choose  Esc back"
-    if ui.form.base == "" return "Open a bare repo with local main."
+    if ui.form.base == "" return "Open a private mission workspace."
     if ui.form.previous == "" return "Read only  /  j/k scroll  Esc back"
-    if ui.stepNo == 8 return "Enter review  j/k scroll  Esc discard"
+    if ui.stepNo == 8 return "Enter review  j/k scroll  Esc back"
     if ui.stepNo == 3 return "Up/down field  Enter edit  j/k scroll"
     if ui.width < 82 return "Enter  Tab next  j/k scroll  Esc back"
-    "Enter edit   Tab next   Shift+Tab back   1-9 jump   j/k scroll   Esc discard"
+    "Enter edit   Tab next   Shift+Tab back   1-9 jump   j/k scroll   Esc back"
 }
 
 fn wizardRow(ui screen, c String, i u64, value String, width u64) String {
@@ -138,6 +146,7 @@ fn editBuffer(value String, width u64) String {
 }
 
 fn wizardPanel(&ui screen, c String, width u64) String {
+    if objectiveEditor(ui) return promptPanel(ui, c, width)
     const left u64 = if width >= 83 && ui.height >= 17 { 30 } else { 0 }
     const scopeLabel = if ui.form.previous == "" { "READ ONLY" } else { "LOCAL DRAFT" }
     var frame = brand(c) + paint(c, light) + "   TEAM SETUP   " + paint(c, aqua) +
@@ -165,9 +174,10 @@ fn wizardPanel(&ui screen, c String, width u64) String {
 
 fn roleHelp(n u64) String {
     match n {
-        0: "Proposes the replacement file and responds to review findings."
-        1: "Reviews the candidate against the plan and verification evidence."
-        _: "Plans the work before you authorize the assignment."
+        0: "Choose an advanced model to plan, review and resolve disagreements."
+        1: "Choose a different model to implement changes and revise failed work."
+        2: "Override the Lead for review only. Skip to keep a two-model team."
+        _: "Resolve disputes independently. Decisions still require fresh verification."
     }
 }
 

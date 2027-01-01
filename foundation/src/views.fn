@@ -1,27 +1,17 @@
 package gosh.coder
 import std.text
+import std.bytes
 import std.split
 import std.io
 import std.terminal
 import foundation.worker
 
 // Keep terminal control sequences in the renderer. File contents are untrusted.
-fn safe(input String, width u64) String {
-    var builder = text.NewBuilder()
-    for i in 0..text.ByteLen(input) {
-        if i >= width break
-        const n = text.ByteAt(input, i) else { break }
-        const code = if n >= 32 && n < 127 { n } else { 63 }
-        const ok = builder.WriteCodePoint(code) else { break }
-        if !ok break
-    }
-    const value = builder.Finish() else { return "" }
-    value
-}
-
 fn identity(role String) String {
-    const config = text.Trim(read("policy/" + role))
-    if text.StartsWith(config, "@") return safe(config, 100)
+    const config = text.Trim(roleSettings(role))
+    if config == "" return "Unconfigured"
+    if physicalRole(role) == "lead" && role != "lead" return "Engineering Lead"
+    if text.StartsWith(config, "@") return shownRole(config)
     "sandbox command"
 }
 
@@ -50,6 +40,7 @@ fn section(s state, name String) String {
         "usage": usageText(s)
         "activity": latest(s)
         "diff": {
+            if projectMode() && s.tree != "" return projectDiff(s)
             if !exists("mission/source") return "No proposal"
             const result = execute("/usr/bin/diff",
                 ["-u", "-L", "Base / " + assignmentScope(),
@@ -60,7 +51,7 @@ fn section(s state, name String) String {
         }
         "config": "Lead     " + identity("lead") + "\nCoder    " + identity("coder") +
             specialistLabel() + "\nAdvisor  " + identity("advisor") +
-            "\nVerification    policy/verify" +
+            "\nArbitrator  " + identity("arbitrator") + "\nVerification    policy/verify" +
             "\nCaps            " + read("policy/caps") +
             "\nRequest cap     " + read("policy/requests") + "\nPolicy digest   " + s.policy
         _: f"Mission     ${s.id}\nBase        ${s.base}\n" +
@@ -86,6 +77,7 @@ struct keyEvent {
 
 task readKeys($input own terminal.Reader, $out Sender<keyEvent>) void {
     var reader = input
+    var tail = bytes.FromText("")
     while true {
         const pending = spawn terminal.Read($reader, 1024)
         const result = $pending.wait()
@@ -98,7 +90,8 @@ task readKeys($input own terminal.Reader, $out Sender<keyEvent>) void {
                 data = "" width = u64.From(size.Columns) height = u64.From(size.Rows)
             }
             Data(keys): {
-                const value = keys.Text() else { continue }
+                const value = keyChunk(&tail, keys) else { return }
+                if value == "" continue
                 keyEvent { data = value width = 0 height = 0 }
             }
         }
@@ -116,7 +109,9 @@ fn specialKey(n u64) u64 {
         90: backTab
         81: sideKey
         82: teamKey
-        _: 999
+        72: homeButton
+        70: endButton
+        _: 1114126
     }
 }
 
@@ -126,29 +121,6 @@ fn visibleInput(ui screen, data String) bool {
     if ui.width < 42 || ui.height < 12 return first == 3 || first == 4 || first == 113
     if text.ByteLen(data) == 1 return true
     !text.Contains(data, keyText(25)) && !text.Contains(data, keyText(19))
-}
-
-fn acceptKeys(&ui screen, data String) bool {
-    if !visibleInput(ui, data) return false
-    if ui.width < 42 || ui.height < 12 return !ui.busy
-    var i u64 = 0
-    while i < text.ByteLen(data) {
-        const key = text.ByteAt(data, i) else { return false }
-        i += 1
-        const code = if key == 27 { escapeKey(data, i) } else { 0 }
-        if code != 0 { i += 2 }
-        const decoded = if code == 0 { key } else { code }
-        if handleKey(&ui, decoded) return true
-        if ui.queued != "" return false
-    }
-    false
-}
-
-fn escapeKey(data String, i u64) u64 {
-    const prefix = text.ByteAt(data, i) else { return 0 }
-    if prefix != 91 && prefix != 79 return 0
-    const code = text.ByteAt(data, i + 1) else { return 0 }
-    specialKey(code)
 }
 
 fn updateScreen(&ui screen, event keyEvent) bool {
@@ -169,14 +141,14 @@ task display($keys Receiver<keyEvent>, size terminal.Size, $esc String, wizard b
     while true {
         if ui.queued != "" {
             const cmd = replace ui.queued with ""
-            if cmd == "cancel" {
+            if cmd == "cancel" || cmd == "pause" {
                 ui.notice = invokeCli(cmd, ui.token)
             } else {
                 ui.busy = true
                 pool.Start(spawn commandJob($cmd, text.Copy(ui.token), sender.clone()))
             }
         }
-        const head = read("mission/head")
+        const head = read("mission/head") + read("mission/pause") + read("mission/stop")
         if dirty || last != head {
             last = text.Copy(head)
             redraw(&ui, esc)
@@ -207,13 +179,13 @@ fn dashboard(wizard bool) i32 {
     const ok = builder.WriteCodePoint(27) else { return 2 }
     discard ok
     const esc = builder.Finish() else { return 2 }
-    discard io.WriteStdoutText(esc + "[?1049h" + esc + "[?25l")
+    discard io.WriteStdoutText(esc + "[?1049h" + esc + "[?2004h" + esc + "[?25l")
     const Channel { sender receiver } = channel<keyEvent>(32)
     const pool = worker.NewPool(1)
     pool.Start(spawn readKeys($Reader, $sender))
     const watch = spawn display($receiver, Size, text.Copy(esc), wizard)
     const ui = $watch.wait()
-    discard io.WriteStdoutText(esc + "[?25h" + esc + "[?1049l")
+    discard io.WriteStdoutText(esc + "[?2004l" + esc + "[?25h" + esc + "[?1049l")
     discard controller.Close()
     pool.Shutdown()
     if ui.save {
@@ -233,7 +205,20 @@ fn nextAction(s state) String {
     if s.approvalHash != "" && !approvalCurrent(s) return "Approval evidence changed."
     if s.verificationHash != "" && !verificationCurrent(s) return "Verification evidence changed."
     if exists("mission/stop") && !terminalPhase(s.phase) return "Stop requested"
+    if paused(s) return "Pause requested. Use /resume to continue."
+    if !terminalPhase(s.phase) && expired(s) return "Deadline reached. See /events."
+    if s.phase == "revision" && s.attempts >= limit() return "Request cap reached. See /usage."
     match s.phase {
+        "planning": "Engineering Lead is planning the mission."
+        "coding": "Coder is preparing a proposal."
+        "assisting": "Coder and specialist are working in parallel."
+        "testing": "Controller is verifying the proposed changes."
+        "reviewing": "Advisor is checking the evidence."
+        "arbitrating": "Technical decision requested from " + identity("arbitrator")
+        "disputed": "Technical disagreement. Use /run for a decision."
+        "milestone": "Assignment verified. Use /run for the next assignment."
+        "saving": "Controller is recording a local checkpoint."
+        "merging": "Controller is integrating locally."
         "setup": "Use /step to request a plan."
         "planned": "Waiting for operator authorization. Inspect /plan first."
         "authorized": "Use /step to generate a proposal or /run to continue."
@@ -243,7 +228,9 @@ fn nextAction(s state) String {
         "revision": "Revision required. Inspect tests and review."
         "diverged": "Target changed. Preserve the checkpoint."
         "approved": "Review approved. Local checkpoint pending."
-        "merged": "Local integration recorded."
+        "merged": if projectMode() { "Integrated. Use goshcoder export for a new local branch." }
+        else { "Local integration recorded." }
+        "cancelled": "Cancelled. No further requests will be sent."
         "blocked": "Blocked. Inspect agent activity."
         _: "Inspect events for the current operation."
     }

@@ -1,0 +1,90 @@
+package gosh.coder
+import std.text
+import std.unicode
+
+// Terminal columns differ from UTF-8 bytes. Common combining ranges are zero
+// width. Reserve two cells for CJK and emoji. Ambiguous characters use one.
+fn columns(code u64) u64 {
+    if code < 768 return 1
+    if code <= 879 || code >= 6832 && code <= 6911 || code >= 7616 && code <= 7679 ||
+        code >= 8400 && code <= 8447 || code >= 65024 && code <= 65039 ||
+        code >= 65056 && code <= 65071 return 0
+    if code >= 4352 && code <= 4447 || code == 9001 || code == 9002 ||
+        code >= 11904 && code <= 42191 || code >= 44032 && code <= 55203 ||
+        code >= 63744 && code <= 64255 || code >= 65040 && code <= 65135 ||
+        code >= 65281 && code <= 65376 || code >= 65504 && code <= 65510 ||
+        code >= 127744 && code <= 129791 || code >= 131072 && code <= 262141 return 2
+    1
+}
+
+fn visibleCode(code u64) u64 {
+    if code >= 32 && code < 127 return code
+    if code < 160 || code == 8232 || code == 8233 || !unicode.IsPrintable(code) return 63
+    code
+}
+
+struct clipped {
+    body String
+    used u64
+    more bool
+}
+
+fn fit(input String, width u64) clipped {
+    var i u64 = 0
+    var n u64 = 0
+    var result = text.NewBuilder()
+    while i < text.ByteLen(input) {
+        const ch = unicode.At(input, i)
+        if !ch.Valid break
+        const code = visibleCode(ch.Code)
+        const w = columns(code)
+        if n + w > width break
+        const ok = result.WriteCodePoint(code) else { break }
+        if !ok break
+        n += w
+        i += ch.Width
+    }
+    const body = result.Finish() else { return clipped { body = "" used = 0 more = true } }
+    clipped { body = body used = n more = i < text.ByteLen(input) }
+}
+
+fn safe(input String, width u64) String {
+    const line = fit(input, width)
+    text.Copy(line.body)
+}
+
+fn cell(value String, width u64) String {
+    if width == 0 return ""
+    const line = fit(value, width)
+    if line.more && width > 3 {
+        const prefix = fit(value, width - 3)
+        return prefix.body + "..." + text.Repeat(" ", width - prefix.used - 3)
+    }
+    line.body + text.Repeat(" ", width - line.used)
+}
+
+// Wrap prose at words. Source, diagnostics and transcripts preserve spaces.
+fn wrapLines(value String, width u64, prose bool) String {
+    var builder = text.NewBuilder()
+    var column u64 = 0
+    var i u64 = 0
+    while i < text.ByteLen(value) {
+        const currentRune = unicode.At(value, i)
+        if !currentRune.Valid return "Invalid UTF-8"
+        const raw = currentRune.Code
+        const wrap = prose && raw == 32 && wordBreak(value, i, column, width)
+        const ch u64 = if raw == 10 || wrap { 10 } else { visibleCode(raw) }
+        const w = columns(ch)
+        if column + w > width && ch != 10 {
+            const newline = builder.WriteCodePoint(10) else { return "Panel too large" }
+            if !newline return "Panel too large"
+            column = 0
+        }
+        const ok = builder.WriteCodePoint(ch) else { return "Panel too large" }
+        if !ok return "Panel too large"
+        column = if ch == 10 { 0 } else { column + w }
+        i += currentRune.Width
+    }
+    const result = builder.Finish() else { return "Unable to display panel" }
+    result
+}

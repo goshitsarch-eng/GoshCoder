@@ -9,6 +9,7 @@ import std.text
 struct draft {
     coder String
     advisor String
+    arbitrator String
     lead String
     file String
     objective String
@@ -27,7 +28,8 @@ fn simpleDirectory() bool {
         const found = reader.Next() else { return false }
         const name = found else { return true }
         match name {
-            "coder" | "lead" | "advisor" | "verify" | "file" | "objective" | "requests": {}
+            "coder" | "lead" | "advisor" | "arbitrator" | "verify": {}
+            "file" | "objective" | "requests": {}
             "models": {
                 for line in split.Lines(read("policy/models")) {
                     if len(split.Fields(line)) > 3 return false
@@ -56,6 +58,7 @@ fn newDraft() draft {
     const amount = if version == "new" { "6" } else { text.Trim(read("policy/requests")) }
     draft {
         coder = read("policy/coder") advisor = read("policy/advisor")
+        arbitrator = read("policy/arbitrator")
         lead = read("policy/lead") file = scope() objective = read("policy/objective")
         requests = amount verify = read("policy/verify")
         previous = version base = base
@@ -64,14 +67,15 @@ fn newDraft() draft {
 
 fn roleProgram(d draft, n u64) String {
     match n {
-        0: text.Copy(d.coder)
-        1: text.Copy(d.advisor)
-        _: text.Copy(d.lead)
+        0: text.Copy(d.lead)
+        1: text.Copy(d.coder)
+        2: text.Copy(d.advisor)
+        _: text.Copy(d.arbitrator)
     }
 }
 
 fn roleTitle(n u64) String {
-    match n { 0: "coder" 1: "advisor" _: "lead" }
+    match n { 0: "lead" 1: "coder" 2: "advisor" _: "arbitrator" }
 }
 
 fn adapterAt(n u64) String {
@@ -94,6 +98,11 @@ fn shownRole(value String) String {
     if spec == "" return "Choose a local model"
     if spec == "@native" return "Native executable"
     if routeValid(spec) return spec
+    const parts = split.Fields(spec)
+    if len(parts) == 2 && parts[0] == "@codex" && validSegment(parts[1]) return spec
+    if len(parts) == 3 && origin(parts[0]) != "" && parts[2] == origin(parts[0]) &&
+        validName(parts[1]) return parts[0] + " " + parts[1] + " " + parts[2]
+    if text.StartsWith(spec, "@") return "Check model policy"
     "Sandbox command"
 }
 
@@ -110,12 +119,27 @@ fn reviewDraft(d draft) String {
     if !validName(d.file) return "Step 4 / choose a valid file path"
     if text.Trim(d.objective) == "" return "Step 4 / enter the objective"
     const amount = parse.U64(d.requests) else { return "Step 5 / enter a request cap" }
-    if amount < 3 || amount > 100 return "Step 5 / choose 3 to 100 requests"
+    if amount < 3 || amount > 1000 return "Step 5 / choose 3 to 1000 requests"
     if text.Trim(d.verify) == "" return "Step 7 / set the expected output"
-    if roleKey(d.coder) == roleKey(d.advisor) return "Use different Coder and Advisor models"
-    const roles u64 = 3
+    reviewRoles(d)
+}
+
+fn reviewRoles(d draft) String {
+    if d.coder != "" && roleKey(d.coder) == roleKey(d.lead) {
+        return "Choose different Lead and Coder models"
+    }
+    if d.advisor != "" && roleKey(d.coder) == roleKey(d.advisor) {
+        return "Choose different Coder and Advisor models"
+    }
+    if d.arbitrator != "" {
+        for participant in [text.Copy(d.coder), text.Copy(d.advisor), text.Copy(d.lead)] {
+            if roleKey(d.arbitrator) == roleKey(participant) return "Arbitrator must be independent"
+        }
+    }
+    const roles u64 = 4
     for i in 0..roles {
         const spec = text.Trim(roleProgram(d, i))
+        if i >= 2 && spec == "" continue
         if spec == "" return "Choose a model for " + roleTitle(i)
         if text.StartsWith(spec, "@") && !routeValid(spec) return "Invalid model or port"
         if roleKey(spec) == roleKey(d.verify) return "Use a separate verifier"
@@ -125,10 +149,11 @@ fn reviewDraft(d draft) String {
 
 fn stageDraft(dir String, d draft) bool {
     var pins = ""
-    const roles u64 = 3
+    const roles u64 = 4
     for i in 0..roles {
         const name = roleTitle(i)
         const value = roleProgram(d, i)
+        if i >= 2 && value == "" continue
         if !write(dir + "/" + name, value) return false
         if routeValid(value) {
             const row = split.Fields(value)

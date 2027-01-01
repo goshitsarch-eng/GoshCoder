@@ -1,0 +1,133 @@
+package gosh.coder
+import std.array
+import std.split
+import std.text
+import std.unicode
+
+const promptMax u64 = 32768
+
+// History stays in this terminal session. Esc holds an unfinished prompt
+// separately from policy. Only an explicit save persists the objective.
+struct prompts {
+    history array.Array<String>
+    position usize
+    scratch String
+    held bool
+    cursor u64
+}
+
+fn freshPrompts() prompts {
+    prompts {
+        history = array.New<String>() position = 0 scratch = "" held = false cursor = 0
+    }
+}
+
+fn objectiveEditor(ui screen) bool { ui.mode == "edit" && ui.stepNo == 3 && ui.field == 1 }
+
+fn startPrompt(&ui screen) void {
+    ui.input = if ui.prompts.held { text.Copy(ui.prompts.scratch) }
+    else { text.Trim(ui.form.objective) }
+    ui.prompts.position = ui.prompts.history.Len()
+    ui.prompts.cursor = text.ByteLen(ui.input)
+    if ui.prompts.cursor > promptMax { ui.lossy = true }
+}
+
+fn storePrompt(&ui screen) void {
+    if ui.prompts.history.Len() == 16 { discard ui.prompts.history.Remove(0) }
+    ui.prompts.history.Push(text.Copy(ui.form.objective))
+    ui.prompts.held = false
+    ui.prompts.scratch = ""
+}
+
+fn recallPrompt(&ui screen, older bool) void {
+    const count = ui.prompts.history.Len()
+    if older {
+        if ui.prompts.position == 0 return
+        if ui.prompts.position == count { ui.prompts.scratch = text.Copy(ui.input) }
+        ui.prompts.position -= 1
+    } else {
+        if ui.prompts.position == count return
+        ui.prompts.position += 1
+    }
+    const n = ui.prompts.position
+    ui.input = if n == count { text.Copy(ui.prompts.scratch) }
+    else { text.Copy(ui.prompts.history[n]) }
+    ui.prompts.cursor = text.ByteLen(ui.input)
+}
+
+fn priorRune(value String, cursor u64) u64 {
+    var i = cursor
+    while i > 0 {
+        i -= 1
+        const b = text.ByteAt(value, i) else { return 0 }
+        if b < 128 || b >= 192 break
+    }
+    i
+}
+
+fn insertPrompt(&ui screen, value String, eraseLeft bool) void {
+    if text.ByteLen(ui.input) + text.ByteLen(value) > promptMax {
+        ui.lossy = true
+        ui.notice = "Prompt limit 32 KiB. Ctrl+U to reset."
+        return
+    }
+    const n = ui.prompts.cursor
+    const start = if eraseLeft { priorRune(ui.input, n) } else { n }
+    const prefix = text.Slice(ui.input, 0, start) else { return }
+    const tail = text.Slice(ui.input, n, text.ByteLen(ui.input)) else { return }
+    ui.input = prefix + value + tail
+    ui.prompts.cursor = start + text.ByteLen(value)
+}
+
+fn promptKey(&ui screen, key u64) void {
+    match key {
+        1 | homeButton: { ui.prompts.cursor = 0 }
+        5 | endButton: { ui.prompts.cursor = text.ByteLen(ui.input) }
+        8 | 127: { insertPrompt(&ui, "", true) }
+        10: { insertPrompt(&ui, "\n", false) }
+        16 | upKey: { recallPrompt(&ui, true) }
+        14 | downKey: { recallPrompt(&ui, false) }
+        21: { ui.input = "" ui.prompts.cursor = 0 }
+        leftKey: { ui.prompts.cursor = priorRune(ui.input, ui.prompts.cursor) }
+        rightKey: {
+            const ch = unicode.At(ui.input, ui.prompts.cursor)
+            if ch.Valid { ui.prompts.cursor += ch.Width }
+        }
+        _: {
+            if key > 1114111 return
+            if visibleCode(key) != key {
+                ui.lossy = true
+                ui.notice = "Unsupported control. Ctrl+U to reset."
+                return
+            }
+            insertPrompt(&ui, keyText(key), false)
+        }
+    }
+}
+
+fn promptPanel(ui screen, c String, width u64) String {
+    const n = ui.prompts.cursor
+    const total = text.ByteLen(ui.input)
+    const prefix = text.Slice(ui.input, 0, n) else { return "Invalid cursor" }
+    const tail = text.Slice(ui.input, n, total) else { return "Invalid cursor" }
+    const lines = split.Lines(wrapLines(prefix + "▏" + tail, width - 4, false))
+    const before = split.Lines(wrapLines(prefix + "▏", width - 4, false))
+    const currentLine = u64.From(len(before))
+    const rows = ui.height - 7
+    const top = if currentLine > rows { currentLine - rows } else { 0 }
+    var frame = brand(c) + paint(c, aqua) + "   MISSION OBJECTIVE"
+    frame += pos(c, 3) + bar(c, width, f"DRAFT   ${total} / ${promptMax} bytes")
+    for i in 0..rows {
+        const row = top + i
+        if row >= u64.From(len(lines)) break
+        const tint = if row + 1 == currentLine { focusBg } else { baseBg }
+        frame += pos(c, i + 4) + paint(c, tint) + paint(c, light) +
+            cell("  " + lines[usize.From(row)], width)
+    }
+    const hint = if ui.lossy { "Cannot apply. Ctrl+U to reset." }
+    else { "Enter apply   Ctrl+J newline   Esc keep draft" }
+    frame + pos(c, ui.height - 2) + paint(c, panelBg) + paint(c, aqua) +
+        cell("  " + hint, width) + pos(c, ui.height - 1) + paint(c, baseBg) + paint(c, faint) +
+        cell("  Ctrl+P/N history   Ctrl+U clear", width) +
+        pos(c, ui.height) + cell("  " + ui.notice, width)
+}

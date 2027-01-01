@@ -3,17 +3,26 @@ import std.text
 import std.split
 import std.parse
 
-const upKey u64 = 301
-const downKey u64 = 302
-const leftKey u64 = 303
-const rightKey u64 = 304
-const backTab u64 = 305
-const sideKey u64 = 306
-const teamKey u64 = 307
+const upKey u64 = 1114113
+const downKey u64 = 1114114
+const leftKey u64 = 1114115
+const rightKey u64 = 1114116
+const backTab u64 = 1114117
+const sideKey u64 = 1114118
+const teamKey u64 = 1114119
 
-const commandCount u64 = 17
+const pageUp u64 = 1114120
+const pageDown u64 = 1114121
+const homeButton u64 = 1114122
+const endButton u64 = 1114123
+const commandCount u64 = 19
 
 struct screen {
+    prompts prompts
+    pasteBuffer String
+    pasting bool
+    follow bool
+    eventNo u64
     busy bool
     queued String
     token String
@@ -37,6 +46,7 @@ struct screen {
 fn newScreen(width u64, height u64, wizard bool) screen {
     const mode = if wizard { "wizard" } else { "home" }
     screen {
+        pasteBuffer = "" prompts = freshPrompts() pasting = false follow = false eventNo = 0
         busy = false queued = "" token = ""
         width = width height = height page = 0 offset = 0 mode = mode
         menu = 0 stepNo = 0 field = 0 provider = 0 input = "" notice = ""
@@ -47,7 +57,7 @@ fn newScreen(width u64, height u64, wizard bool) screen {
 fn pageName(n u64) String {
     const names = ["overview", "plan", "diff", "verify", "review", "events",
         "config", "activity", "usage", "setup", "help", "start", "step", "authorize",
-        "run", "merge", "cancel"]
+        "run", "merge", "cancel", "pause", "resume"]
     text.Copy(names[usize.From(n)])
 }
 
@@ -58,13 +68,14 @@ fn menuHint(n u64) String {
         "Open the team wizard", "Keyboard shortcuts", "Initialize a mission using policy/",
         "Advance one operation", "Approve plan and local integration",
         "Continue until a gate or completion", "Integrate a checked checkpoint",
-        "Stop at the next controller boundary"]
+        "Stop at the next controller boundary", "Pause at the next controller boundary",
+        "Resume the authorized mission"]
     text.Copy(hints[usize.From(n)])
 }
 
 fn stepName(n u64) String {
-    const names = ["Coder", "Advisor", "Engineering Lead", "Mission authorization",
-        "Budgets", "Git permissions", "Review and audits", "Fallback models", "Review and save"]
+    const names = ["Engineering Lead", "Coder", "Advisor (optional)", "Mission",
+        "Budget", "Git permissions", "Verification", "Arbitrator (optional)", "Review and save"]
     text.Copy(names[usize.From(n)])
 }
 
@@ -109,7 +120,7 @@ fn findMenu(query String, start u64, down bool) u64 {
 
 fn openWizard(&ui screen) void {
     if ui.busy { ui.mode = "home" ui.notice = "Controller busy" return }
-    ui.form = newDraft()
+    if ui.form.previous == "" || exists("mission") { ui.form = newDraft() }
     ui.mode = "wizard"
     ui.stepNo = 0
     ui.offset = 0
@@ -140,6 +151,10 @@ fn menuKey(&ui screen, key u64) void {
 }
 
 fn homeKey(&ui screen, key u64) void {
+    if scrollKey(&ui, key) return
+    if ui.page == 7 && (key == 91 || key == 93) { browseHistory(&ui, key == 91) return }
+    ui.follow = false
+    ui.eventNo = 0
     if key == 47 || key == 13 { ui.mode = "menu" ui.menu = 0 ui.input = "" return }
     if key == 63 { ui.mode = "help" ui.offset = 0 return }
     if key == sideKey || key == 98 { ui.side = !ui.side return }
@@ -147,16 +162,14 @@ fn homeKey(&ui screen, key u64) void {
     if key >= 49 && key <= 57 { ui.page = key - 49 ui.offset = 0 }
     if key == 9 || key == rightKey { ui.page = (ui.page + 1) % 9 ui.offset = 0 }
     if key == backTab || key == leftKey { ui.page = previous(ui.page, 9) ui.offset = 0 }
-    if key == 106 || key == downKey { ui.offset += 1 }
-    if (key == 107 || key == upKey) && ui.offset > 0 { ui.offset -= 1 }
-    if key == 103 { ui.offset = 0 }
+
 }
 
 fn editField(&ui screen) void {
     ui.offset = 0
     ui.lossy = false
     ui.input = ""
-    if ui.stepNo < 3 {
+    if ui.stepNo < 3 || ui.stepNo == 7 {
         ui.mode = "picker"
         ui.provider = 0
         const parts = split.Fields(roleProgram(ui.form, ui.stepNo))
@@ -168,9 +181,8 @@ fn editField(&ui screen) void {
     }
     ui.mode = "edit"
     if ui.stepNo == 3 {
-        ui.input = if ui.field == 0 { text.Copy(ui.form.file) }
-        else { safe(text.Trim(ui.form.objective), 512) }
-        if ui.field == 1 && ui.input != text.Trim(ui.form.objective) { ui.lossy = true }
+        if ui.field == 0 { ui.input = text.Copy(ui.form.file) }
+        else { startPrompt(&ui) }
     }
     if ui.stepNo == 4 { ui.input = text.Copy(ui.form.requests) }
 }
@@ -192,16 +204,19 @@ fn commitField(&ui screen) bool {
     const value = text.Trim(ui.input)
     if value == "" return false
     match ui.stepNo {
-        0 | 1 | 2: { return setRoute(&ui, value) }
+        0 | 1 | 2 | 7: { return setRoute(&ui, value) }
         3: {
             if ui.field == 0 {
                 if !validName(value) return false
                 ui.form.file = text.Copy(value)
-            } else { ui.form.objective = text.Copy(value) }
+            } else {
+                ui.form.objective = text.Copy(value)
+                storePrompt(&ui)
+            }
         }
         4: {
             const n = parse.U64(value) else { return false }
-            if n < 3 || n > 100 return false
+            if n < 3 || n > 1000 return false
             ui.form.requests = text.Copy(value)
         }
         6: {
@@ -214,12 +229,29 @@ fn commitField(&ui screen) bool {
 }
 
 fn editorKey(&ui screen, key u64) void {
-    if key == 27 { ui.mode = "wizard" return }
+    const prompt = objectiveEditor(ui)
+    if key == 27 {
+        if prompt && !ui.lossy {
+            ui.prompts.held = true
+            ui.prompts.scratch = text.Copy(ui.input)
+        }
+        ui.mode = "wizard"
+        return
+    }
     if key == 21 { ui.lossy = false }
-    if key >= 128 && key < 256 || key >= 32 && key < 127 && text.ByteLen(ui.input) >= 512 {
+    if prompt && key != 13 {
+        if !ui.lossy { promptKey(&ui, key) }
+        return
+    }
+    if !prompt && (key >= 128 && key <= 1114111 ||
+        key >= 32 && key < 127 && text.ByteLen(ui.input) >= 512) {
         ui.lossy = true
     }
-    if ui.lossy { ui.notice = "ASCII only, max 512. Ctrl+U to reset." return }
+    if ui.lossy {
+        ui.notice = if prompt { "Prompt rejected. Ctrl+U to reset." }
+        else { "ASCII only, max 512. Ctrl+U to reset." }
+        return
+    }
     if key == 13 || key == 10 {
         if !commitField(&ui) { ui.notice = "Invalid value. Check the format above." return }
         ui.mode = "wizard"
@@ -235,13 +267,18 @@ fn enterStep(&ui screen) void {
         if ui.notice == "" { ui.mode = "confirm" }
         return
     }
-    if ui.stepNo == 5 || ui.stepNo == 7 { ui.offset = 0 ui.stepNo += 1 return }
+    if ui.stepNo == 5 { ui.offset = 0 ui.stepNo += 1 return }
     if ui.form.previous == "" { ui.notice = "Read only / use a fresh workspace" return }
     editField(&ui)
 }
 
 fn wizardKey(&ui screen, key u64) void {
     if key == 27 { ui.mode = "home" return }
+    if key == 21 && ui.form.previous != "" && (ui.stepNo == 2 || ui.stepNo == 7) {
+        if ui.stepNo == 2 { ui.form.advisor = "" } else { ui.form.arbitrator = "" }
+        ui.notice = "Using the Engineering Lead"
+        return
+    }
     if key == 13 || key == 10 { enterStep(&ui) return }
     if ui.stepNo == 3 && (key == downKey || key == upKey || key == 106 || key == 107) {
         ui.offset = 0
@@ -272,9 +309,7 @@ fn handleKey(&ui screen, key u64) bool {
             ui.mode = "wizard"
         }
         "help": {
-            if key == 106 || key == 107 || key == upKey || key == downKey || key == 103 {
-                homeKey(&ui, key)
-            } else { ui.mode = "home" ui.offset = 0 }
+            if !scrollKey(&ui, key) { ui.mode = "home" ui.offset = 0 ui.follow = false }
         }
         _: { homeKey(&ui, key) }
     }
@@ -291,9 +326,10 @@ fn setRoute(&ui screen, value String) bool {
     const route = adapterAt(ui.provider) + " " + value
     if !routeValid(route) return false
     match ui.stepNo {
-        0: { ui.form.coder = text.Copy(route) }
-        1: { ui.form.advisor = text.Copy(route) }
-        _: { ui.form.lead = text.Copy(route) }
+        0: { ui.form.lead = text.Copy(route) }
+        1: { ui.form.coder = text.Copy(route) }
+        2: { ui.form.advisor = text.Copy(route) }
+        _: { ui.form.arbitrator = text.Copy(route) }
     }
     true
 }

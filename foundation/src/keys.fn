@@ -1,0 +1,106 @@
+package gosh.coder
+import std.bytes
+import std.text
+import std.unicode
+
+// A terminal read can split a code point. Keep only a possible UTF-8 suffix.
+// Invalid bytes must not silently turn a paste into executable key bindings.
+fn keyChunk(&tail bytes.Bytes, keys bytes.Bytes) Option<String> {
+    const start = bytes.NewBuilder(1030) else { return .None }
+    var builder = start
+    builder.Write(tail) else { return .None }
+    builder.Write(keys) else { return .None }
+    const data = builder.Finish() else { return .None }
+    const n = data.Len() else { return .None }
+    var end = n
+    while n - end <= 3 {
+        const prefix = data.Slice(0, end) else { return .None }
+        if const valid = prefix.Text() {
+            const extra = data.Slice(end, n) else { return .None }
+            tail.ReplaceWithCopy(extra) else { return .None }
+            return .Some(valid)
+        }
+        if end == 0 break
+        end -= 1
+    }
+    .None
+}
+
+fn escapeKey(data String, i u64) u64 {
+    const prefix = text.ByteAt(data, i) else { return 0 }
+    if prefix != 91 && prefix != 79 return 0
+    const code = text.ByteAt(data, i + 1) else { return 0 }
+    if code == 53 || code == 54 || code == 49 || code == 52 {
+        const end = text.ByteAt(data, i + 2) else { return 0 }
+        if end == 126 return match code { 53: pageUp 54: pageDown 49: homeButton _: endButton }
+    }
+    specialKey(code)
+}
+
+fn pasteText(&ui screen, content String) void {
+    if !objectiveEditor(ui) || ui.lossy {
+        ui.notice = "Paste into the mission objective editor."
+        return
+    }
+    const normalized = text.Replace(text.Replace(content, "\r\n", "\n"), "\r", "\n")
+    var i u64 = 0
+    while i < text.ByteLen(normalized) {
+        const ch = unicode.At(normalized, i)
+        if !ch.Valid || ch.Code != 10 && visibleCode(ch.Code) != ch.Code {
+            ui.lossy = true
+            ui.notice = "Control in paste. Ctrl+U to reset."
+            return
+        }
+        i += ch.Width
+    }
+    insertPrompt(&ui, normalized, false)
+}
+
+// Accumulate a bounded paste separately. End markers may cross reader events.
+// Ignore trailing keypresses in the same event as the closing delimiter.
+fn receivePaste(&ui screen, data String) void {
+    const marker = keyText(27) + "[201~"
+    const body = ui.pasteBuffer + data
+    if const pair = text.Cut(body, marker) {
+        ui.pasting = false
+        ui.pasteBuffer = ""
+        pasteText(&ui, pair.Before)
+        return
+    }
+    const n = text.ByteLen(body)
+    if n > promptMax + 5 {
+        ui.lossy = true
+        ui.notice = "Prompt limit 32 KiB. Ctrl+U to reset."
+        const suffix = text.Slice(body, n - 5, n) else { ui.pasteBuffer = "" return }
+        ui.pasteBuffer = suffix
+        return
+    }
+    ui.pasteBuffer = text.Copy(body)
+}
+
+fn acceptKeys(&ui screen, data String) bool {
+    if ui.pasting { receivePaste(&ui, data) return false }
+    if const pair = text.Cut(data, keyText(27) + "[200~") {
+        ui.pasting = true
+        receivePaste(&ui, pair.After)
+        return false
+    }
+    if !visibleInput(ui, data) return false
+    if ui.width < 42 || ui.height < 12 return !ui.busy
+    var i u64 = 0
+    while i < text.ByteLen(data) {
+        const rune = unicode.At(data, i)
+        if !rune.Valid return false
+        i += rune.Width
+        const code = if rune.Code == 27 { escapeKey(data, i) } else { 0 }
+        if code != 0 {
+            i += 2
+            const end = text.ByteAt(data, i) else { return handleKey(&ui, code) }
+            if end == 126 { i += 1 }
+        }
+        const decoded = if code == 0 { rune.Code } else { code }
+        if handleKey(&ui, decoded) return true
+        if ui.queued != "" return false
+    }
+    false
+}
