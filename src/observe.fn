@@ -1,0 +1,91 @@
+package gosh.coder
+import std.array
+import std.io
+import std.parse
+import std.split
+import std.text
+
+struct subscription {
+    follow bool = false
+    from u64 = 0
+    mission String = ""
+    head String = ""
+    seq u64 = 0
+    chain String = "-"
+}
+
+fn observe(args [String]) i32 {
+    var stream = subscription {}
+    if args[1] != "--json" && args[1] != "--follow" return 2
+    stream.follow = args[1] == "--follow"
+    var hasCursor = false
+    var index usize = 2
+    while index < len(args) {
+        if index + 1 >= len(args) return 2
+        const value = text.Copy(args[index + 1])
+        match args[index] {
+            "--after": {
+                const n = parse.U64(value) else { return 2 }
+                if hasCursor || f"${n}" != value || n > 10000 return 2
+                hasCursor = true
+                stream.from = n
+            }
+            "--mission": {
+                if stream.mission != "" || value == "" return 2
+                stream.mission = text.Copy(value)
+            }
+            _: { return 2 }
+        }
+        index += 2
+    }
+    followEvents(&stream)
+}
+
+extern c fn waitPoll(micros u32) i32 as usleep
+
+fn followEvents(&stream subscription) i32 {
+    while true {
+        const head = read("mission/head")
+        if head == "" return 4
+        if head != stream.head {
+            const result = emitEvents(&stream, head)
+            if result != -1 return result
+            stream.head = text.Copy(head)
+        }
+        if waitPoll(200000) != 0 return 3
+    }
+    0
+}
+
+fn eventJson(s state, entry String) String {
+    const row = split.Fields(entry)
+    "{\"mission\":" + quote(s.id) + f",\"event\":${s.seq},\"type\":" + quote(row[1]) +
+        ",\"time\":" + quote(row[5]) + ",\"detail\":" + quote(row[6]) + "}\n"
+}
+
+// Read exactly the published prefix. The controller may already be writing
+// the next event. Emit only after validating this whole batch against head.
+fn emitEvents(&stream subscription, head String) i32 {
+    const pair = split.Fields(head)
+    if len(pair) != 2 return 4
+    const count = parse.U64(pair[0]) else { return 4 }
+    if count < 1 || count > 10000 || count <= stream.seq return 4
+    var lines = array.New<String>()
+    var s = initial()
+    for i in 1..count + 1 {
+        const entry = read(f"mission/events/${i}")
+        if !foldEntry(&s, "mission", entry, false) return 4
+        if i == stream.seq && s.chain != stream.chain return 4
+        if i > stream.from { lines.Push(eventJson(s, entry)) }
+    }
+    if pair[1] != s.chain return 4
+    if stream.mission != "" && stream.mission != s.id return 6
+    if stream.from > count return 2
+    for line in lines { io.WriteStdoutText(line) else { return 3 } }
+    if !stream.follow || terminalPhase(s.phase) return 0
+    stream.seq = count
+    stream.from = count
+    stream.chain = text.Copy(s.chain)
+    stream.mission = text.Copy(s.id)
+    - 1
+}

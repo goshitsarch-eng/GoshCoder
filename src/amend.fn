@@ -73,6 +73,8 @@ fn loadTerms(&s state, dir String, fields [String], number u64) bool {
         if !text.StartsWith(updated, s.terms) return false
         s.terms = text.Copy(updated)
         s.lastAmendment = number
+        s.taskCount = 0
+        s.hasPlan = false
         s.failures = 0
         s.corrections = 0
         s.lookups = 0
@@ -80,7 +82,13 @@ fn loadTerms(&s state, dir String, fields [String], number u64) bool {
     }
     if fields[1] == "planned" {
         const name = planName(s)
-        if digest(read(dir + "/" + name)) != fields[4] return false
+        const planText = read(dir + "/" + name)
+        if digest(planText) != fields[4] return false
+        for line in split.Lines(planText) {
+            if !text.StartsWith(line, "TASK ") break
+            s.taskCount += 1
+        }
+        s.hasPlan = true
         s.planFile = text.Copy(name)
     }
     true

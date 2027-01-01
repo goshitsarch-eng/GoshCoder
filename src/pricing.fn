@@ -33,21 +33,19 @@ fn validEstimate(account String) bool {
 
 // An attempt remains reserved even when the provider reports zero tokens,
 // the controller restarts, or an earlier dispatch never returned a response.
-fn tokenAllowance(s state) bool {
-    const perCall = term("tokens", 1) else { return true }
-    const ceiling = term("tokens", 2) else { return false }
+fn tokenIssue(s state) String {
+    const perCall = term("tokens", 1) else { return "" }
+    const ceiling = term("tokens", 2) else { return "Invalid token reservation." }
     if (s.attempts + 1) * perCall > ceiling {
-        print("Mission token reservation limit reached.")
-        return false
+        return "Mission token reservation limit reached."
     }
     for i in 1..s.seq + 1 {
         const count = parse.U64(read(f"mission/tokens-${i}")) else { continue }
         if count > perCall {
-            print(f"Event ${i} exceeded its token reservation. Further calls stopped.")
-            return false
+            return f"Event ${i} exceeded its token reservation. Further calls stopped."
         }
     }
-    true
+    ""
 }
 
 fn measuredCost(i u64, role String, total u64) Option<u64> {

@@ -87,12 +87,30 @@ fn reserved(s state, key String) Option<u64> {
     .Some(total)
 }
 
-fn reservation(s state, role String, label String) Option<String> {
+struct allocationCheck {
+    issue String = ""
+    message String = ""
+    detail String = ""
+}
+
+fn invalidLedger() allocationCheck {
+    allocationCheck { issue = "ledger-invalid" message = "Check finance policy and reservations." }
+}
+
+// A read-only preflight shared by status and the actual dispatch boundary.
+fn reservation(s state, role String) allocationCheck {
+    const group = billingGroup(role)
+    const label = match group {
+        "@ollama" | "@openai-local" | "@native" | "@codex" | "@claude" | "sandbox": text.Copy(group)
+        _: if transportKnown(group) { text.Copy(group) } else { "unsupported" }
+    }
     const detail = "reserved " + label
-    if !exists("policy/finance") return .Some(detail)
-    if fingerprint() != s.policy || !tokenAllowance(s) return .None
+    if !exists("policy/finance") return allocationCheck { detail = detail }
+    if fingerprint() != s.policy return invalidLedger()
+    const token = tokenIssue(s)
+    if token != "" return allocationCheck { issue = "token-limit" message = token }
     const account = allocation(role)
-    const price = term(account, 1) else { return .None }
+    const price = term(account, 1) else { return invalidLedger() }
     const keys = ["mission", text.Copy(account), text.Copy(label),
         providerKey(role), modelKey(role)]
     for key in keys {
@@ -100,15 +118,16 @@ fn reservation(s state, role String, label String) Option<String> {
         const column usize = if key == account { 2 } else { 1 }
         const cap = term(key, column) else {
             if key == label || key == providerKey(role) || key == modelKey(role) continue
-            return .None
+            return invalidLedger()
         }
-        const spent = reserved(s, key) else { return .None }
+        const spent = reserved(s, key) else { return invalidLedger() }
         if spent + price > cap {
-            print("Financial limit reached for " + key)
-            return .None
+            return allocationCheck {
+                issue = "financial-cap" message = "Financial limit reached for " + key
+            }
         }
     }
-    .Some(detail + f" ${price}")
+    allocationCheck { detail = detail + f" ${price}" }
 }
 
 fn financePlan() String {

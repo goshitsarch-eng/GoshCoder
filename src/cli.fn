@@ -7,7 +7,8 @@ fn help() i32 {
     print("GoshCoder   |   Local engineering missions")
     print("  mission /ABSOLUTE/NEW/WORKSPACE REF OBJECTIVE CHECK LEAD CODER PATH...")
     print("  Use - for stdin or @FILE for an objective. Prefix removable paths with -.")
-    print("  Context   discover [--json | search TEXT [PATH] | show PATH | attach PATH... | clear]")
+    print("  Context   discover [--json | search TEXT [PATH] | show PATH]")
+    print("            discover instructions | attach PATH... | clear")
     print("            attach NAME [ABSOLUTE_FILE]  (default stdin)")
     print("            context7 NAME PORT /OWNER/LIBRARY QUESTION  (local MCP)")
     print("  Recheck   reconcile /ABSOLUTE/NEW/WORKSPACE  (after source changes)")
@@ -17,6 +18,7 @@ fn help() i32 {
     print("  Amend     amend OBJECTIVE   Then replan and authorize again")
     print("  Control   run  step  pause  resume  cancel  recover  merge  export  archive")
     print("  Inspect   tui  overview  status [--json]  history  events")
+    print("            tasks [--json]  events --json|--follow [--after N] [--mission ID]")
     print("            diff  verify  review  usage  activity  transcript EVENT")
     print("  Catalog   catalog DATA_DIRECTORY PROVIDER MODEL")
     print("  Records   report [--jsonl]  sessions  session ID [PANEL | --jsonl]  restore ID")
@@ -63,6 +65,7 @@ fn statusJson() i32 {
         ",\"verificationCurrent\":" + tested + ",\"approvalCurrent\":" + approved +
         ",\"actualMicrousd\":" + charges.actual +
         ",\"reservedMicrousd\":" + reservedJson(s) +
+        progressJson(s, valid == "true") +
         ",\"cost\":null,\"policyMatches\":" + valid + "}"
     print(data)
     0
@@ -83,14 +86,14 @@ fn recordsQuery(args [String]) i32 {
 }
 
 fn query(args [String]) i32 {
+    const monitor = monitorQuery(args)
+    if monitor >= 0 return monitor
     if args[0] == "profile" return profileCommand(args)
     if args[0] == "clients" return clientReport(args)
     const records = recordsQuery(args)
     if records >= 0 return records
     if len(args) == 4 && args[0] == "catalog" return catalog(args[1], args[2], args[3])
     if len(args) == 2 && args[0] == "transcript" return transcript(args[1])
-    if len(args) == 2 && args[0] == "status" && args[1] == "--json" return statusJson()
-    if len(args) == 2 && args[0] == "events" && args[1] == "--json" return jsonEvents()
     if len(args) != 1 return 2
     match args[0] {
         "doctor": { return doctor() }
@@ -137,13 +140,10 @@ fn teamInfo() i32 {
     0
 }
 
-fn jsonEvents() i32 {
-    const s = replay(false) else { return 4 }
-    for i in 1..s.seq + 1 {
-        const row = split.Fields(read(f"mission/events/${i}"))
-        if len(row) < 7 return 4
-        print("{\"mission\":" + quote(s.id) + f",\"event\":${i},\"type\":" + quote(row[1]) +
-            ",\"time\":" + quote(row[5]) + ",\"detail\":" + quote(row[6]) + "}")
-    }
-    0
+fn monitorQuery(args [String]) i32 {
+    if len(args) == 2 && args[0] == "status" && args[1] == "--json" return statusJson()
+    if len(args) == 1 && args[0] == "tasks" return tasksCommand(false)
+    if len(args) == 2 && args[0] == "tasks" && args[1] == "--json" return tasksCommand(true)
+    if len(args) > 1 && args[0] == "events" return observe(args)
+    - 1
 }

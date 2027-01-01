@@ -10,7 +10,7 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `catalog DATA_DIRECTORY PROVIDER MODEL` | Look up bundled metadata. Availability depends on the service. |
 | `wizard`, `tui` | Create a private project from committed HEAD, edit simple settings or open the dashboard. |
 | `discover [--json]`, `discover search TEXT [PATH]`, `discover show PATH` | Inspect project files without calling a model. |
-| `discover attach PATH...`, `discover clear` | Choose [read-only context](discovery.md) before setup. |
+| `discover instructions`, `discover attach PATH...`, `discover clear` | Choose [read-only context](discovery.md) before setup. |
 | `attach NAME [ABSOLUTE_FILE]` | Copy a small operator-supplied text document into private policy before setup. Without a path, read standard input. |
 | `context7 NAME PORT /OWNER/LIBRARY QUESTION` | [Query a local Context7 server](discovery.md#query-a-local-context7-server) and attach the text before setup. |
 | `clients [probe [claude]] [--json]` | List client executables on absolute PATH entries. The explicit probe checks pinned Codex or Claude Code flags. |
@@ -21,8 +21,10 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `setup`, `step`, `plan`, `authorize` | Initialize the record, advance one operation, show the plan or approve it. |
 | `run`, `resume`, `pause`, `cancel` | Drive the controller, clear pause and continue, request pause or request cancellation. |
 | `status [--json]`, `overview`, `config` | Read a snapshot, mission summary or bound policy. |
+| `tasks [--json]` | Show ordered project assignments and their state. |
 | `activity`, `transcript EVENT` | Show the last or a selected model exchange. |
 | `history`, `events [--json]`, `logs` | Show the journal or its event summary. JSON events print one object per line and exit. |
+| `events --follow [--after N] [--mission ID]` | Follow published events until the mission reaches a terminal state. |
 | `diff`, `verify`, `review` | Show the candidate diff, latest check or verdict. Verify is an inspection command. |
 | `usage`, `settle EVENT MICROUSD`, `extend-requests COUNT` | Inspect reservations, record a terminal receipt or explicitly add requests. |
 | `profile economy\|balanced\|quality\|sustained\|custom` | Choose [review intervals and correction limits](../CONFIGURATION.md#choose-how-often-the-lead-reviews-work) before setup. |
@@ -30,6 +32,33 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `reconcile WORKSPACE` | [Prepare an updated draft](../CONFIGURATION.md#when-the-source-advances) after the original branch moves. Requires a new absolute directory. |
 | `recover`, `archive` | Reconcile one unpublished event or archive a terminal record. |
 | `import PATH PROFILE [TOKEN]` | Preview or confirm import of a profile's maxCalls only, before setup. |
+
+## Monitor an unattended run
+
+Open a second terminal in the private workspace. These commands do not acquire the writer lock, spend a request or change the mission.
+
+```sh
+goshcoder status --json
+goshcoder tasks
+goshcoder events --follow
+```
+
+`events --json` reads a snapshot. Both JSON modes write one object per published event with a mission ID, one-based event number, event type, Unix time as a decimal string and a short detail code. They exclude proposal text and transcripts. Use `--after N` to skip the first N events. Supply `--mission ID` using the ID from status to resume a particular stream. The ID and the number of the last event you processed form a cursor.
+
+The follower checks for changes every 200 ms. It waits across operator approval, pause, budget holds and controller restarts. Press Ctrl-C to detach without cancelling the mission. It exits successfully on `merged`, `blocked`, `cancelled` or `diverged`. Inspect that final event before assuming integration. A cursor beyond the head returns 2. A missing mission or broken journal returns 4. A mismatched mission ID on a valid initial snapshot returns 6. Archive only after the observer has read the final event. A crash between writing an event and publishing its head leaves the event invisible to observers until `recover`.
+
+`status --json` includes the following fields in addition to the revision, evidence flags, request totals and charges.
+
+| Field | Meaning |
+| --- | --- |
+| `detail` | Short reason for entering this phase. Extending requests leaves it unchanged. |
+| `blocker` | Current hold such as `paused`, `requests-exhausted`, `call-cap`, `financial-cap`, `token-limit`, a changed evidence or policy code, or the terminal failure reason. Null means no detected hold. Authorization is a separate phase. |
+| `remainingRequests` | Unused request count. Other limits still apply. |
+| `nextRequestRole` | Logical role at the next dispatch boundary, or null if the next step does not dispatch. An absent Advisor or Arbitrator uses the Lead. |
+| `totalAssignments`, `remainingAssignments` | Published project plan counts. Both are null while awaiting a replacement plan. Remaining includes the current task. |
+| `activeAssignment` | One-based task number or null while awaiting authorization, before planning and after a terminal event. |
+
+`tasks --json` outputs the same array as `report` under `tasks`. Provisional assignments have passed their checks. Integration requires a final verdict on the whole tree. Amending a plan retains only the verified prefix until replanning. Task text may contain private requirements.
 
 ## Exit status
 

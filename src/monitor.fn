@@ -1,0 +1,133 @@
+package gosh.coder
+import std.text
+import std.split
+
+// A replacement plan has no total until the planner publishes it. Only the
+// prefix already verified on the retained tree survives that interval.
+fn visibleAssignments(s state) u64 {
+    if s.taskCount == 0 return s.completedTasks
+    s.taskCount
+}
+
+fn activeAssignment(s state) u64 {
+    if s.phase == "planned" || terminalPhase(s.phase) return 0
+    if s.taskCount <= s.completedTasks return 0
+    s.completedTasks + 1
+}
+
+fn taskState(s state, n u64) String {
+    if n <= completionCount(s) {
+        if s.phase == "merged" return "integrated"
+        return "provisional"
+    }
+    if terminalPhase(s.phase) return "unfinished"
+    if n == activeAssignment(s) return "current"
+    "pending"
+}
+
+fn tasksCommand(json bool) i32 {
+    const s = replay(false) else { return 4 }
+    if json {
+        print(assignmentSummary("mission", s))
+        return 0
+    }
+    var n u64 = 0
+    for line in split.Lines(activePlan(s)) {
+        if n >= visibleAssignments(s) || !text.StartsWith(line, "TASK ") break
+        n += 1
+        print(f"${n}  " + taskState(s, n) + "  " + safe(line, 1048576))
+    }
+    0
+}
+
+fn nextDispatch(s state) String {
+    match s.phase {
+        "setup" | "amended" | "plan-pending": "planning"
+        "authorized": if s.carryPlan { "" } else { "coding" }
+        "revision" | "milestone": "coding"
+        "verified" | "review-pending": "reviewing"
+        "disputed": "arbitrating"
+        _: ""
+    }
+}
+
+fn blocker(s state, valid bool) String {
+    if s.phase == "blocked" return text.Copy(s.detail)
+    if s.phase == "diverged" return "diverged"
+    if terminalPhase(s.phase) return ""
+    if exists("mission/stop") return "stop-requested"
+    if paused(s) return "paused"
+    if expired(s) return "deadline"
+    if !valid return "policy-changed"
+    if !retryCurrent(s) return "revision-evidence-changed"
+    if s.approvalHash != "" && !approvalCurrent(s) return "approval-changed"
+    if s.verificationHash != "" && !verificationCurrent(s) return "verification-changed"
+    dispatchBlocker(s)
+}
+
+fn dispatchBlocker(s state) String {
+    const dispatchPhase = nextDispatch(s)
+    if dispatchPhase == "" return ""
+    if s.attempts >= requestLimit(s) return "requests-exhausted"
+    if !withinBudget(s, dispatchPhase) return "call-cap"
+    const check = reservation(s, roleOf(dispatchPhase))
+    text.Copy(check.issue)
+}
+
+fn assignmentLine(s state) String {
+    const total = s.taskCount
+    const done = completionCount(s)
+    if total == 0 {
+        if s.completedTasks > 0 return f"${s.completedTasks} provisional. No current plan."
+        return ""
+    }
+    if s.phase == "merged" return f"${done}/${total} integrated"
+    if done > total return "Inconsistent task count"
+    const n = activeAssignment(s)
+    if n == 0 return f"${done}/${total} provisional   ${total - done} remaining"
+    f"Assignment ${n}/${total}   ${total - done} remaining\n" + safe(taskAt(s, n - 1), 160)
+}
+
+fn assignmentText(s state) String {
+    const line = assignmentLine(s)
+    const issue = blocker(s, fingerprint() == s.policy)
+    if issue == "" return line
+    const tip = match issue {
+        "requests-exhausted": "Inspect usage before extend-requests."
+        "call-cap": "Inspect the role and provider caps in config."
+        "financial-cap" | "token-limit" | "ledger-invalid": "Inspect reservations in usage."
+        "diverged": "Preserve the checkpoint and inspect main."
+        "paused": "Use resume to continue."
+        "policy-changed": "Restore the authorized policy."
+        "deadline": "The mission time limit has elapsed."
+        "stop-requested": "Waiting for a controller boundary."
+        _: "Inspect events, verify and review."
+    }
+    const prefix = if line == "" { "" } else { line + "\n" }
+    prefix + "Hold   " + safe(issue, 80) + "   " + tip
+}
+
+fn nullable(value String) String {
+    if value == "" return "null"
+    quote(value)
+}
+
+fn progressJson(s state, valid bool) String {
+    const n = activeAssignment(s)
+    const total = s.taskCount
+    const done = completionCount(s)
+    const limit = requestLimit(s)
+    const available = if limit > s.attempts { limit - s.attempts } else { 0 }
+    const remaining = if total > 0 && done <= total { f"${total - done}" } else { "null" }
+    const active = if n > 0 { f"${n}" } else { "null" }
+    const count = if total > 0 { f"${total}" } else { "null" }
+    ",\"detail\":" + quote(s.detail) + ",\"blocker\":" + nullable(blocker(s, valid)) +
+        f",\"totalAssignments\":${count},\"remainingAssignments\":${remaining}" +
+        f",\"activeAssignment\":${active},\"remainingRequests\":${available}" +
+        ",\"nextRequestRole\":" + nullable(roleOf(nextDispatch(s)))
+}
+
+fn showProgress(s state) void {
+    const detail = assignmentText(s)
+    if detail != "" { print(detail) }
+}

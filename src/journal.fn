@@ -22,6 +22,9 @@ struct state {
     terms String = ""
     lastAmendment u64 = 0
     planFile String = "plan"
+    hasPlan bool = false
+    taskCount u64 = 0
+    detail String = ""
     failures u64 = 0
     corrections u64 = 0
     arbitrations u64 = 0
@@ -158,27 +161,36 @@ fn foldDir(dir String, count u64, history bool) Option<state> {
     var s = initial()
     for i in 0..count {
         const entry = read(f"${dir}/events/${i + 1}")
-        const pair = split.Lines(entry)
-        if len(pair) != 2 || digest(pair[0]) != pair[1] return .None
-        const fields = split.Fields(pair[0])
-        if len(fields) < 7 || fields[0] != s.chain || !allowed(s.phase, fields[1]) return .None
-        if i > 0 && (fields[2] != s.base || fields[3] != s.policy) return .None
-        if fields[1] == "setup" && !validOriginal(dir, fields) return .None
-        if !loadTerms(&s, dir, fields, i + 1) return .None
-        if fields[1] == "authorized" && fields[4] != s.object return .None
-        rememberEvidence(&s, fields[1], fields[4])
-        if history { print(pair[0]) }
-        if !progress(&s, fields, pair[1]) return .None
-        s.seq = i + 1
-        if fields[1] != "allowance" { s.phase = text.Copy(fields[1]) }
-        s.base = text.Copy(fields[2])
-        s.policy = text.Copy(fields[3])
-        s.object = text.Copy(fields[4])
-        s.chain = text.Copy(pair[1])
-        if fields[1] == "arbitrating" { s.arbitrations += 1 }
-        if reserves(s.phase) { s.attempts += 1 }
+        if !foldEntry(&s, dir, entry, history) return .None
     }
     .Some(s)
+}
+
+fn foldEntry(&s state, dir String, entry String, history bool) bool {
+    const pair = split.Lines(entry)
+    if len(pair) != 2 || digest(pair[0]) != pair[1] return false
+    const fields = split.Fields(pair[0])
+    if len(fields) < 7 || fields[0] != s.chain || !allowed(s.phase, fields[1]) return false
+    if s.seq > 0 && (fields[2] != s.base || fields[3] != s.policy) return false
+    if fields[1] == "setup" && !validOriginal(dir, fields) return false
+    const number = s.seq + 1
+    if !loadTerms(&s, dir, fields, number) return false
+    if fields[1] == "authorized" && fields[4] != s.object return false
+    rememberEvidence(&s, fields[1], fields[4])
+    if history { print(pair[0]) }
+    if !progress(&s, fields, pair[1]) return false
+    s.seq += 1
+    if fields[1] != "allowance" {
+        s.phase = text.Copy(fields[1])
+        s.detail = text.Copy(fields[6])
+    }
+    s.base = text.Copy(fields[2])
+    s.policy = text.Copy(fields[3])
+    s.object = text.Copy(fields[4])
+    s.chain = text.Copy(pair[1])
+    if fields[1] == "arbitrating" { s.arbitrations += 1 }
+    if reserves(s.phase) { s.attempts += 1 }
+    true
 }
 
 fn validTransfer(&s state, fields [String]) bool {

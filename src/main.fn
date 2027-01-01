@@ -71,6 +71,7 @@ fn control(cmd String) i32 {
         }
         if cmd == "status" || cmd == "history" {
             showStatus(s)
+            if cmd == "status" { showProgress(s) }
             return 0
         }
         const stop = preflight(s, cmd)

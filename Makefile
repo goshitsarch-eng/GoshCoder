@@ -34,6 +34,8 @@ test: build
 ifeq ($(shell uname -s),Linux)
 	python3 tests/resilience.py
 	python3 tests/descriptors.py
+	python3 tests/monitor.py
+	python3 tests/azure.py
 endif
 	python3 tests/terminal.py
 	python3 tests/finance.py

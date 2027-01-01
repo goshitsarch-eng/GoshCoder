@@ -92,15 +92,10 @@ fn archivedPanel(args [String]) i32 {
 fn assignmentSummary(dir String, s state) String {
     var items = ""
     var n u64 = 0
-    const done = completionCount(s)
     for line in split.Lines(read(dir + "/" + s.planFile)) {
-        if !text.StartsWith(line, "TASK ") break
+        if n >= visibleAssignments(s) || !text.StartsWith(line, "TASK ") break
         n += 1
-        const progress = if n <= done {
-            if s.phase == "merged" { "integrated" } else { "provisional" }
-        } else if terminalPhase(s.phase) { "unfinished" }
-        else if n == done + 1 && s.phase != "planned" { "current" }
-        else { "pending" }
+        const progress = taskState(s, n)
         if items != "" { items += "," }
         items += f"{\"number\":${n}," + "\"state\":" + quote(progress) +
             ",\"assignment\":" + quote(line) + "}"
