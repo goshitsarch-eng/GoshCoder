@@ -87,11 +87,31 @@ fn criterionStatus(name String, seq u64) String {
     "unavailable"
 }
 
+// A raw check result can outlive the proposal it describes. Distinguish
+// observed results from acceptance of the current whole-mission candidate.
+fn criterionAssessment(s state, last String, whole bool, approved bool, stale bool) String {
+    if stale return "stale"
+    if s.phase == "merged" && approved return "integrated"
+    if terminalPhase(s.phase) return "blocked"
+    if approved return "approved"
+    if whole return "awaiting-review"
+    if last == "pending" || s.lastAmendment >= s.testedAt return "pending"
+    if s.phase == "revision" && text.StartsWith(s.retryReason, "verification-exit-") &&
+        last != "passed" return "failed"
+    "unconfirmed"
+}
+
 fn showCriteria(machine bool) i32 {
     const s = replay(false) else { return 4 }
     if s.policy != fingerprint() || read("policy/criteria") != read("mission/criteria") return 6
-    const current = verificationCurrent(s) && !s.interim
-    const included = if current { "true" } else { "false" }
+    const verified = verificationCurrent(s)
+    const whole = verified && !s.interim
+    const approved = whole && approvalCurrent(s)
+    const stale = !retryCurrent(s) || s.verificationHash != "" && !verified ||
+        s.approvalHash != "" && !approved || s.phase == "merged" && current() != s.object
+    const included = if whole && !stale { "true" } else { "false" }
+    const advice = if stale { "Inspect changed evidence or local branch before proceeding." }
+    else { nextAction(s) }
     var rows = ""
     if exists("policy/criteria") {
         for line in split.Lines(text.Trim(read("mission/criteria"))) {
@@ -100,19 +120,26 @@ fn showCriteria(machine bool) i32 {
             if name == "" return 4
             const baseline = criterionStatus(name, s.baselineAt)
             const last = criterionStatus(name, s.testedAt)
+            const assessment = criterionAssessment(s, last, whole, approved, stale)
             if !machine {
-                print(parts[0] + "  " + baseline + " -> " + last + "   " + safe(parts[1], 512))
+                print(parts[0] + "  " + baseline + " -> " + last + "   " + assessment +
+                    "   " + safe(parts[1], 512))
             }
             if rows != "" { rows += "," }
             rows += "{\"id\":" + quote(parts[0]) + ",\"requirement\":" + quote(parts[1]) +
-                ",\"baseline\":" + quote(baseline) + ",\"latest\":" + quote(last) + "}"
+                ",\"baseline\":" + quote(baseline) + ",\"latest\":" + quote(last) +
+                ",\"assessment\":" + quote(assessment) + "}"
         }
     }
     if machine {
         print("{\"mission\":" + quote(s.id) + f",\"testEvent\":${s.testedAt}" +
+            ",\"phase\":" + quote(s.phase) + ",\"nextAction\":" + quote(advice) +
             ",\"verificationCurrent\":" + included + ",\"criteria\":[" + rows + "]}")
     } else if rows == "" { print("No additional criteria configured.") }
-    else if !current { print("No current whole-mission verification.") }
+    else {
+        if !whole || stale { print("No current whole-mission verification.") }
+        print(advice)
+    }
     0
 }
 

@@ -30,6 +30,7 @@ else {projects.emit(weak)}; fi''')
         result = json.loads(self.cli('criteria','--json'))
         self.assertFalse(result['verificationCurrent'])
         self.assertEqual([c['latest'] for c in result['criteria']], ['passed','failed'])
+        self.assertEqual([c['assessment'] for c in result['criteria']], ['unconfirmed','failed'])
         self.assertIn('gate=criterion-manual', (self.journal/'test').read_text())
         self.assertNotIn(' reviewing ', self.cli('history'))
         self.cli('run')
@@ -92,6 +93,46 @@ else {projects.emit(weak)}; fi''')
             (self.policy/'criteria').write_text(rows)
             self.cli('setup',code=1)
             self.assertFalse(self.journal.exists())
+
+    def test_checks_are_not_acceptance_until_review_and_integration(self):
+        self.init()
+        (self.policy/'criteria').write_text(self.checks)
+        self.start()
+
+        def inspect(phase, status):
+            before = self.snapshot()['requests']
+            report = json.loads(self.cli('criteria', '--json'))
+            self.assertEqual(report['phase'], phase)
+            self.assertEqual([row['assessment'] for row in report['criteria']], [status]*2)
+            self.assertTrue(report['nextAction'])
+            self.assertEqual(before, self.snapshot()['requests'])
+            return report
+
+        inspect('authorized', 'pending')
+        self.cli('step')
+        self.cli('step')
+        inspect('verified', 'awaiting-review')
+        self.cli('step')
+        inspect('approved', 'approved')
+        review = self.journal/'review'
+        accepted = review.read_bytes()
+        review.write_bytes(b'changed')
+        self.assertFalse(inspect('approved', 'stale')['verificationCurrent'])
+        review.write_bytes(accepted)
+        self.cli('run')
+        self.assertTrue(inspect('merged', 'integrated')['verificationCurrent'])
+        self.git('update-ref', 'refs/heads/main', self.base, cwd=self.work)
+        self.assertFalse(inspect('merged', 'stale')['verificationCurrent'])
+
+    def test_passing_checks_do_not_hide_a_blocked_review(self):
+        self.init(lead="""if grep -q 'Actual Git diff' "$1"; then echo UNABLE
+else echo 'TASK resolve'; fi""")
+        (self.policy/'criteria').write_text(self.checks)
+        self.start()
+        self.cli('run', code=5)
+        result = json.loads(self.cli('criteria', '--json'))
+        self.assertEqual([row['latest'] for row in result['criteria']], ['passed']*2)
+        self.assertEqual([row['assessment'] for row in result['criteria']], ['blocked']*2)
 
     def test_interim_gate_is_not_whole_mission_acceptance(self):
         self.init(lead="""if grep -q 'Actual Git diff' "$1"; then echo APPROVE

@@ -187,7 +187,7 @@ printf '%s\t%s\t%s\n' \
 
 Use up to 12 rows, 32 KiB total and 48 bytes per identifier. The normal verification command still runs on each assignment. Each extra command gets an independent clean snapshot during planning and on every proposed final tree. Changes made by one command disappear before the next. A nonzero exit blocks acceptance even if every other check passed.
 
-Run `goshcoder criteria` or `goshcoder criteria --json` to compare baseline and latest outcomes. Pending items have no recorded result at that test event. Check `verificationCurrent` before relying on a successful result. Full captured logs are saved as `mission/criterion-ID-EVENT` and included in the JSON Lines report. Keep the original logs intact for review and integration.
+Run `goshcoder criteria` or `goshcoder criteria --json` to compare baseline and latest outcomes. The `latest` field reports the raw check outcome. The separate `assessment` field tracks progress from `pending` through `awaiting-review`, `approved` and `integrated`. A rejected proposal can still have passing checks. The report marks these `unconfirmed` or `blocked`, identifies a `failed` criterion during repair and marks changed acceptance evidence or a moved integrated branch `stale`. Check the mission `phase`, `verificationCurrent` and `nextAction` before relying on a successful result. Full captured logs are saved as `mission/criterion-ID-EVENT` and included in the JSON Lines report. Keep the original logs intact for review and integration.
 
 ## Keep surrounding source intact
 
