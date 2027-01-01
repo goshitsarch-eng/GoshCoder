@@ -6,6 +6,9 @@ import std.io
 import std.terminal
 import foundation.worker
 
+extern c fn watchTerminal() i32 as gc_watch_terminal
+extern c fn terminalSignal() i32 as gc_terminal_signal
+
 // Keep terminal control sequences in the renderer. File contents are untrusted.
 fn identity(role String) String {
     const config = text.Trim(roleSettings(role))
@@ -53,10 +56,10 @@ fn section(s state, name String) String {
             specialistLabel() + "\nAdvisor  " + identity("advisor") +
             "\nArbitrator  " + identity("arbitrator") + "\nVerification    policy/verify" +
             "\nCaps            " + read("policy/caps") +
-            "\nRequest cap     " + read("policy/requests") + "\nPolicy digest   " + s.policy
+            f"\nRequest cap     ${requestLimit(s)}" + "\nPolicy digest   " + s.policy
         _: f"Mission     ${s.id}\nBase        ${s.base}\n" +
             f"State       ${s.phase}\nEvent       ${s.seq}\n" +
-            f"Requests    ${s.attempts} / ${limit()}     Cost unknown\n" +
+            f"Requests    ${s.attempts} / ${requestLimit(s)}     Cost unknown\n" +
             nextAction(s) + "\nTarget      main (local only)\nFile        " + assignmentScope() +
             "\n\n" + read("policy/objective") + "\n\n" + timeline(s)
     }
@@ -130,6 +133,13 @@ fn updateScreen(&ui screen, event keyEvent) bool {
     false
 }
 
+fn pauseToken(cmd String, token String) String {
+    if cmd != "run" && cmd != "resume" && cmd != "step" return ""
+    const s = replay(false) else { return "" }
+    if s.chain != token return ""
+    text.Copy(s.id)
+}
+
 task display($keys Receiver<keyEvent>, size terminal.Size, $esc String, wizard bool) screen {
     const pool = worker.NewPool(1)
     const Channel { sender receiver } = channel<String>(1)
@@ -138,13 +148,22 @@ task display($keys Receiver<keyEvent>, size terminal.Size, $esc String, wizard b
     var ui = newScreen(u64.From(size.Columns), u64.From(size.Rows), wizard)
     var last = ""
     var dirty = true
+    var running = ""
     while true {
+        if terminalSignal() != 0 {
+            if !ui.busy return ui
+            if running != "" {
+                discard invokeCli("pause", running)
+                running = ""
+            }
+        }
         if ui.queued != "" {
             const cmd = replace ui.queued with ""
             if cmd == "cancel" || cmd == "pause" {
                 ui.notice = invokeCli(cmd, ui.token)
             } else {
                 ui.busy = true
+                running = pauseToken(cmd, ui.token)
                 pool.Start(spawn commandJob($cmd, text.Copy(ui.token), sender.clone()))
             }
         }
@@ -156,6 +175,7 @@ task display($keys Receiver<keyEvent>, size terminal.Size, $esc String, wizard b
         }
         select {
             const event = inbox.receive(): {
+                if terminalSignal() != 0 continue
                 dirty = true
                 if updateScreen(&ui, event) return ui
             }
@@ -172,6 +192,7 @@ task display($keys Receiver<keyEvent>, size terminal.Size, $esc String, wizard b
 }
 
 fn dashboard(wizard bool) i32 {
+    if watchTerminal() != 1 return 3
     const opened = terminal.Open() else { return 2 }
     const terminal.Terminal { Size Reader Controller } = opened
     var controller = Controller
@@ -188,6 +209,8 @@ fn dashboard(wizard bool) i32 {
     discard io.WriteStdoutText(esc + "[?2004l" + esc + "[?25h" + esc + "[?1049l")
     discard controller.Close()
     pool.Shutdown()
+    const interrupted = terminalSignal()
+    if interrupted != 0 return 128 + interrupted
     if ui.save {
         const issue = saveDraft(ui.form)
         if issue != "" { print(issue) return 1 }
@@ -207,7 +230,7 @@ fn nextAction(s state) String {
     if exists("mission/stop") && !terminalPhase(s.phase) return "Stop requested"
     if paused(s) return "Pause requested. Use /resume to continue."
     if !terminalPhase(s.phase) && expired(s) return "Deadline reached. See /events."
-    if s.phase == "revision" && s.attempts >= limit() return "Request cap reached. See /usage."
+    if s.phase == "revision" && s.attempts >= requestLimit(s) return "Request limit. See /usage."
     match s.phase {
         "planning": "Engineering Lead is planning the mission."
         "coding": "Coder is preparing a proposal."

@@ -3,6 +3,7 @@ import fcntl
 import os
 import pty
 import select
+import signal
 import shutil
 import struct
 import subprocess as sp
@@ -39,17 +40,19 @@ class Terminal(unittest.TestCase):
             self.proc.kill()
         self.proc.wait(timeout=3)
 
-    def see(self,token,keys=b''):
+    def see(self,token,keys=b'',chunk=65536):
         if keys:
             os.write(self.master,keys)
         data=b''
         end=time.monotonic()+4
         while time.monotonic()<end:
             if select.select([self.master],[],[],.1)[0]:
-                data+=os.read(self.master,65536)
+                data+=os.read(self.master,chunk)
                 if token in data:
                     return data
-            if self.proc.poll() is not None:break
+            # A child can exit before its final PTY bytes have drained.
+            elif self.proc.poll() is not None:
+                break
         self.fail((token,data[-350:]))
 
     def quit(self):
@@ -73,6 +76,37 @@ class Terminal(unittest.TestCase):
                 self.see(destination, key)
                 self.quit()
                 self.assertEqual(termios.tcgetattr(self.slave), original)
+
+    def test_signal_restores_terminal(self):
+        original = termios.tcgetattr(self.slave)
+        for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+            with self.subTest(sig=sig):
+                self.start('wizard')
+                self.see(b'Step 1/9')
+                self.assertNotEqual(termios.tcgetattr(self.slave), original)
+                self.proc.send_signal(sig)
+                restored = self.see(b'\x1b[?1049l')
+                self.assertIn(b'\x1b[?2004l', restored)
+                self.assertIn(b'\x1b[?25h', restored)
+                self.assertEqual(self.proc.wait(timeout=3), 128 + sig)
+                self.assertEqual(termios.tcgetattr(self.slave), original)
+
+    def test_interrupt_pauses_running_mission(self):
+        original = termios.tcgetattr(self.slave)
+        (self.policy/'coder').write_text('sleep 2; echo 42')
+        for cmd in ('setup', 'step', 'authorize'):
+            self.cli(cmd)
+        self.start()
+        self.see(b'q quit')
+        self.see(b'Ctrl+Y confirm', b'/run\r')
+        self.see(b'  coding   |', b'\x19')
+        self.proc.terminate()
+        self.see(b'\x1b[?1049l')
+        self.assertEqual(self.proc.wait(timeout=3), 128 + signal.SIGTERM)
+        self.assertEqual(termios.tcgetattr(self.slave), original)
+        self.assertIn(b'Paused', self.cli('status'))
+        self.cli('resume')
+        self.assertIn(b'merged', self.cli('status'))
 
     def test_compact_action_guidance(self):
         self.resize(12,42)
@@ -332,7 +366,7 @@ class Terminal(unittest.TestCase):
         self.see(b'Step 1/9')
         self.see(b'Ctrl+S',b'9\r')
         (self.policy/'requests').write_text('7')
-        self.see(b'Workspace changed',b'\x13')
+        self.see(b'Workspace changed',b'\x13',chunk=1)
         self.assertEqual(self.proc.wait(timeout=4),1)
         self.assertEqual((self.policy/'requests').read_text(),'7')
 

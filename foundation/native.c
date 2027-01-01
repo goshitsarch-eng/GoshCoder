@@ -75,3 +75,28 @@ int gc_linux_x64(void) {
     return 0;
 #endif
 }
+
+// The TUI process opts in. POSIX exec resets caught signals before launching
+// a controller child. Never call terminal APIs or allocate in a handler.
+#include <signal.h>
+#include <stdatomic.h>
+_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "terminal flags must be signal safe");
+static atomic_int terminal_signal;
+
+static void request_exit(int signo) {
+    atomic_store_explicit(&terminal_signal, signo, memory_order_relaxed);
+}
+
+int gc_watch_terminal(void) {
+    struct sigaction action = {0};
+    action.sa_handler = request_exit;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    return sigaction(SIGINT, &action, NULL) == 0 &&
+           sigaction(SIGTERM, &action, NULL) == 0 &&
+           sigaction(SIGHUP, &action, NULL) == 0;
+}
+
+int gc_terminal_signal(void) {
+    return atomic_load_explicit(&terminal_signal, memory_order_relaxed);
+}

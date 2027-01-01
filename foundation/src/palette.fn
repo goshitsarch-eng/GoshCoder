@@ -51,15 +51,22 @@ fn shade(line String) String {
     light
 }
 
+fn compactRole(role String) String {
+    const value = identity(role)
+    if !routeValid(value) return text.Copy(value)
+    const fields = split.Fields(value)
+    fields[1] + "  /  " + fields[2]
+}
+
 fn sidebar(s state) String {
     const test = if verificationCurrent(s) { "Passed" } else { "No current pass" }
     const review = if approvalCurrent(s) { "Approved" } else { "No approval" }
     const main = if s.phase == "merged" { "Integrated" } else { "Local only" }
-    var usage = f"${s.attempts} of ${limit()} reserved"
+    var usage = f"${s.attempts} of ${requestLimit(s)} reserved"
     if fingerprint() != s.policy { usage = "Policy changed" }
-    const lead = identity("lead")
-    const coder = identity("coder")
-    const advisor = identity("advisor")
+    const lead = compactRole("lead")
+    const coder = compactRole("coder")
+    const advisor = compactRole("advisor")
     "ENGINEERING TEAM\n\nEngineering Lead\n" + lead + "\n\nCoder\n" + coder +
         "\n\nAdvisor\n" + advisor + "\n\nMISSION\n" +
         f"State      ${s.phase}\nTests      ${test}\nReview     ${review}\n" +
@@ -89,7 +96,7 @@ fn railIndex(i u64, rows u64) u64 {
 
 fn sideRow(c String, lines [String], i u64, s state, width u64) String {
     const start = paint(c, panelBg)
-    if i == 19 return start + gauge(c, s.attempts, limit(), width)
+    if i == 19 return start + gauge(c, s.attempts, requestLimit(s), width)
     if i >= u64.From(len(lines)) return start + cell("", width)
     const value = text.Copy(lines[usize.From(i)])
     const color = match i {
@@ -212,7 +219,7 @@ fn mainPanel(&ui screen, c String, s state, width u64) String {
     const title = pageName(ui.page)
     const phase = if s.id == "" { "idle" }
     else if paused(s) { "paused" } else { text.Copy(s.phase) }
-    const status = f"  ${phase}   |   ${s.attempts}/${limit()} requests   |   main"
+    const status = f"  ${phase}   |   ${s.attempts}/${requestLimit(s)} requests   |   main"
     var frame = brand(c) + paint(c, faint) + cell("   /   ENGINEERING", width - 24) +
         paint(c, aqua) + "  LOCAL ONLY"
     frame += pos(c, 2) + paint(c, aqua) + cell(status, width)
@@ -326,4 +333,3 @@ fn wordBreak(value String, i u64, column u64, width u64) bool {
     const length = nextWord(value, i + 1, width)
     column > 0 && length > 0 && length <= width && column + 1 + length > width
 }
-
