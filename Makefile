@@ -21,6 +21,7 @@ test: build
 	python3 tests/stream.py
 	python3 tests/discovery.py
 	python3 tests/attachments.py
+	python3 tests/context7.py
 	python3 tests/clients.py
 	python3 tests/claude.py
 	python3 tests/sessions.py

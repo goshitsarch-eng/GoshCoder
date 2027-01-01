@@ -9,6 +9,7 @@ fn help() i32 {
     print("  Use - for stdin or @FILE for an objective. Prefix removable paths with -.")
     print("  Context   discover [--json | search TEXT [PATH] | show PATH | attach PATH... | clear]")
     print("            attach NAME [ABSOLUTE_FILE]  (default stdin)")
+    print("            context7 NAME PORT /OWNER/LIBRARY QUESTION  (local MCP)")
     print("  Recheck   reconcile /ABSOLUTE/NEW/WORKSPACE  (after source changes)")
     print("  Routes    doctor  team  providers  models  clients [probe [claude]] [--json]")
     print("  Start     wizard  setup  step  plan  config  authorize")

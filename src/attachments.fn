@@ -21,7 +21,7 @@ fn documentText(body String) bool {
     true
 }
 
-// Project workspaces are currently Linux-only. Use raw stat fields, never a
+// External documents are Linux-only. Use raw stat fields, never a
 // shell, and refuse links, non-regular files or externally writable inputs.
 fn documentMode(path String, stored bool) bool {
     const kind = fs.Kind(path) else { return false }
@@ -112,8 +112,7 @@ fn attachmentContext() Option<String> {
         raw + "\nEND DOCUMENTS\n")
 }
 
-fn saveDocument(name String, body String) bool {
-    if !documentText(body) return false
+fn availableDocument(name String) bool {
     const prior = attachmentPolicy() else { return false }
     const lines = split.Lines(prior)
     if len(lines) >= 8 return false
@@ -121,6 +120,12 @@ fn saveDocument(name String, body String) bool {
         const pair = text.Cut(line, " ") else { return false }
         if text.Lower(pair.Before) == text.Lower(name) return false
     }
+    true
+}
+
+fn saveDocument(name String, body String) bool {
+    if !documentText(body) || !availableDocument(name) return false
+    const prior = attachmentPolicy() else { return false }
     const encoded = documentLine(name, body)
     const data = prior + encoded + "\n"
     if text.ByteLen(data) > 65536 return false

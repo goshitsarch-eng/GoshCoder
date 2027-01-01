@@ -12,6 +12,7 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `discover [--json]`, `discover search TEXT [PATH]`, `discover show PATH` | Inspect project files without calling a model. |
 | `discover attach PATH...`, `discover clear` | Choose [read-only context](discovery.md) before setup. |
 | `attach NAME [ABSOLUTE_FILE]` | Copy a small operator-supplied text document into private policy before setup. Without a path, read standard input. |
+| `context7 NAME PORT /OWNER/LIBRARY QUESTION` | [Query a local Context7 server](discovery.md#query-a-local-context7-server) and attach the text before setup. |
 | `clients [probe [claude]] [--json]` | List client executables on absolute PATH entries. The explicit probe checks pinned Codex or Claude Code flags. |
 | `amend OBJECTIVE` | Add a requirement to a project, then replan and authorize again. Accepts text, `@FILE` or `-`. |
 | `report`, `sessions`, `session ID` | Read a JSON mission report, list archives or read an archived report. |

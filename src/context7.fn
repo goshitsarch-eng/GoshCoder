@@ -1,0 +1,141 @@
+package gosh.coder
+import std.fs
+import std.json
+import std.parse
+import std.split
+import std.text
+
+// Operator only, before setup. Stateless Streamable HTTP, one response per
+// request. No endpoint discovery, credential forwarding or model tool loop.
+const mcpVersion = "2025-06-18"
+
+fn mcpPayload(raw String) String {
+    const data = text.Replace(raw, "\r\n", "\n")
+    if !text.EndsWith(data, "\n\n") return ""
+    var body = ""
+    for row in split.Lines(data) {
+        if row == "" || row == "event: message" || text.StartsWith(row, ":") continue
+        if text.StartsWith(row, "id:") continue
+        if body != "" || !text.StartsWith(row, "data:") return ""
+        const value = text.Slice(row, 5, text.ByteLen(row)) else { return "" }
+        body = text.Trim(value)
+    }
+    body
+}
+
+fn mcpResponse(raw String, notification bool) String {
+    const response = text.Cut(raw, "\r\n\r\n") else { return "" }
+    const headers = split.Lines(text.Lower(response.Before))
+    if len(headers) == 0 return ""
+    const status = split.Fields(headers[0])
+    if len(status) < 2 return ""
+    var mime = ""
+    for line in headers {
+        if text.StartsWith(line, "mcp-session-id:") return ""
+        if !text.StartsWith(line, "content-type:") continue
+        if mime != "" return ""
+        const part = text.Cut(line, ":") else { return "" }
+        const types = split.Split(part.After, ";")
+        if len(types) == 0 return ""
+        mime = text.Trim(types[0])
+    }
+    if notification {
+        if status[1] == "202" && response.After == "" return "accepted"
+        return ""
+    }
+    if status[1] != "200" return ""
+    if mime == "text/event-stream" return mcpPayload(response.After)
+    if mime == "application/json" return text.Copy(response.After)
+    ""
+}
+
+fn mcpPost(port u64, data String, notice bool) String {
+    const result = execute("/usr/bin/curl", ["-q", "--noproxy", "*", "--silent",
+            "--include", "--max-time", "20", "--max-filesize", "131072",
+            "-H", "Accept: application/json, text/event-stream",
+            "-H", "Content-Type: application/json",
+            "-H", "MCP-Protocol-Version: " + mcpVersion, "--data-raw", text.Copy(data),
+            f"http://127.0.0.1:${port}/mcp"], 21000)
+    if result.code != 0 return ""
+    mcpResponse(result.body, notice)
+}
+
+fn rpcString(&fields json.Object, key String) String {
+    const raw = fields.Take(key) else { return "" }
+    match raw { Text(value): value _: "" }
+}
+
+fn mcpResult(raw String, id String) Option<own json.Object> {
+    const root = json.Parse(raw) else { return .None }
+    var envelope = match root { Object(value): value _: { return .None } }
+    if rpcString(&envelope, "jsonrpc") != "2.0" || rpcString(&envelope, "id") != id return .None
+    const result = envelope.Take("result") else { return .None }
+    if envelope.Len() != 0 return .None
+    match result { Object(value): .Some(value) _: .None }
+}
+
+fn mcpStart(port u64) bool {
+    const hello = "{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"method\":\"initialize\"," +
+        "\"params\":{\"protocolVersion\":" + quote(mcpVersion) + ",\"capabilities\":{}," +
+        "\"clientInfo\":{\"name\":\"goshcoder\",\"version\":\"0.1.0-dev\"}}}"
+    const root = mcpResult(mcpPost(port, hello, false), "init") else { return false }
+    var fields = root
+    if rpcString(&fields, "protocolVersion") != mcpVersion return false
+    const caps = fields.Take("capabilities") else { return false }
+    match property($caps, "tools") { Object(_): {} _: { return false } }
+    const ack = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+    mcpPost(port, ack, true) == "accepted"
+}
+
+fn mcpText($result own json.Object) String {
+    var fields = result
+    if const error = fields.Take("isError") {
+        match error { Bool(flag): { if flag return "" } _: { return "" } }
+    }
+    const raw = fields.Take("content") else { return "" }
+    var items = match raw { Array(list): list _: { return "" } }
+    if items.Len() > 32 return ""
+    var body = ""
+    while items.Len() > 0 {
+        const block = items.PopFront() else { return "" }
+        var data = match block { Object(value): value _: { return "" } }
+        if rpcString(&data, "type") != "text" return ""
+        const piece = rpcString(&data, "text")
+        if !documentText(piece) return ""
+        if body != "" { body += "\n" }
+        body += piece
+    }
+    body
+}
+
+fn contextLookup(port u64, library String, question String) String {
+    if !mcpStart(port) return ""
+    const call = "{\"jsonrpc\":\"2.0\",\"id\":\"docs\",\"method\":\"tools/call\"," +
+        "\"params\":{\"name\":\"query-docs\",\"arguments\":{\"libraryId\":" +
+        quote(library) + ",\"query\":" + quote(question) + "}}}"
+    const value = mcpResult(mcpPost(port, call, false), "docs") else { return "" }
+    const body = mcpText($value)
+    if body == "" return ""
+    "Context7 " + library + "\nQuery " + question + "\n\n" + body
+}
+
+fn contextCommand(args [String]) i32 {
+    if len(args) != 5 || !attachmentName(args[1]) return 2
+    const port = parse.U64(args[2]) else { return 2 }
+    if port < 1024 || port > 65535 || !text.StartsWith(args[3], "/") return 2
+    const path = text.Slice(args[3], 1, text.ByteLen(args[3])) else { return 2 }
+    if !validName(path) || !text.Contains(path, "/") return 2
+    if !documentText(args[4]) || text.ByteLen(args[4]) > 2048 return 2
+    if hostPlatform() != 2 || !projectMode() || exists("mission") return 1
+    const policy = fs.Kind("policy") else { return 1 }
+    match policy { Directory: {} _: { return 1 } }
+    if git(["rev-parse", "--is-bare-repository"]) != "true" return 1
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    if exists("mission") || !projectMode() || !availableDocument(args[1]) return 1
+    const body = contextLookup(port, args[3], args[4])
+    if body == "" || !saveDocument(args[1], body) {
+        print("No document saved. Check the local Context7 MCP server, ID and response limits.")
+        return 1
+    }
+    0
+}

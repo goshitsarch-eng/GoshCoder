@@ -81,3 +81,17 @@ Each command prints the document name and SHA-256 digest in base64url. The plan 
 - A file argument must be a canonical absolute path outside the workspace to a regular file you own, with a single link and mode 400, 440, 444, 600, 640 or 644. Keep source directories under your control. For standard input you choose the byte stream yourself, so the source path and its permissions cannot be checked.
 
 Documents appear in prompts as quoted, untrusted reference text. They grant no permission to write paths or run commands. They stay outside the Git tree and verification checkout. Treat the workspace, including transcripts, as private.
+
+## Query a local Context7 server
+
+This optional Linux command calls one documentation tool before setup. Use a trusted, running [Context7 MCP server](https://github.com/upstash/context7/tree/master/packages/mcp) with stateless HTTP on loopback. Configure any account with the server. Provide a library ID you have already resolved. For example, if the server listens on port 3000, run this in the private workspace.
+
+```sh
+goshcoder context7 protocol.md 3000 /upstash/context7 'What arguments does query-docs accept?'
+```
+
+The local server receives the library ID and question and may forward them to a remote service. Leave out secrets and private source. The command line can appear in process lists and shell history. The server may consume quota outside the mission budget. No project files, roles or account headers are sent by the controller.
+
+Review `policy/attachments` before setup. The question and returned text become a single untrusted document under the limits above. A model cannot run this lookup or change the selected library during a mission.
+
+The client posts to `http://127.0.0.1:PORT/mcp` using MCP 2025-06-18, with a 20-second timeout per exchange. It initializes, acknowledges and calls only `query-docs`. It accepts JSON or a single complete SSE message with one data line. Stateful sessions, redirects, binary blocks and tool errors are refused. Use `attach` with a reviewed excerpt if your service needs another transport.

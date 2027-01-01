@@ -88,6 +88,7 @@ fn main(args [String]) i32 {
     if len(args) > 0 && args[0] == "amend" return amendCommand(args)
     if (len(args) == 3 || len(args) == 4) && args[0] == "import" return migrate(args)
     if len(args) > 0 && args[0] == "attach" return attachDocument(args)
+    if len(args) > 0 && args[0] == "context7" return contextCommand(args)
     if len(args) > 0 && args[0] == "discover" return discover(args)
     if len(args) > 0 && args[0] == "mission" return createMission(args)
     if len(args) == 0 {
