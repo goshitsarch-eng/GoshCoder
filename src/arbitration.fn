@@ -43,6 +43,29 @@ fn dispute(source String) String {
     digest(approval(source) + digest(read("mission/feedback")))
 }
 
+// The feedback, candidate and reports are mutable until a revision event
+// names the exact inputs to the next attempt. Allowance changes preserve it.
+fn retrySeal() String {
+    digest(dispute(read("mission/source")) + digest(read("mission/baseline")))
+}
+
+fn retryCurrent(s state) bool {
+    if s.phase != "revision" || !projectMode() return true
+    if s.retryEvidence != "" return s.retryEvidence == retrySeal()
+    if s.retryReason == "opinion-recorded" return digest(read("mission/feedback")) == s.object
+    true
+}
+
+fn arbitrationIssue() String {
+    const feedback = read("mission/feedback")
+    if !text.StartsWith(feedback, "Required check failed. Compare the original baseline:") {
+        return feedback
+    }
+    "The latest failed check is shown in TEST above. Trace the proposed correction through " +
+        "a concrete failing case. Identify where the current approach goes wrong. " +
+        "Do not repeat a failed implementation."
+}
+
 // A second opinion may inform a revision. Only another full pass can approve it.
 fn arbitrate(s state) bool {
     const source = read("mission/source")
@@ -52,7 +75,7 @@ fn arbitrate(s state) bool {
     const prompt = activePlan(s) + refs + "\nBASE\n" + read("mission/original") +
         "\nPROPOSAL\n" + source + "\nTEST\n" + excerpt(read("mission/test")) +
         "\nFINDINGS\n" + read("mission/review") + "\nOBJECTION OR FAILURE\n" +
-        read("mission/feedback") + decisionInstructions()
+        arbitrationIssue() + decisionInstructions()
     const result = dispatch("arbitrator", prompt, s.seq + 1)
     if result.code != 0 || text.Trim(result.body) == "" {
         return recordNext("arbitrating", "revision", "-", "arbitrator-unavailable")
@@ -60,6 +83,7 @@ fn arbitrate(s state) bool {
     if exists("policy/decisions") && !validDecision(result.body) {
         return recordNext("arbitrating", "blocked", digest(result.body), "invalid-decision")
     }
+    if dispute(read("mission/source")) != s.object return false
     const feedback = read("mission/feedback") + "\nSECOND OPINION\n" + result.body
     if !write("mission/feedback", feedback) return false
     recordNext("arbitrating", "revision", digest(feedback), "opinion-recorded")

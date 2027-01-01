@@ -112,7 +112,7 @@ fn credentials(before String) String {
 }
 
 fn fingerprint() String {
-    var data = optionalPolicy()
+    var data = cadencePolicy(optionalPolicy())
     if data == "" return ""
     for name in ["objective", "file", "requests", "lead", "coder", "advisor", "verify"] {
         const content = roleSettings(name)

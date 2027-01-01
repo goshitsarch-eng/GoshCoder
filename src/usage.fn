@@ -104,7 +104,8 @@ fn usageText(s state) String {
         known += count
         body += f"${i}   ${role}   ${adapter}   ${count}\n"
     }
-    body + f"Known tokens ${known}   Missing reports ${missing}   Cost unknown" + financeReport(s)
+    body + f"Known tokens ${known}   Missing reports ${missing}   Cost unknown" +
+        financeReport(s) + limitUsage(s)
 }
 
 // Keep the raw provider response out of financial records. A reported total

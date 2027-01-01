@@ -56,6 +56,7 @@ fn transferPolicy(dest String, goal String) bool {
         "final", "confirm", "check-timeout", "repository", "ref", "requests", "deadline",
         "finance", "tokens", "models", "caps", "decisions", "local-timeout", "standby",
         "structured", "single-task", "context", "library", "attachments", "stream",
+        "revisions", "arbitrations", "review-every", "profile",
         "codex", "claude", "apple-project"] {
         const path = "policy/" + name
         if !exists(path) continue

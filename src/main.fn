@@ -50,6 +50,10 @@ fn preflight(s state, cmd String) i32 {
         if expired(s) { print("Mission deadline reached.") return 8 }
     }
     if s.policy != fingerprint() { print("Policy changed. Execution refused.") return 6 }
+    if !retryCurrent(s) {
+        print("Revision evidence changed. Restore the original evidence before retrying.")
+        return 6
+    }
     - 1
 }
 

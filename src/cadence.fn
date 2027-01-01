@@ -1,0 +1,54 @@
+package gosh.coder
+import std.parse
+import std.text
+
+// Optional milestone reviews supplement the mandatory final review.
+fn cadencePolicy(before String) String {
+    if before == "" || !validProfile() return ""
+    var data = text.Copy(before)
+    if exists("policy/profile") {
+        data = digest(data + "profile" + digest(read("policy/profile")))
+    }
+    if !exists("policy/review-every") return data
+    if !projectMode() return ""
+    const raw = read("policy/review-every")
+    const n = parse.U64(text.Trim(raw)) else { return "" }
+    if n > 256 return ""
+    digest(data + "review-every" + digest(raw))
+}
+
+fn cadencePlan() String {
+    const raw = correctionSetting("review-every")
+    var line = ""
+    if exists("policy/profile") { line = "\nProfile " + text.Trim(read("policy/profile")) }
+    if raw == "" return line
+    const n = parse.U64(raw) else { return "" }
+    if n == 0 return line + "\nReview the final result only."
+    line + f"\nReview every ${n} assignment(s) and the final result."
+}
+
+fn reviewDue(s state) bool {
+    const n = parse.U64(correctionSetting("review-every")) else { return false }
+    n > 0 && (s.completedTasks + 1) % n == 0
+}
+
+fn milestone(s state, source String, phase String) bool {
+    const ref = "refs/gosh/tasks/" + s.id + f"/${s.completedTasks + 1}"
+    if git(["rev-parse", "--verify", text.Copy(ref)]) != s.tree {
+        if !checkedGit(["update-ref", "--no-deref", text.Copy(ref), text.Copy(s.tree), ""]) {
+            return false
+        }
+    }
+    const seal = if phase == "reviewing" { approval(source) } else { evidence(source) }
+    recordNext(phase, "milestone", s.tree, seal)
+}
+
+fn reviewDirection(s state) String {
+    if s.interim {
+        const assignment = taskAt(s, s.completedTasks)
+        return "\nIntermediate review. Assess the following assignment and check previous work " +
+            "for regressions. Later assignments are still pending. " +
+            "APPROVE alone advances to the next assignment only.\n" + assignment + "\n"
+    }
+    "\nCheck the entire original objective and every task. APPROVE alone if complete. "
+}

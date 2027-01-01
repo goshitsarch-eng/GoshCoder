@@ -13,6 +13,7 @@ fn help() i32 {
     print("  Recheck   reconcile /ABSOLUTE/NEW/WORKSPACE  (after source changes)")
     print("  Routes    doctor  team  providers  models  clients [probe [claude]] [--json]")
     print("  Start     wizard  setup  step  plan  config  authorize")
+    print("  Profile   profile economy|balanced|quality|sustained|custom   (before setup)")
     print("  Amend     amend OBJECTIVE   Then replan and authorize again")
     print("  Control   run  step  pause  resume  cancel  recover  merge  export  archive")
     print("  Inspect   tui  overview  status [--json]  history  events")
@@ -82,6 +83,7 @@ fn recordsQuery(args [String]) i32 {
 }
 
 fn query(args [String]) i32 {
+    if args[0] == "profile" return profileCommand(args)
     if args[0] == "clients" return clientReport(args)
     const records = recordsQuery(args)
     if records >= 0 return records

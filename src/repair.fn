@@ -2,38 +2,102 @@ package gosh.coder
 import std.split
 import std.text
 
-// On the first failed check, detect a two-file answer that accidentally
-// overwrote one distinct module with a copy of the other. Only narrow the
-// next local schema when the opening line identifies a unique source.
-fn repairPath(s state) String {
-    if s.phase != "revision" || s.failures != 1 || s.testedAt + 1 != s.seq return ""
+// Limit each local retry to one file when either a copy or a traceback
+// identifies a target. All checks still run against the combined tree.
+fn repairPath(s state, job String) String {
+    if s.phase != "revision" || s.failures < 1 || s.failures > 2 return ""
+    if s.failures == 2 && s.focus == "" return ""
+    if !text.StartsWith(s.retryReason, "verification-exit-") return ""
     if !exists("policy/structured") || s.tree == "" return ""
     const route = split.Fields(roleSettings("coder"))
     if len(route) != 3 || route[0] != "@openai-local" return ""
     const rows = split.Lines(fileList())
     if len(rows) != 2 || text.StartsWith(rows[0], "-") || text.StartsWith(rows[1], "-") return ""
+    const copied = duplicatePath(s, rows)
+    if copied == "-" || copied != "" && s.failures > 1 return ""
+    if copied != "" return copied
+    // A trace can only narrow an existing assignment. Prefer the current
+    // trace. A baseline stub may no longer throw after the first proposal.
+    const current = traceFile(read("mission/test"), rows)
+    // Permit exactly one follow-up for the other file, and only if a
+    // fresh traceback unambiguously names it. Never alternate indefinitely.
+    if s.failures == 2 && (current == "" || current == s.focus) return ""
+    const path = if current == "" { traceFile(read("mission/baseline"), rows) }
+    else { text.Copy(current) }
+    if path == "" || path == "-" || leadTask(s, job, path) == "" return ""
+    const before = original(s.anchor, path) else { return "" }
+    const after = original(s.tree, path) else { return "" }
+    if before == after return ""
+    text.Copy(path)
+}
+
+fn traceFile(report String, rows [String]) String {
+    var found = ""
+    for path in rows {
+        if text.Contains(report, "File " + quote("/project/" + path) + ", line ") {
+            if found != "" return "-"
+            found = text.Copy(path)
+        }
+    }
+    found
+}
+
+fn mentionsPath(line String, path String) bool {
+    var plain = text.Copy(line)
+    for mark in ["`", "\"", "'", ",", ":", "(", ")", "[", "]"] {
+        plain = text.Replace(plain, mark, " ")
+    }
+    for word in split.Fields(plain) {
+        if word == path || word == path + "." return true
+    }
+    false
+}
+
+fn leadTask(s state, job String, path String) String {
+    if mentionsPath(job, path) return text.Copy(job)
+    if !exists("policy/single-task") return ""
+    const marker = "\nOBJECTIVE\n" + goalText(s) + "\nLEAD\n"
+    const start = text.Cut(activePlan(s), marker) else { return "" }
+    const lead = text.Cut(start.After, "\nSCOPE (- permits removal)\n") else { return "" }
+    for line in split.Lines(lead.Before) {
+        if text.StartsWith(line, "TASK ") && mentionsPath(line, path) return text.Copy(line)
+    }
+    ""
+}
+
+fn duplicatePath(s state, rows [String]) String {
     const first = original(s.tree, rows[0]) else { return "" }
     const second = original(s.tree, rows[1]) else { return "" }
     if first != second return ""
-    const header = text.Cut(text.Trim(first), "\n") else { return "" }
-    if text.ByteLen(header.Before) < 8 return ""
+    const header = text.Cut(text.Trim(first), "\n") else { return "-" }
+    if text.ByteLen(header.Before) < 8 return "-"
     const a = original(s.anchor, rows[0]) else { return "" }
     const b = original(s.anchor, rows[1]) else { return "" }
     const left = text.StartsWith(text.Trim(a) + "\n", header.Before + "\n")
     const right = text.StartsWith(text.Trim(b) + "\n", header.Before + "\n")
-    if left == right return ""
+    if left == right return "-"
     if left { text.Copy(rows[1]) } else { text.Copy(rows[0]) }
 }
 
 fn repairPrompt(s state, path String, refs String, job String) String {
     const originalText = original(s.anchor, path) else { return "" }
-    const reason = read("mission/feedback")
+    const reason = read("mission/test")
     const lines = split.Lines(reason)
     var diagnostic = ""
     for row in lines {
-        if text.Contains(row, path) || text.Contains(row, "Error:") {
-            if text.ByteLen(diagnostic) + text.ByteLen(row) <= 1024 { diagnostic += row + "\n" }
+        if text.Contains(row, path) || text.Contains(row, "Error:") || text.EndsWith(row, "Error") {
+            if text.ByteLen(diagnostic) + text.ByteLen(row) < 1024 { diagnostic += row + "\n" }
         }
+    }
+    if diagnostic == "" { diagnostic = excerpt(reason) + "\n" }
+    if duplicatePath(s, split.Lines(fileList())) == "" {
+        const taskLine = leadTask(s, job, path)
+        if taskLine == "" return ""
+        return "Original objective\n" + goalText(s) + refs +
+            "\nLatest verification failed\n" + diagnostic +
+            "Only replace " + path + ". Other changes are retained. " +
+            "Start from this original file and keep its declarations and docstrings.\n" +
+            "{" + quote(path) + ": " + quote(originalText) + "}\n" + taskLine
     }
     "Original objective\n" + goalText(s) + "\nAssignment\n" + job + refs +
         "\nLatest failure\n" + diagnostic +

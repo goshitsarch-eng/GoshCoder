@@ -16,11 +16,17 @@ struct state {
     confirmedAt u64 = 0
     confirmed bool = false
     carryPlan bool = false
+    retryEvidence String = ""
+    retryReason String = ""
     extra u64 = 0
     terms String = ""
     lastAmendment u64 = 0
     planFile String = "plan"
     failures u64 = 0
+    corrections u64 = 0
+    arbitrations u64 = 0
+    focus String = ""
+    interim bool = false
     lookups u64 = 0
     started u64 = 0
     seq u64
@@ -66,7 +72,8 @@ fn allowed(before String, after String) bool {
             after == "revision"
         "verified" | "review-pending": after == "reviewing"
         "confirming": after == "verified" || after == "revision" || after == "disputed"
-        "reviewing": after == "confirming" || after == "review-pending" || after == "approved" ||
+        "reviewing": after == "milestone" || after == "confirming" || after == "review-pending" ||
+            after == "approved" ||
             after == "revision" || after == "disputed"
         "disputed": after == "arbitrating"
         "arbitrating": after == "revision"
@@ -95,8 +102,11 @@ fn record(s state, phase String, object String, detail String) bool {
     if exists(path) return false
     const stamp = time.Now().Unix()
     const line = f"${s.chain} ${phase} ${s.base} ${s.policy} ${object} ${stamp} ${detail}"
-    const hash = digest(line)
-    if hash == "" || !write(path, line + "\n" + hash) return false
+    const entry = if phase == "revision" && projectMode() {
+        line + " " + retrySeal()
+    } else { text.Copy(line) }
+    const hash = digest(entry)
+    if hash == "" || !write(path, entry + "\n" + hash) return false
     if !write("mission/head", f"${n} ${hash}") return false
     print(f"${n}  ${phase}  ${detail}")
     true
@@ -165,6 +175,7 @@ fn foldDir(dir String, count u64, history bool) Option<state> {
         s.policy = text.Copy(fields[3])
         s.object = text.Copy(fields[4])
         s.chain = text.Copy(pair[1])
+        if fields[1] == "arbitrating" { s.arbitrations += 1 }
         if reserves(s.phase) { s.attempts += 1 }
     }
     .Some(s)
@@ -180,7 +191,7 @@ fn validTransfer(&s state, fields [String]) bool {
 }
 
 fn progress(&s state, fields [String], hash String) bool {
-    if !validTransfer(&s, fields) return false
+    if !validTransfer(&s, fields) || !reviewTransition(&s, fields) return false
     if text.StartsWith(fields[6], "retry-provider-") { s.unavailable += 1 }
     if fields[1] == "planned" || fields[1] == "generated" { s.unavailable = 0 }
     if fields[1] == "allowance" {
@@ -198,7 +209,8 @@ fn progress(&s state, fields [String], hash String) bool {
         s.started = stamp
     }
     if fields[1] == "generated" && fields[6] == "tree" {
-        if len(fields) != 8 return false
+        if len(fields) != 8 && len(fields) != 9 return false
+        s.focus = if len(fields) == 9 { text.Copy(fields[8]) } else { "" }
         s.tree = text.Copy(fields[7])
     }
     if fields[1] == "milestone" {
@@ -206,17 +218,40 @@ fn progress(&s state, fields [String], hash String) bool {
         s.anchor = text.Copy(s.tree)
         s.completedTasks += 1
         s.failures = 0
+        s.corrections = 0
         s.lookups = 0
     }
-    if fields[1] == "revision" { return countRevision(&s, fields[6]) }
+    if fields[1] == "revision" { return countRevision(&s, fields) }
     true
 }
 
-fn countRevision(&s state, reason String) bool {
+fn reviewTransition(&s state, fields [String]) bool {
+    const next = text.Copy(fields[1])
+    if next == "verified" && s.phase == "testing" {
+        s.interim = fields[6] == "assignment-passed"
+    }
+    if next == "milestone" && s.phase == "reviewing" {
+        if !s.interim || fields[4] != s.tree return false
+    }
+    if next == "approved" && s.interim return false
+    if next == "generated" || next == "milestone" || next == "amended" {
+        s.interim = false
+        s.verificationHash = ""
+    }
+    true
+}
+
+fn countRevision(&s state, fields [String]) bool {
+    if len(fields) > 8 return false
+    const reason = text.Copy(fields[6])
+    s.retryReason = text.Copy(reason)
+    s.retryEvidence = if len(fields) == 8 { text.Copy(fields[7]) } else { "" }
     if reason == "library" {
         s.lookups += 1
         return s.lookups <= 3
     }
+    if reason != "interrupted" && !text.StartsWith(reason, "retry-provider-") &&
+        reason != "arbitrator-unavailable" { s.corrections += 1 }
     s.failures += 1
     true
 }
