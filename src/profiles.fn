@@ -1,0 +1,90 @@
+package gosh.coder
+import std.fs
+import std.text
+
+// A profile selects defaults only. Explicit policy files stay authoritative
+// across changes of profile and remain untouched when returning to custom.
+const profilePath = "policy/profile"
+
+fn presetValue(profile String, name String) String {
+    const values = match profile {
+        "economy": ["2", "1", "0"]
+        "balanced": ["6", "6", "3"]
+        "quality": ["8", "12", "1"]
+        "sustained": ["5", "24", "10"]
+        _: { return "" }
+    }
+    match name {
+        "revisions": text.Copy(values[0])
+        "arbitrations": text.Copy(values[1])
+        "review-every": text.Copy(values[2])
+        _: ""
+    }
+}
+
+// An absent preset is valid. Refuse malformed or linked records instead of
+// treating them as absent and silently changing the effective policy.
+fn selectedProfile() Option<String> {
+    const kind = fs.Kind(profilePath) else { return .None }
+    match kind {
+        Missing: { return .Some("") }
+        File: {}
+        _: { return .None }
+    }
+    if !projectMode() || !actualDir("policy") return .None
+    const raw = fs.ReadTextSync(profilePath, 32) else { return .None }
+    const name = text.Trim(raw)
+    if raw != name && raw != name + "\n" return .None
+    if presetValue(name, "revisions") == "" return .None
+    .Some(name)
+}
+
+fn validProfile() bool {
+    const name = selectedProfile() else { return false }
+    discard name
+    true
+}
+
+fn profileSetting(name String) String {
+    const profile = selectedProfile() else { return "" }
+    presetValue(profile, name)
+}
+
+fn profileDraft() bool {
+    const mission = fs.Kind("mission") else { return false }
+    match mission { Missing: {} _: { return false } }
+    if !actualDir("policy") || git(["rev-parse", "--is-bare-repository"]) != "true" return false
+    const files = fs.Kind("policy/files") else { return false }
+    match files { File: true _: false }
+}
+
+fn profileCommand(args [String]) i32 {
+    if len(args) != 2 || args[1] != "custom" && presetValue(args[1], "revisions") == "" {
+        print("Use profile economy, balanced, quality, sustained or custom.")
+        return 2
+    }
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    if !profileDraft() {
+        print("Choose a profile in the private project workspace before setup.")
+        return 1
+    }
+    const previous = selectedProfile() else {
+        print("Invalid policy/profile. Check the file before changing profiles.")
+        return 1
+    }
+    const name = text.Copy(args[1])
+    if name == "custom" {
+        if previous != "" { fs.RemoveFile(profilePath) else { return 1 } }
+        print("Custom profile. Explicit settings and built-in defaults apply.")
+    } else {
+        if name != previous && !write(profilePath, name + "\n") return 1
+        print("Profile " + name)
+        for key in ["revisions", "arbitrations", "review-every"] {
+            const detail = if exists("policy/" + key) { "overridden by policy/" + key }
+            else { presetValue(name, key) }
+            print("  " + key + "  " + detail)
+        }
+    }
+    print("Request and spending limits unchanged.")
+    0
+}
