@@ -41,7 +41,7 @@ coder @openai-local builder
 Each explicit HTTP role needs exactly one row when this file exists. Omit
 rows for inherited roles. A fourth field names a gateway provider. The
 gateway must echo that value in `provider` and the model in `model`.
-Without a pin file, Chat Completions and Ollama accept missing model
+Without a pin file, nonstreaming Chat Completions and Ollama accept missing model
 metadata but reject an explicit mismatch.
 
 The controller posts to `127.0.0.1` on the selected port (1024–65535).
@@ -65,6 +65,31 @@ per-call deadline in seconds (1–600) before setup for slower local models.
 The gateway supplies regional routing and any vendor-specific headers.
 Azure, Vertex and Bedrock require such a gateway. A local provider
 assertion cannot prove the identity of a remote service.
+
+## Stream local Chat Completions
+
+Create an empty `policy/stream` file before setup to enable server-sent
+events for every `@openai-local` call, including retries on authorized
+standbys. Other adapters retain their existing request format.
+GoshCoder requests `stream: true` and `stream_options.include_usage: true`.
+Check that your server implements this subset before opting in.
+
+- Send one UTF-8 `data:` line per event, separated by a blank line. LF,
+  CRLF and comment lines are supported. The limits are 64 KiB per line,
+  16,382 response lines and 1 MiB of response data per request.
+- Include a stable, nonempty completion `id`, the requested `model` and
+  any configured `provider` pin in every JSON event. Send one text choice
+  at index zero, with assistant deltas and a final `finish_reason` of `stop`.
+- Then send an event with empty `choices` and `usage` containing integer
+  `prompt_tokens`, `completion_tokens` and their sum in `total_tokens`.
+  Finish with `data: [DONE]` and a blank line.
+
+The client validates events as they arrive and buffers the assembled text
+privately. A complete response, HTTP 200 and a clean transport exit are
+required before any text can become a plan, patch or review. Interrupted
+streams, tool requests, refusals and identity changes fail the attempt.
+A failed attempt still consumes its reservation and can lack usage data.
+There is no live display of partial tokens.
 
 ## Opt in to direct HTTPS
 

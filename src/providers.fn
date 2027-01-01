@@ -76,7 +76,7 @@ fn localSeconds() u64 {
     n
 }
 
-fn loopbackCall(role String, parts [String], path String, seq u64) outcome {
+fn loopbackCall(role String, parts [String], path String, seq u64, streaming bool) outcome {
     const first = parse.U64(parts[2]) else { return failed() }
     const port = alternatePort(role, seq, first)
     if port != first {
@@ -89,6 +89,14 @@ fn loopbackCall(role String, parts [String], path String, seq u64) outcome {
     const seconds = localSeconds()
     if seconds == 0 return failed()
     const url = f"http://127.0.0.1:${port}" + endpoint
+    if streaming {
+        return streamCall(role, parts[1], ["-q", "--noproxy", "*", "--silent", "--fail",
+                "--no-buffer", "--write-out", "%{response_code}", "--max-time", f"${seconds}",
+                "--max-filesize", "1048576", "-H", "Accept: text/event-stream",
+                "-H", "Content-Type: application/json", "--data-binary", "@" + path,
+                "-H", "X-GoshCoder-Provider: " + providerId(role), "-H", limitHeader(role),
+                text.Copy(url)], seq)
+    }
     const result = execute("/usr/bin/curl", ["-q", "--noproxy", "*", "--silent",
             "--write-out", "\n%{response_code}", "--max-time", f"${seconds}",
             "-H", "Content-Type: application/json", "--data-binary", "@" + path,
@@ -103,15 +111,18 @@ fn modelCall(role String, config String, input String, seq u64) outcome {
     if !pinned(role, parts[0], parts[1]) return failed()
     const wire = protocol(parts[0])
     const remote = origin(parts[0]) != ""
-    const body = wireBody(wire, parts[1], instruction(role), input)
+    const streaming = parts[0] == "@openai-local" && exists("policy/stream")
+    const raw = wireBody(wire, parts[1], instruction(role), input)
+    const body = if streaming { streamRequest(raw) } else { text.Copy(raw) }
     const request = if remote { remoteRequest(role, parts[0], body) } else {
         structuredRequest(role, parts[0], body)
     }
     const path = f"mission/request-${seq}"
     if request == "" || !write(path, request) return failed()
     const result = if remote { httpsCall(role, parts, path) }
-    else { loopbackCall(role, parts, path, seq) }
+    else { loopbackCall(role, parts, path, seq, streaming) }
     if result.code != 0 return outcome { code = result.code body = "" }
+    if streaming return result
     if remote {
         if !remoteModel(parts[0], parts[1], result.body) return failed()
     } else {
