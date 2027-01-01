@@ -1,0 +1,74 @@
+package gosh.coder
+import std.json
+import std.parse
+import std.split
+import std.text
+
+// Accept one canonical ASCII DNS label on the public Azure OpenAI service.
+// Reject alternate spellings, paths and ports even when curl might accept them.
+fn azureResource(host String) String {
+    const pair = text.Cut(host, ".") else { return "" }
+    const label = text.Copy(pair.Before)
+    if pair.After != "openai.azure.com" || text.ByteLen(label) < 2 ||
+        text.ByteLen(label) > 63 return ""
+    if text.StartsWith(label, "xn--") || text.StartsWith(label, "-") ||
+        text.EndsWith(label, "-") return ""
+    for i in 0..text.ByteLen(label) {
+        const ch = text.ByteAt(label, i) else { return "" }
+        if ch != 45 && !(ch >= 97 && ch <= 122) && !(ch >= 48 && ch <= 57) return ""
+    }
+    label
+}
+
+fn validAzurePin(parts [String]) bool {
+    len(parts) == 5 && parts[1] == "@azure" && validSegment(parts[2]) &&
+        azureResource(parts[3]) != "" && validSegment(parts[4]) && text.ByteLen(parts[4]) <= 64
+}
+
+// Azure's request model is the deployment name. The independently pinned
+// response model remains the key for billing limits and reviewer separation.
+fn azureDeployment(role String, model String, base String) String {
+    for line in split.Lines(read("policy/models")) {
+        const pin = split.Fields(line)
+        if !validAzurePin(pin) || pin[0] != physicalRole(role) continue
+        if pin[2] != model || base != "https://" + pin[3] return ""
+        // Two role names cannot turn one deployment into distinct models.
+        for entry in split.Lines(read("policy/models")) {
+            const peer = split.Fields(entry)
+            if !validAzurePin(peer) || peer[3] != pin[3] continue
+            if text.Upper(peer[4]) == text.Upper(pin[4]) && peer[2] != model return ""
+        }
+        return text.Copy(pin[4])
+    }
+    ""
+}
+
+fn azureReply(raw String) String {
+    const root = json.Parse(raw) else { return "" }
+    var fields = match root { Object(data): data _: { return "" } }
+    for key in ["error", "incomplete_details"] {
+        if const value = fields.Take(key) {
+            match value { Null: {} _: { return "" } }
+        }
+    }
+    if !completedReply("@azure-local", raw) return ""
+    const items = fields.Take("output") else { return "" }
+    responseText($items, true)
+}
+
+// A rejected answer can still consume the reservation and report usage.
+// Keep token evidence for such a turn without forwarding its text.
+fn azureResult(model String, raw String, seq u64) outcome {
+    if !meterHttp("@azure-local", raw, seq) return failed()
+    if !remoteModel("@azure", model, raw) return failed()
+    const pair = tokenBreakdown("@azure-local", raw) else { return failed() }
+    const total = wireCount(raw, "usage", "total_tokens") else { return failed() }
+    if total != pair.input + pair.output return failed()
+    const terms = split.Fields(read("policy/tokens"))
+    if len(terms) != 2 return failed()
+    const limit = parse.U64(terms[1]) else { return failed() }
+    if pair.output > limit return failed()
+    const reply = azureReply(raw)
+    if text.Trim(reply) == "" return failed()
+    outcome { code = 0 body = text.Copy(reply) }
+}

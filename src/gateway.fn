@@ -7,8 +7,7 @@ import std.process
 import std.split
 import std.text
 
-// Paid routes opt in to one exact HTTPS origin and protocol. No user-supplied
-// URL components other than a validated Gemini model. No redirect or proxy.
+// Fixed HTTPS origins. Azure also requires one pinned resource hostname.
 fn origin(adapter String) String {
     match adapter {
         "@responses" | "@chat": "https://api.openai.com"
@@ -20,9 +19,29 @@ fn origin(adapter String) String {
     }
 }
 
+fn directAdapter(adapter String) bool {
+    adapter == "@azure" || origin(adapter) != ""
+}
+
+fn approvedOrigin(adapter String, base String) bool {
+    if adapter != "@azure" return base != "" && base == origin(adapter)
+    if !text.StartsWith(base, "https://") return false
+    const host = text.Slice(base, 8, text.ByteLen(base)) else { return false }
+    azureResource(host) != ""
+}
+
+fn directUrl(adapter String, base String, model String) String {
+    if !approvedOrigin(adapter, base) return ""
+    const prefix = if adapter == "@openrouter" { "/api" } else { "" }
+    const path = transportPath(protocol(adapter), model)
+    if path == "" return ""
+    base + prefix + path
+}
+
 fn protocol(adapter String) String {
     match adapter {
         "@responses": "@responses-local"
+        "@azure": "@azure-local"
         "@anthropic": "@anthropic-local"
         "@gemini": "@google-local"
         "@chat" | "@mistral" | "@openrouter": "@openai-local"
@@ -31,13 +50,17 @@ fn protocol(adapter String) String {
 }
 
 fn paidRoute(role String, parts [String]) bool {
-    if len(parts) != 3 || parts[2] != origin(parts[0]) return false
+    if len(parts) != 3 || !approvedOrigin(parts[0], parts[2]) return false
     if !exists("policy/models") || !exists("policy/finance") || !validTokens() return false
     const price = term(allocation(role), 1) else { return false }
     if price == 0 return false
     if parts[0] == "@openrouter" {
         if !validName(parts[1]) || !text.Contains(parts[1], "/") return false
         return validSegment(providerId(role))
+    }
+    if parts[0] == "@azure" {
+        return pinned(role, parts[0], parts[1]) &&
+            azureDeployment(role, parts[1], parts[2]) != ""
     }
     if !validSegment(parts[1]) return false
     const host = text.Slice(parts[2], 8, text.ByteLen(parts[2])) else { return false }
@@ -55,12 +78,20 @@ fn validTokens() bool {
 // The operator supplies a private header file outside the workspace via a
 // provider-specific environment variable. Only curl opens it. No header
 // value belongs in the argument vector, environment, policy or transcript.
-fn headerVariable(role String, adapter String) String {
+fn headerVariable(role String, adapter String, base String) String {
+    if adapter == "@azure" {
+        const host = text.Slice(base, 8, text.ByteLen(base)) else { return "" }
+        const resource = azureResource(host)
+        if resource == "" return ""
+        return "GOSHCODER_" + text.Upper(physicalRole(role)) + "_AZURE_" +
+            text.Upper(text.Replace(resource, "-", "_")) + "_HEADERS"
+    }
     const name = text.Slice(adapter, 1, text.ByteLen(adapter)) else { return "" }
     "GOSHCODER_" + text.Upper(physicalRole(role)) + "_" + text.Upper(name) + "_HEADERS"
 }
 
 fn privateHeaders(variable String) String {
+    if variable == "" return ""
     const setting = env.Get(variable) else { return "" }
     const path = setting else { return "" }
     const root = process.WorkingDirectory() else { return "" }
@@ -85,7 +116,7 @@ fn boundedBody(adapter String, request String, maxOutput u64, slug String) Strin
     const n = f"${maxOutput}"
     match adapter {
         "@anthropic": text.Replace(request, "\"max_tokens\":4096,", "\"max_tokens\":" + n + ",")
-        "@responses": "{\"max_output_tokens\":" + n + "," + tail
+        "@responses" | "@azure": "{\"max_output_tokens\":" + n + "," + tail
         "@gemini": "{\"generationConfig\":{\"maxOutputTokens\":" + n + "}," + tail
         "@mistral": "{\"max_tokens\":" + n + "," + tail
         "@openrouter": "{\"provider\":{\"allow_fallbacks\":false,\"require_parameters\":true," +
@@ -136,15 +167,14 @@ fn httpOutcome(result outcome) outcome {
 
 fn httpsCall(role String, parts [String], path String) outcome {
     if !paidRoute(role, parts) return failed()
-    const variable = headerVariable(role, parts[0])
+    const variable = headerVariable(role, parts[0], parts[2])
     const headers = privateHeaders(variable)
     if headers == "" {
         print("Set " + variable + " to an external private header file (mode 600).")
         return failed()
     }
-    const base = origin(parts[0])
-    const prefix = if parts[0] == "@openrouter" { "/api" } else { "" }
-    const url = base + prefix + transportPath(protocol(parts[0]), parts[1])
+    const url = directUrl(parts[0], parts[2], parts[1])
+    if url == "" return failed()
     const version = if parts[0] == "@anthropic" { "anthropic-version: 2023-06-01" }
     else { "Accept: application/json" }
     const result = execute("/usr/bin/curl", ["-q", "--noproxy", "*", "--silent",
@@ -165,8 +195,8 @@ fn forwardHeaders(&cmd process.Command) bool {
     if claude && !clientDirectory(&cmd, "CLAUDE_CONFIG_DIR") return false
     for role in ["lead", "coder", "advisor", "arbitrator", "specialist"] {
         const parts = split.Fields(read("policy/" + role))
-        if len(parts) != 3 || origin(parts[0]) == "" continue
-        const variable = headerVariable(role, parts[0])
+        if len(parts) != 3 || !approvedOrigin(parts[0], parts[2]) continue
+        const variable = headerVariable(role, parts[0], parts[2])
         const header = privateHeaders(variable)
         if header == "" continue
         const path = text.Slice(header, 1, text.ByteLen(header)) else { return false }

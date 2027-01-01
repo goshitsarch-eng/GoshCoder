@@ -63,8 +63,9 @@ per-call deadline in seconds (1–600) before setup for slower local models.
 | `@mistral-local` | `/v1/conversations` | Yes |
 
 The gateway supplies regional routing and any vendor-specific headers.
-Azure, Vertex and Bedrock require such a gateway. A local provider
-assertion cannot prove the identity of a remote service.
+Vertex and Bedrock require a gateway. Azure also supports a direct
+connection as described below. A local provider assertion cannot prove
+the identity of a remote service.
 
 ## Retry on a local replica
 
@@ -106,6 +107,7 @@ have not been verified. Set an account-side spending limit first.
 | Adapter | Exact origin | Header file uses |
 | --- | --- | --- |
 | `@responses`, `@chat` | `https://api.openai.com` | Bearer authorization |
+| `@azure` | `https://RESOURCE.openai.azure.com` | `api-key` or Bearer authorization |
 | `@anthropic` | `https://api.anthropic.com` | `x-api-key` |
 | `@gemini` | `https://generativelanguage.googleapis.com` | `x-goog-api-key` |
 | `@mistral` | `https://api.mistral.ai` | Bearer authorization |
@@ -135,7 +137,7 @@ coder @openai-local builder
 4. Use a trusted credential manager to supply a regular file containing the
    required HTTP header outside the project and mission workspace. Use a
    canonical absolute path without symlinks, mode 400 or 600. Set
-   `GOSHCODER_LEAD_RESPONSES_HEADERS` to that path. For other routes use
+   `GOSHCODER_LEAD_RESPONSES_HEADERS` to that path. For other routes except Azure use
    `GOSHCODER_ROLE_ADAPTER_HEADERS`, with uppercase role and adapter names
    and no `@`. Inherited roles use the Lead's variable. Only curl needs
    the header contents. Keep that file private and unchanged during a mission.
@@ -148,6 +150,51 @@ Use a model ID that the provider returns unchanged. Aliases that resolve to a
 different snapshot and Gemini replies with a different `modelVersion` fail
 validation. An HTTP 401 or 403 means the service denied access. A 429 means
 the service rate-limited the request.
+
+### Use an Azure OpenAI deployment
+
+Use `@azure` for the public Azure OpenAI v1 Responses endpoint. Configure the
+expected **response model ID** separately from the **deployment name** that
+Azure accepts in requests. For example, with a local Coder already set up,
+replace these sample resource, snapshot and deployment names with your own.
+
+| File | Example content |
+| --- | --- |
+| `policy/lead` | `@azure model-test https://team-west.openai.azure.com` |
+| `policy/models` first line | `lead @azure model-test team-west.openai.azure.com release-42` |
+| `policy/models` second line | `coder @openai-local builder` |
+| `policy/tokens` | `262144 4096` |
+
+The resource must match in both files. Use one lowercase DNS label of 2–63
+ASCII letters, digits or internal hyphens. Punycode, other domains, ports,
+paths and queries are rejected. This adapter accepts deployment names up to
+64 characters using letters, digits, underscores, dots and hyphens. Do not
+start with a dot or hyphen, or end with a dot. Two roles cannot assign
+different model identities to the same deployment on the same resource.
+
+Set `GOSHCODER_LEAD_AZURE_TEAM_WEST_HEADERS` to the private header file
+path described above. Use the uppercase resource name with each hyphen
+replaced by an underscore. Set the variable separately for each explicit
+role and resource. There is no generic key fallback. The file should contain
+one `api-key` header or an `Authorization` header with a valid Microsoft Entra
+bearer token. Supply and renew the credential externally.
+
+Set a positive per-call reservation in `policy/finance`. Optional ceilings
+for this example are `@azure`, `provider.team-west.openai.azure.com` and
+`model.model-test`. An inherited Reviewer uses the Lead's connection.
+The controller posts to `/openai/v1/responses` with `model` set to
+`release-42`, `store: false` and the output limit. Check Microsoft's
+data retention terms before sending source. A valid result must name the
+pinned model, finish one assistant text message and report consistent input,
+output and total token counts. The output count must stay within the
+configured ceiling. Rejected responses can still incur charges.
+The controller retains available token counts for HTTP 200 responses and keeps the reservation even when validation fails.
+
+Protocol references include [Microsoft's Responses guide](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/responses),
+the [Azure OpenAI REST specification](https://learn.microsoft.com/en-us/rest/api/microsoft-foundry/azureopenai/responses)
+and [Microsoft Entra authentication](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/configure-entra-id)
+from Context7 library `/websites/learn_microsoft_en-us`. Offline tests use
+a simulated service in a network-isolated Linux environment.
 
 ## Inspect installed clients
 

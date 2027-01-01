@@ -6,13 +6,18 @@ import std.text
 
 // Strict policy is optional for existing local endpoints. It pins both the
 // transport and the model. A model name alone never grants an alternative route.
+fn validPinShape(parts [String]) bool {
+    if len(parts) > 1 && parts[1] == "@azure" return validAzurePin(parts)
+    len(parts) == 3 || len(parts) == 4
+}
+
 fn pinned(role String, transport String, model String) bool {
     if !exists("policy/models") return true
     var matches u64 = 0
     for line in split.Lines(read("policy/models")) {
         const parts = split.Fields(line)
         if len(parts) == 0 continue
-        if len(parts) != 3 && len(parts) != 4 return false
+        if !validPinShape(parts) return false
         if parts[0] != physicalRole(role) continue
         if parts[1] != transport || parts[2] != model return false
         matches += 1
@@ -26,7 +31,7 @@ fn modelPolicy() String {
     for line in split.Lines(data) {
         const parts = split.Fields(line)
         if len(parts) == 0 continue
-        if len(parts) != 3 && len(parts) != 4 return ""
+        if !validPinShape(parts) return ""
         if instruction(parts[0]) == "" return ""
         if len(parts) == 4 && !validSegment(parts[3]) return ""
         if !transportKnown(parts[1]) return ""

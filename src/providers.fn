@@ -50,6 +50,7 @@ fn messageText($value json.Value, ollama bool, strict bool) String {
 }
 
 fn decode(provider String, response String) String {
+    if provider == "@azure" return azureReply(response)
     const wire = protocol(provider)
     if extended(wire) return wireReply(wire, response)
     const root = json.Parse(response) else { return "" }
@@ -110,9 +111,12 @@ fn modelCall(role String, config String, input String, seq u64, focus String) ou
     if len(parts) != 3 || instruction(role) == "" return failed()
     if !pinned(role, parts[0], parts[1]) return failed()
     const wire = protocol(parts[0])
-    const remote = origin(parts[0]) != ""
+    const remote = directAdapter(parts[0])
     const streaming = parts[0] == "@openai-local" && exists("policy/stream")
-    const raw = wireBody(wire, parts[1], instruction(role), input)
+    const model = if parts[0] == "@azure" { azureDeployment(role, parts[1], parts[2]) }
+    else { text.Copy(parts[1]) }
+    if model == "" return failed()
+    const raw = wireBody(wire, model, instruction(role), input)
     const body = if streaming { streamRequest(raw) } else { text.Copy(raw) }
     const request = if remote { remoteRequest(role, parts[0], body) } else {
         structuredRequest(role, parts[0], body, focus)
@@ -123,14 +127,21 @@ fn modelCall(role String, config String, input String, seq u64, focus String) ou
     else { loopbackCall(role, parts, path, seq, streaming) }
     if result.code != 0 return outcome { code = result.code body = "" }
     if streaming return result
+    modelResult(role, parts, result.body, seq)
+}
+
+fn modelResult(role String, parts [String], raw String, seq u64) outcome {
+    const wire = protocol(parts[0])
+    const remote = directAdapter(parts[0])
+    if parts[0] == "@azure" return azureResult(parts[1], raw, seq)
     if remote {
-        if !remoteModel(parts[0], parts[1], result.body) return failed()
+        if !remoteModel(parts[0], parts[1], raw) return failed()
     } else {
-        if !responseBound(role, result.body) return failed()
-        if !confirmsModel(result.body, parts[1], exists("policy/models")) return failed()
+        if !responseBound(role, raw) return failed()
+        if !confirmsModel(raw, parts[1], exists("policy/models")) return failed()
     }
-    if !meterHttp(wire, result.body, seq) return failed()
-    const response = decode(parts[0], result.body)
+    if !meterHttp(wire, raw, seq) return failed()
+    const response = decode(parts[0], raw)
     if response == "" return failed()
     outcome { code = 0 body = text.Copy(response) }
 }

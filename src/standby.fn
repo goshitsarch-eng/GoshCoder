@@ -18,7 +18,7 @@ fn standbyDigest() String {
             _: { return "" }
         }
         const parts = split.Fields(read("policy/" + pair[0]))
-        if len(parts) != 3 || !transportKnown(parts[0]) || origin(parts[0]) != "" return ""
+        if len(parts) != 3 || !transportKnown(parts[0]) || directAdapter(parts[0]) return ""
         const a = parse.U64(parts[2]) else { return "" }
         const b = parse.U64(pair[1]) else { return "" }
         if a == b || a < 1024 || a > 65535 || b < 1024 || b > 65535 return ""

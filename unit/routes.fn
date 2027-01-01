@@ -26,7 +26,9 @@ test "reasoning items cannot approve or introduce tools" {
 }
 
 test "paid requests carry the configured output ceiling" {
-    for adapter in ["@responses", "@chat", "@gemini", "@anthropic", "@mistral", "@openrouter"] {
+    const routes = ["@responses", "@azure", "@chat", "@gemini", "@anthropic", "@mistral",
+        "@openrouter"]
+    for adapter in routes {
         const wire = protocol(adapter)
         const raw = wireBody(wire, "test", "guide", "test")
         const request = boundedBody(adapter, raw, 512, "upstream")
@@ -41,4 +43,23 @@ test "paid requests carry the configured output ceiling" {
     }
     expect(remoteModel("@gemini", "test", "{\"modelVersion\":\"test\"}"))
     expect(!remoteModel("@gemini", "test", "{\"modelVersion\":\"other\"}"))
+}
+
+test "direct Azure requires a canonical public endpoint and a completed assistant turn" {
+    const host = "https://team-west.openai.azure.com"
+    expect(directUrl("@azure", host, "release") == host + "/openai/v1/responses")
+    for label in ["", "a", "to.dot", "xn--test", "-test", "test-", "abc/def", "ABC"] {
+        expect(!approvedOrigin("@azure", "https://" + label + ".openai.azure.com"))
+    }
+    for suffix in ["/", ".", ":443", "@example.org", ".example.org", "?a", "#a"] {
+        expect(!approvedOrigin("@azure", host + suffix))
+    }
+    expect(!approvedOrigin("@chat", host))
+    const item = "{\"type\":\"message\",\"role\":\"assistant\",\"status\":\"completed\","
+    const body = "{\"status\":\"completed\",\"output\":[" + item +
+        "\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}"
+    expect(decode("@azure", body) == "ok")
+    expect(decode("@azure", text.Replace(body, "assistant", "user")) == "")
+    expect(decode("@azure", text.Replace(body, "message", "function_call")) == "")
+    expect(decode("@azure", text.Replace(body, "output_text", "refusal")) == "")
 }

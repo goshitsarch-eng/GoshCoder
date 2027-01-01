@@ -121,7 +121,7 @@ fn shownRole(value String) String {
     if routeValid(spec) return spec
     const parts = split.Fields(spec)
     if len(parts) == 2 && installedAdapter(parts[0]) && validSegment(parts[1]) return spec
-    if len(parts) == 3 && origin(parts[0]) != "" && parts[2] == origin(parts[0]) &&
+    if len(parts) == 3 && approvedOrigin(parts[0], parts[2]) &&
         validName(parts[1]) return parts[0] + " " + parts[1] + " " + parts[2]
     if text.StartsWith(spec, "@") return "Check model policy"
     "Sandbox command"
