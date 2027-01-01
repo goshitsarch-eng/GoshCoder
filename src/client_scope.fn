@@ -1,0 +1,224 @@
+package gosh.coder
+import std.fs
+import std.parse
+import std.path as paths
+import std.process
+import std.split
+import std.text
+
+fn boxedAdapter(adapter String) bool {
+    adapter == "@copilot" || adapter == "@gemini-cli"
+}
+
+fn copilotPort(value String) String {
+    const raw = text.Trim(value)
+    const port = parse.U64(raw) else { return "" }
+    if port < 1024 || port > 65535 || raw != f"${port}" return ""
+    text.Copy(raw)
+}
+
+fn clientOverlap(a String, b String) bool {
+    if a == "" || b == "" return false
+    a == "/" || b == "/" || a == b || text.StartsWith(a, b + "/") || text.StartsWith(b, a + "/")
+}
+
+// A workspace, checkout or account under a system mount could otherwise
+// be visible to another role, or even to an unauthenticated help probe.
+fn clientSystemPath(path String) bool {
+    clientOverlap(path, "/usr") || clientOverlap(path, "/etc")
+}
+
+fn clientProfilePath(adapter String, path String) bool {
+    if !boxedAdapter(adapter) || !text.StartsWith(path, "/") || text.ByteLen(path) > 4096 ||
+        text.Contains(path, "\n") || text.Contains(path, "\r") return false
+    const name = if adapter == "@copilot" { "/.copilot" } else { "/.gemini" }
+    if !text.EndsWith(path, name) || path == name return false
+    const real = fs.Canonicalize(path) else { return false }
+    if real != path || clientSystemPath(path) return false
+    const kind = fs.Kind(path) else { return false }
+    match kind { Directory: {} _: { return false } }
+    true
+}
+
+fn clientProfileValid(adapter String, path String) bool {
+    if !clientProfilePath(adapter, path) return false
+    const root = process.WorkingDirectory() else { return false }
+    !clientOverlap(root, path) && !clientOverlap(text.Trim(read("policy/repository")), path)
+}
+
+fn clientScopeValid(adapter String, model String) bool {
+    if hostPlatform() != 2 || !exists("/usr/bin/bwrap") || model == "auto" return false
+    const root = process.WorkingDirectory() else { return false }
+    if clientSystemPath(root) || clientSystemPath(text.Trim(read("policy/repository"))) return false
+    if adapter == "@copilot" && exists("policy/copilot-local") {
+        return !exists("policy/copilot-home") && copilotPort(read("policy/copilot-local")) != ""
+    }
+    const file = clientPolicy(adapter) + "-home"
+    clientProfileValid(adapter, text.Trim(read(file)))
+}
+
+fn clientSetupReady() bool {
+    var seen = " "
+    for role in ["lead", "coder", "advisor", "arbitrator", "specialist"] {
+        const parts = split.Fields(roleSettings(role))
+        if len(parts) == 0 || !boxedAdapter(parts[0]) continue
+        const adapter = text.Copy(parts[0])
+        if text.Contains(seen, " " + adapter + " ") continue
+        seen += adapter + " "
+        if len(parts) != 2 || !clientScopeValid(adapter, parts[1]) {
+            print(adapter + " needs an exact model and a separate client profile on Linux.")
+            if adapter == "@copilot" { print("Or set only policy/copilot-local to a port.") }
+            return false
+        }
+        const policy = clientPolicy(adapter)
+        const binary = installedProgram(policy)
+        if binary == "" {
+            print("Check the installed client path and SHA-256 pin in " + policy)
+            return false
+        }
+        if adapter != "@gemini-cli" continue
+        if !text.EndsWith(binary, "/bundle/gemini.js") || !geminiRuntime() {
+            print("Pin bundle/gemini.js and supply /usr/bin/node or policy/gemini-node.")
+            return false
+        }
+    }
+    true
+}
+
+fn geminiRuntime() bool {
+    if !exists("policy/gemini-node") return exists("/usr/bin/node")
+    installedProgram("policy/gemini-node") != ""
+}
+
+fn clientArguments(&cmd process.Command, args [String]) bool {
+    for arg in args { cmd.AddArgument(arg) else { return false } }
+    true
+}
+
+// Host accounts remain under vendor control. The mounted profile is an
+// ephemeral overlay. Clients have no host write mount except the empty
+// Copilot usage directory. Help/version probes receive no profile or network.
+fn clientBox(&cmd process.Command, adapter String, binary String) bool {
+    if hostPlatform() != 2 return false
+    const root = process.WorkingDirectory() else { return false }
+    if clientSystemPath(root) return false
+    if !clientArguments(&cmd, ["--unshare-all", "--unshare-user", "--disable-userns",
+            "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
+            "--setenv", "HOME", "/home/agent", "--setenv", "PATH", "/tools:/usr/bin:/bin",
+            "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+            "--dir", "/tmp/work", "--tmpfs", "/home", "--dir", "/home/agent",
+            "--chdir", "/tmp/work"]) return false
+    if adapter == "@copilot" {
+        return clientArguments(&cmd, ["--ro-bind", text.Copy(binary), "/client"])
+    }
+    if !text.EndsWith(binary, "/bundle/gemini.js") return false
+    const bundle = paths.Parent(binary)
+    if clientOverlap(bundle, root) || clientOverlap(bundle, text.Trim(read("policy/repository"))) {
+        return false
+    }
+    const packageFile = paths.Parent(bundle) + "/package.json"
+    if !clientArguments(&cmd, ["--ro-bind", text.Copy(bundle), "/pkg/bundle",
+            "--ro-bind", text.Copy(packageFile), "/pkg/package.json"]) return false
+    if !exists("policy/gemini-node") return exists("/usr/bin/node")
+    const node = installedProgram("policy/gemini-node")
+    node != "" && clientArguments(&cmd, ["--ro-bind", text.Copy(node), "/tools/node"])
+}
+
+fn clientAccount(&cmd process.Command, adapter String, model String) bool {
+    if !clientScopeValid(adapter, model) return false
+    if !clientArguments(&cmd, ["--share-net", "--ro-bind-try", "/etc/ssl/certs", "/etc/ssl/certs",
+            "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf",
+            "--ro-bind-try", "/etc/hosts", "/etc/hosts",
+            "--ro-bind-try", "/etc/nsswitch.conf", "/etc/nsswitch.conf"]) return false
+    if adapter == "@copilot" && exists("policy/copilot-local") {
+        const port = copilotPort(read("policy/copilot-local"))
+        return port != "" && clientArguments(&cmd, ["--setenv", "COPILOT_PROVIDER_BASE_URL",
+                "http://127.0.0.1:" + port + "/v1", "--setenv", "COPILOT_MODEL", text.Copy(model)])
+    }
+    const profile = text.Trim(read(clientPolicy(adapter) + "-home"))
+    const dest = if adapter == "@copilot" { "/home/agent/.copilot" } else { "/home/agent/.gemini" }
+    clientArguments(&cmd, ["--overlay-src", text.Copy(profile), "--tmp-overlay", text.Copy(dest)])
+}
+
+fn vendorCommand(&cmd process.Command, adapter String, model String, dir String) bool {
+    if !clientAccount(&cmd, adapter, model) return false
+    if adapter == "@copilot" {
+        // Copilot persists usage via atomic rename into a new directory.
+        const usage = dir + "/meter"
+        fs.CreateDirectory(usage) else { return false }
+        // A bare --available-tools flag exposes all tools on 1.0.129.
+        // An explicit allowlist containing only an absent name exposed none.
+        return clientArguments(&cmd, ["--bind", text.Copy(usage), "/out",
+                "--remount-ro", "/", "--", "/client", "--model", text.Copy(model),
+                "--output-format", "json", "--stream", "off", "--no-custom-instructions",
+                "--no-ask-user", "--no-auto-update", "--disable-builtin-mcps",
+                "--disable-client-telemetry", "--sync-session=off", "--available-tools",
+                "no_tools_for_goshcoder", "--no-bash-env",
+                "--usage-output-file", "/out/usage.json"])
+    }
+    const policy = dir + "/deny.toml"
+    const rule = "[[rule]]\ntoolName = \"*\"\ndecision = \"deny\"\npriority = 999\n"
+    if !write(policy, rule) return false
+    // Grant directory trust only to the freshly created, empty tmpfs
+    // work directory. No checkout or caller-supplied workspace is mounted.
+    clientArguments(&cmd, ["--ro-bind", text.Copy(policy), "/deny.toml",
+            "--ro-bind-try", "/etc/gemini-cli", "/etc/gemini-cli",
+            "--remount-ro", "/", "--", "/pkg/bundle/gemini.js", "--skip-trust",
+            "--model", text.Copy(model), "--output-format", "json", "--policy", "/deny.toml",
+            "--extensions", "none", "--allowed-mcp-server-names", "no_mcp_for_goshcoder",
+            "--prompt", "Answer the request on standard input without using tools."])
+}
+
+fn copilotUsage(dir String) String {
+    const path = dir + "/meter/usage.json"
+    const kind = fs.Kind(path) else { return "" }
+    match kind { File: {} _: { return "" } }
+    const real = fs.Canonicalize(path) else { return "" }
+    if path != real return ""
+    read(path)
+}
+
+fn invokeBoxed(adapter String, binary String, model String, dir String, seq u64) outcome {
+    const options = process.Options {
+        WorkingDirectory = .Some(text.Copy(dir))
+        InheritEnvironment = false
+        OutputLimit = 1048576
+    }
+    const child = process.Open("/usr/bin/bwrap", $options) else { return failed() }
+    var cmd = child
+    if !clientBox(&cmd, adapter, binary) || !vendorCommand(&cmd, adapter, model, dir) {
+        return failed()
+    }
+    cmd.SetTimeout(120000) else { return failed() }
+    const output = dir + "/response"
+    const code = cmd.RunRedirected(dir + "/prompt", output, "/dev/null", false) else {
+        return failed()
+    }
+    const answer = if adapter == "@copilot" {
+        copilotAnswer(read(output), copilotUsage(dir), model, seq)
+    } else { geminiAnswer(read(output), model, seq) }
+    if code != 0 || text.Trim(answer) == "" return failed()
+    outcome { code = 0 body = text.Copy(answer) }
+}
+
+fn inspectBoxedOption(adapter String, binary String, flag String) String {
+    const options = process.Options {
+        WorkingDirectory = .None
+        InheritEnvironment = false
+        OutputLimit = 65536
+    }
+    const created = process.Open("/usr/bin/bwrap", $options) else { return "" }
+    var cmd = created
+    if !clientBox(&cmd, adapter, binary) return ""
+    const path = if adapter == "@copilot" { "/client" } else { "/pkg/bundle/gemini.js" }
+    if !clientArguments(&cmd, ["--remount-ro", "/", "--", text.Copy(path), text.Copy(flag)]) {
+        return ""
+    }
+    cmd.SetTimeout(20000) else { return "" }
+    const result = cmd.Capture() else { return "" }
+    if result.ExitCode != 0 return ""
+    const output = result.StdoutText() else { return "" }
+    text.Copy(output)
+}

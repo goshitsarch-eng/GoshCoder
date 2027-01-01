@@ -105,8 +105,9 @@ fn invalidLedger() allocationCheck {
 fn reservation(s state, role String) allocationCheck {
     const group = billingGroup(role)
     const label = match group {
-        "@ollama" | "@openai-local" | "@native" | "@codex" | "@claude" | "sandbox": text.Copy(group)
-        _: if transportKnown(group) { text.Copy(group) } else { "unsupported" }
+        "@native" | "sandbox": text.Copy(group)
+        _: if transportKnown(group) || installedAdapter(group) { text.Copy(group) }
+        else { "unsupported" }
     }
     const detail = "reserved " + label
     if !exists("policy/finance") return allocationCheck { detail = detail }

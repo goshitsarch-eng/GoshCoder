@@ -86,6 +86,10 @@ fn providerPolicy(before String) String {
         data = digest(data + "standby" + standby)
     }
     if exists("policy/structured") { data = digest(data + "structured") }
+    for name in ["gemini", "gemini-home", "gemini-node", "copilot", "copilot-home",
+        "copilot-local"] {
+        if exists("policy/" + name) { data = digest(data + name + digest(read("policy/" + name))) }
+    }
     if exists("policy/claude") { data = digest(data + "claude" + digest(read("policy/claude"))) }
     if exists("policy/codex") { data = digest(data + digest(read("policy/codex"))) }
     if exists("policy/finance") {
@@ -188,7 +192,7 @@ fn setup() bool {
     if hostPlatform() == 2 && !exists("/usr/bin/bwrap") return false
     if exists("mission") || git(["rev-parse", "--is-bare-repository"]) != "true" return false
     if !offlineTarget() || limit() < 3 return false
-    if !distinctRoles() return false
+    if !distinctRoles() || !clientSetupReady() return false
     if projectMode() && !probeProjectHost() return false
     const name = scope()
     if !validName(name) return false

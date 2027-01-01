@@ -54,7 +54,7 @@ fn launcherPath(candidate String) String {
 // symlink can identify a program but cannot serve as a policy pin.
 fn locateClient(command String, dirs [String]) clientInfo {
     var info = clientInfo {}
-    if installedAdapter("@" + command) { info.compatibility = "unverified" }
+    if command == "gemini" || installedAdapter("@" + command) { info.compatibility = "unverified" }
     for dir in dirs {
         if !text.StartsWith(dir, "/") || text.ByteLen(dir) > 4000 continue
         const path = launcherPath(dir + "/" + command)
@@ -179,6 +179,12 @@ fn pinnedInspection(command String) clientInfo {
     info.path = text.Copy(path)
     info.available = true
     info.compatibility = "probe-failed"
+    if command == "copilot" || command == "gemini" {
+        if lockWorkspace() != 1 return info
+        inspectBoxed(&info, command)
+        if !finishChildren() { info.compatibility = "cleanup-failed" }
+        return info
+    }
     const dir = fs.CreateTempDirectory("/tmp", "gosh-probe") else { return info }
     if command == "claude" { inspectClaude(&info, dir) } else { inspectFlags(&info, dir) }
     fs.RemoveTree(dir, 1024, 16) else { info.compatibility = "cleanup-failed" return info }
@@ -218,9 +224,11 @@ fn clientPath() String {
 fn clientReport(args [String]) i32 {
     const probe = len(args) > 1 && args[1] == "probe"
     if probe && detachInput() != 1 return 3
-    const claude = probe && len(args) > 2 && args[2] == "claude"
-    const selected = if claude { "claude" } else { "codex" }
-    const count usize = if claude { 3 } else if probe { 2 } else { 1 }
+    const named = probe && len(args) > 2 && args[2] != "--json"
+    const selected = if named { text.Copy(args[2]) } else { "codex" }
+    if selected != "gemini" && !installedAdapter("@" + selected) return 2
+    if selected == "gemini-cli" return 2
+    const count usize = if named { 3 } else if probe { 2 } else { 1 }
     const machine = len(args) == count + 1 && args[count] == "--json"
     if !machine && len(args) != count return 2
     const path = clientPath()
@@ -239,8 +247,48 @@ fn clientReport(args [String]) i32 {
         rows += clientRow(name, info)
     }
     if machine { print("{\"clients\":[" + rows + "]}") return code }
-    print("Authentication unknown. Only Codex and Claude Code have dispatch adapters.")
-    if !probe { print("Review pins before running clients probe (Codex) or clients probe claude.") }
+    print("Authentication unknown. Dispatch for Codex, Claude Code, Gemini and Copilot (Linux).")
+    if !probe { print("Review pins first. Use clients probe [codex|claude|gemini|copilot].") }
     else { print("Flags report advertised options only. Read-only enforcement is unverified.") }
     code
+}
+
+fn copilotVersion(raw String) String {
+    const parts = split.Fields(raw)
+    if len(parts) < 4 || parts[0] != "GitHub" || parts[1] != "Copilot" || parts[2] != "CLI" {
+        return ""
+    }
+    if !text.EndsWith(parts[3], ".") return versionNumber(parts[3])
+    const number = text.Slice(parts[3], 0, text.ByteLen(parts[3]) - 1) else { return "" }
+    versionNumber(number)
+}
+
+fn inspectBoxed(&info clientInfo, command String) void {
+    const isCopilot = command == "copilot"
+    const adapter = if isCopilot { "@copilot" } else { "@gemini-cli" }
+    const version = inspectBoxedOption(adapter, info.path, "--version")
+    info.version = if isCopilot { copilotVersion(version) }
+    else { versionNumber(text.Trim(version)) }
+    if info.version == "" || installedProgram(info.source) != info.path return
+    const raw = inspectBoxedOption(adapter, info.path, "--help")
+    if text.Trim(raw) == "" return
+    const tokens = split.Fields(text.Replace(text.Replace(raw, ",", " "), "[", " "))
+    info.compatibility = "unsupported-version"
+    info.structured = "disabled"
+    if isCopilot {
+        for flag in ["--model", "--output-format", "--stream", "--available-tools",
+            "--usage-output-file", "--no-custom-instructions", "--no-ask-user", "--no-auto-update",
+            "--disable-builtin-mcps", "--disable-client-telemetry", "--sync-session",
+            "--no-bash-env"] {
+            if !advertised(tokens, flag) return
+        }
+    } else {
+        for flag in ["--model", "--output-format", "--prompt", "--policy", "--extensions",
+            "--skip-trust", "--allowed-mcp-server-names"] { if !advertised(tokens, flag) return }
+    }
+    info.compatibility = "flags-advertised"
+    info.readOnly = "filesystem-overlay"
+    info.cancellation = "deadline-only"
+    info.continuation = "disabled"
+    info.usage = "required"
 }

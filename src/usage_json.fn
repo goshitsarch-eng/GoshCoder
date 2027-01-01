@@ -26,10 +26,14 @@ fn optionalName(value String) String {
 }
 
 fn usageEndpoint(i u64, parts [String]) String {
+    if len(parts) == 2 && parts[0] == "@copilot" && exists("policy/copilot-local") {
+        const port = copilotPort(read("policy/copilot-local"))
+        if port != "" return "http://127.0.0.1:" + port + "/v1"
+    }
     if len(parts) != 3 || !transportKnown(parts[0]) return ""
     if approvedOrigin(parts[0], parts[2]) return text.Copy(parts[2])
     const standby = f"mission/standby-${i}"
-    const raw = if exists(standby) { read(standby) } else { text.Copy(parts[2]) }
+    const raw = if i > 0 && exists(standby) { read(standby) } else { text.Copy(parts[2]) }
     const port = parse.U64(raw) else { return "" }
     if port < 1024 || port > 65535 return ""
     f"http://127.0.0.1:${port}"

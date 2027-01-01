@@ -18,6 +18,8 @@ On Debian, project checks run as the invoking user inside bubblewrap with separa
 
 Simple role scripts and native adapters have a narrower sandbox. Their approved input is a file named by the first argument. macOS uses sandbox-exec for these simple roles and has a separate [opt-in read-only project profile](INSTALL.md#experimental-macos-project-checks) without native qualification. Direct HTTPS, loopback and installed subscription clients have different trust boundaries. Codex and Claude Code restrictions depend on the installed implementations. Trust both the pinned executable and its configuration. An alias or a dishonest endpoint can misstate physical model identity or usage.
 
+[Gemini CLI and GitHub Copilot CLI](PROVIDERS.md#gemini-cli-and-github-copilot-cli-on-linux) run on Linux in a private filesystem namespace with an empty working directory. Dispatch shares the host network. A selected account directory is readable to the client with temporary overlay writes. Use a dedicated profile and audit hooks, MCP settings and extensions. An approved binary may delegate to other software or transmit data before the controller can inspect its reply. Trust the entire installation, including the Node runtime and Gemini bundle. The launcher hash alone cannot attest to these dependencies.
+
 ## Interruptions
 
 Cancellation is cooperative. A process may continue until its deadline. Shutdown cannot undo a completed Git update or a remote request. A killed process can leave a temporary directory or an unpublished record. Preserve the entire repository and follow the [recovery guide](docs/guide.md). Do not alter events to obtain an approval.

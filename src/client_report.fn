@@ -1,0 +1,184 @@
+package gosh.coder
+import std.json
+import std.split
+import std.text
+
+fn clientCount(&fields json.Object, key String) Option<u64> {
+    const value = fields.Take(key) else { return .None }
+    countValue($value)
+}
+
+fn clientText(&fields json.Object, key String) String {
+    const value = fields.Take(key) else { return "" }
+    match value { Text(raw): raw _: "" }
+}
+
+fn clientMetric(&fields json.Object, model String) json.Value {
+    if fields.Len() != 1 return .Null
+    clientField(&fields, model)
+}
+
+fn clientField(&fields json.Object, key String) json.Value {
+    const value = fields.Take(key) else { return .Null }
+    value
+}
+
+fn emptyList(&fields json.Object, key String) bool {
+    const value = fields.Take(key) else { return false }
+    match value { Array(items): items.Len() == 0 _: false }
+}
+
+// Gemini's prompt count already includes cache hits. Its candidates
+// count excludes thought tokens. Never estimate a price from a mismatch.
+fn geminiAnswer(raw String, model String, seq u64) String {
+    const root = json.Parse(raw) else { return "" }
+    var fields = match root { Object(data): data _: { return "" } }
+    var stats = match clientField(&fields, "stats") { Object(value): value _: { return "" } }
+    var models = match clientField(&stats, "models") { Object(value): value _: { return "" } }
+    var metric = match clientMetric(&models, model) { Object(value): value _: { return "" } }
+    var tokens = match clientField(&metric, "tokens") { Object(value): value _: { return "" } }
+    const input = clientCount(&tokens, "prompt") else { return "" }
+    const output = clientCount(&tokens, "candidates") else { return "" }
+    const total = clientCount(&tokens, "total") else { return "" }
+    const thoughts = optionalCount(&tokens, "thoughts") else { return "" }
+    const tool = optionalCount(&tokens, "tool") else { return "" }
+    if input + output + thoughts != total || tool > 0 {
+        discard write(f"mission/tokens-${seq}", f"${total}")
+        return ""
+    }
+    if !recordTokens(seq, tokenPair { input = input output = output + thoughts }) return ""
+    var api = match clientField(&metric, "api") { Object(value): value _: { return "" } }
+    const requests = clientCount(&api, "totalRequests") else { return "" }
+    const errors = clientCount(&api, "totalErrors") else { return "" }
+    var tools = match clientField(&stats, "tools") { Object(value): value _: { return "" } }
+    const calls = clientCount(&tools, "totalCalls") else { return "" }
+    var files = match clientField(&stats, "files") { Object(value): value _: { return "" } }
+    const added = clientCount(&files, "totalLinesAdded") else { return "" }
+    const removed = clientCount(&files, "totalLinesRemoved") else { return "" }
+    if added != 0 || removed != 0 || requests != 1 || calls != 0 || errors != 0 ||
+        input == 0 || output == 0 return ""
+    for key in ["error", "tool_calls", "warnings"] {
+        if const extra = fields.Take(key) { discard extra return "" }
+    }
+    clientText(&fields, "response")
+}
+
+// The JSONL result has no reliable per-model totals. Require the client's
+// separate usage file and a single model with one request and no file edits.
+fn copilotMeter(raw String, model String, seq u64) bool {
+    const root = json.Parse(raw) else { return false }
+    var fields = match root { Object(data): data _: { return false } }
+    var metrics = match clientField(&fields, "modelMetrics") {
+        Object(value): value
+        _: { return false }
+    }
+    var record = match clientMetric(&metrics, model) { Object(value): value _: { return false } }
+    var usage = match clientField(&record, "usage") { Object(value): value _: { return false } }
+    const input = clientCount(&usage, "inputTokens") else { return false }
+    const output = clientCount(&usage, "outputTokens") else { return false }
+    const reads = optionalCount(&usage, "cacheReadTokens") else { return false }
+    const writes = optionalCount(&usage, "cacheWriteTokens") else { return false }
+    const reasoning = optionalCount(&usage, "reasoningTokens") else { return false }
+    // The CLI reports cache and reasoning details alongside inclusive
+    // totals on the OpenAI wire. Adding them would double-charge a hit.
+    if input == 0 || reads + writes > input || reasoning > output return false
+    if !recordTokens(seq, tokenPair { input = input output = output }) return false
+    var requests = match clientField(&record, "requests") {
+        Object(value): value
+        _: { return false }
+    }
+    const count = clientCount(&requests, "count") else { return false }
+    const turns = clientCount(&fields, "totalUserRequests") else { return false }
+    var changes = match clientField(&fields, "codeChanges") {
+        Object(value): value
+        _: { return false }
+    }
+    const files = clientCount(&changes, "filesModifiedCount") else { return false }
+    const added = clientCount(&changes, "linesAdded") else { return false }
+    const removed = clientCount(&changes, "linesRemoved") else { return false }
+    count == 1 && turns == 1 && files == 0 && added == 0 && removed == 0 &&
+        output != 0 && emptyList(&changes, "filesModified")
+}
+
+struct copilotTurn {
+    session String = ""
+    response String = ""
+    stage u64 = 0
+}
+
+fn inactiveServers(&data json.Object) bool {
+    var servers = match clientField(&data, "servers") { Array(list): list _: { return false } }
+    while servers.Len() > 0 {
+        const next = servers.PopFront() else { return false }
+        var server = match next { Object(fields): fields _: { return false } }
+        if clientText(&server, "status") != "disabled" return false
+    }
+    true
+}
+
+fn copilotFrame(&turn copilotTurn, kind String, &data json.Object, model String) bool {
+    match kind {
+        "session.start": {
+            if turn.stage != 0 || clientText(&data, "selectedModel") != model return false
+            turn.session = clientText(&data, "sessionId")
+            if turn.session == "" return false
+        }
+        "user.message": { if turn.stage != 1 return false }
+        "model.call_start": {
+            if turn.stage != 2 || clientText(&data, "model") != model return false
+        }
+        "model.call_finished": {
+            if turn.stage != 3 || clientText(&data, "outcome") != "success" return false
+            match clientField(&data, "containsBuiltInFileEditRequest") {
+                Bool(editing): { if editing return false }
+                _: { return false }
+            }
+        }
+        "assistant.message": {
+            if turn.stage != 4 || clientText(&data, "model") != model return false
+            if !emptyList(&data, "toolRequests") return false
+            turn.response = clientText(&data, "content")
+        }
+        "model.call_final_result": {
+            if turn.stage != 5 || clientText(&data, "model") != model ||
+                clientText(&data, "result") != "success" return false
+            const byok = data.Take("isByok") else { return false }
+            match byok {
+                Bool(flag): { if flag != exists("policy/copilot-local") return false }
+                _: { return false }
+            }
+        }
+        "session.mcp_servers_loaded": { return turn.stage > 0 && inactiveServers(&data) }
+        "session.tools_updated": { return turn.stage > 0 && clientText(&data, "model") == model }
+        "session.custom_agents_updated" | "session.skills_loaded" | "session.info" |
+            "instruction.update" |
+            "assistant.turn_start" | "assistant.turn_end" | "session.usage_checkpoint" |
+            "assistant.idle": { return turn.stage > 0 }
+        _: { return false }
+    }
+    turn.stage += 1
+    true
+}
+
+fn copilotAnswer(raw String, usage String, model String, seq u64) String {
+    if !copilotMeter(usage, model, seq) return ""
+    var turn = copilotTurn {}
+    for line in split.Lines(raw) {
+        if line == "" continue
+        if turn.stage > 6 return ""
+        const item = json.Parse(line) else { return "" }
+        var fields = match item { Object(data): data _: { return "" } }
+        const kind = clientText(&fields, "type")
+        if kind == "result" {
+            if turn.stage != 6 || clientText(&fields, "sessionId") != turn.session return ""
+            const code = clientCount(&fields, "exitCode") else { return "" }
+            if code != 0 return ""
+            turn.stage += 1
+            continue
+        }
+        var data = match clientField(&fields, "data") { Object(value): value _: { return "" } }
+        if !copilotFrame(&turn, kind, &data, model) return ""
+    }
+    if turn.stage != 7 return ""
+    text.Copy(turn.response)
+}

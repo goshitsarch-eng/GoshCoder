@@ -328,7 +328,8 @@ The inventory looks for Codex (`codex`), Claude Code (`claude`), Muse Code
 (`muse`), Gemini CLI (`gemini`), GitHub Copilot CLI (`copilot`), Antigravity
 (`agy`), OpenCode (`opencode`), Kimi Code CLI (`kimi`), Mistral Vibe (`vibe`),
 Kiro CLI (`kiro-cli`), Devin CLI (`devin`) and Grok Build (`grok`).
-This build can dispatch Codex and Claude Code.
+This build can dispatch Codex and Claude Code, plus Gemini CLI and
+GitHub Copilot CLI on Linux.
 Other entries show `no-adapter` even when installed. Authentication remains
 unknown for all clients. Neither inventory nor inspection checks sign-in.
 
@@ -340,15 +341,18 @@ Append `--json` for machine-readable results.
 | --- | --- | --- |
 | `goshcoder clients probe` | `policy/codex` | `--version`, `exec --help` |
 | `goshcoder clients probe claude` | `policy/claude` | `--version`, `--help` |
+| `goshcoder clients probe gemini` | `policy/gemini` | `--version`, `--help` |
+| `goshcoder clients probe copilot` | `policy/copilot` | `--version`, `--help` |
 
 Only the selected row uses the pin. Other rows show passive PATH matches.
-Each invocation has a three-second timeout, a 64 KiB capture limit,
+Codex and Claude probes allow three seconds per invocation. Gemini and
+Copilot probes allow twenty seconds. All use a 64 KiB capture limit,
 a temporary home and a system PATH. The program runs as your user.
 Choose a trusted installation that others cannot modify.
 
 - `invalid-pin` means the executable or digest could not be verified.
 - `probe-failed` means inspection failed or the version did not match
-  `codex-cli MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH (Claude Code)`.
+  the expected format for that client.
   Numbered prereleases such as
   `0.172.0-alpha.2`, `-beta.1` or `-rc.1` are also recognized.
 - `unsupported-version` means the advertised options lack a required flag.
@@ -358,12 +362,13 @@ Choose a trusted installation that others cannot modify.
 
 The probe exits with status 1 if it cannot establish base flag support.
 Help text cannot verify runtime behavior or read-only enforcement.
-Both adapters have a 120-second invocation deadline. Pausing or cancelling
-a mission can wait for the current call. Neither adapter continues sessions.
+All four adapters have a 120-second invocation deadline. Pausing or cancelling
+a mission can wait for the current call. Each call starts fresh.
 
 ## Use an installed client
 
-Set each explicit installed role to `@codex MODEL` or `@claude MODEL`.
+Set each explicit installed role to `@codex MODEL`, `@claude MODEL`,
+`@gemini-cli MODEL` or `@copilot MODEL`.
 For example, put `@claude CLAUDE_MODEL_ID` in `policy/lead` and
 `@codex CODEX_MODEL_ID` in `policy/coder`, substituting exact model IDs.
 Swap the routes to reverse the roles. Leave `policy/advisor` absent
@@ -378,7 +383,8 @@ installation and workspace private. The controller checks the executable
 digest before dispatch and refuses a changed policy. Omit installed
 clients from `policy/models`.
 
-Sign in through the unmodified vendor application. The controller forwards
+For Codex and Claude Code, sign in through the unmodified vendor application.
+The controller forwards
 `HOME` and, if set, the matching absolute `CODEX_HOME` or `CLAUDE_CONFIG_DIR`.
 It passes the role instructions and context through standard input in a
 temporary directory. It does not read account files or forward API keys,
@@ -459,6 +465,94 @@ and the official site. The [environment](https://code.claude.com/docs/en/env-var
 and [artifacts](https://code.claude.com/docs/en/artifacts) references
 describe the additional controls. Offline tests use simulated clients.
 A live Claude session and account billing have not been verified.
+
+### Gemini CLI and GitHub Copilot CLI on Linux
+
+These experimental adapters require Linux user namespaces and bubblewrap
+with `--disable-userns` and, for profiles, `--tmp-overlay`. Use a merged
+`/usr` system. Keep the checkout, workspace and account directories
+separate from one another and outside `/etc` and `/usr`.
+
+| Role file | Pin | Additional configuration |
+| --- | --- | --- |
+| `@gemini-cli MODEL` | `policy/gemini` points at the executable `bundle/gemini.js` | `policy/gemini-home` holds the canonical absolute path to a dedicated `.gemini` directory |
+| `@copilot MODEL` | `policy/copilot` points at the native executable | Set either `policy/copilot-home` to a canonical absolute `.copilot` directory or `policy/copilot-local` to a loopback port |
+
+Each selected client has one configuration across roles. Use exact model
+IDs. Keep `policy/structured` absent for these Coders. Use the standard
+project JSON proposal or the single-file replacement text. Adapter and
+model caps, token reservations and financial limits work as for other
+installed roles. For example, use `@copilot 3` in `policy/caps` to allow
+at most three Copilot invocations across roles.
+
+**Gemini CLI** requires the official bundled npm installation with its
+adjacent `package.json`. Install a compatible Node.js as `/usr/bin/node`
+or pin the native Node executable in `policy/gemini-node` using the same
+path and SHA-256 format. The launcher hash covers the entry file only.
+Keep the bundle, package metadata, system tools and runtime under trusted
+control. This is a different route from `@gemini`, the HTTPS API.
+
+The controller grants directory trust only inside an empty, temporary
+work directory. It requests JSON, denies every tool in an added policy,
+disables extensions and limits MCP to an absent name. A successful reply
+must report a single request to the exact model, zero API errors, zero
+tool calls and zero file changes. Prompt, candidate and thought counts
+must reconcile with the total. Thought tokens count as output.
+
+**Copilot CLI** accepts a local OpenAI-compatible Chat Completions server
+when `policy/copilot-local` contains only a decimal port from 1024 to
+65535. The client receives `COPILOT_PROVIDER_BASE_URL=http://127.0.0.1:PORT/v1`
+and the configured model. No account profile is mounted for this mode.
+Only use an operator-trusted service. The client retains network access.
+
+The controller disables built-in MCP servers, session sync, automatic
+updates, custom instructions, client telemetry, interactive questions and
+shell startup files. It supplies an explicit tool allowlist containing
+only an absent name. An empty list enabled tools in version 1.0.129.
+The JSON event stream must identify the same model, account mode and
+successful session through completion. Unexpected events, tool requests,
+active MCP servers, edits or multiple turns invalidate the answer. The
+client must write single-model usage to its separate temporary directory.
+Estimates use the reported input and output counts. Cache and reasoning
+details are treated as subsets to avoid double-counting.
+
+**Account and network boundary.** For either client, sign in separately
+using the vendor's application if the selected route requires it. Use a
+dedicated profile without hooks, plugins, custom tools, remote servers or
+unrelated secrets. The controller never parses account files. The client
+can read the entire selected profile and can contact the network. Review
+its settings, default provider, subscription terms and billing before a
+mission. A profile that depends on a system keychain, a persistent token
+refresh, a host session socket or other home files may fail.
+
+Each call runs with an empty starting environment, a temporary home,
+read-only system tools and a disposable overlay for profile writes. The
+working checkout and mission directory stay outside the mount namespace.
+The client receives approved context over stdin. Network isolation
+applies to version and help probes. During dispatch, bubblewrap limits
+filesystem access and shares the host network. Response validation cannot
+undo an action already taken by a client or its configuration.
+
+**Verification.** The interfaces follow the Gemini CLI
+[headless guide](https://geminicli.com/docs/cli/headless/) and
+[policy engine](https://geminicli.com/docs/reference/policy-engine/),
+the [GitHub Copilot CLI reference](https://docs.github.com/en/copilot/reference/cli-command-reference)
+and the installed clients' help, including `copilot help providers-env`.
+Context7 libraries `/google-gemini/gemini-cli` and `/github/copilot-cli`
+were consulted. The Linux test suite includes simulated clients with
+real filesystem isolation. To exercise trusted vendor binaries without a
+vendor account or external network, run this optional contract check from
+the source root after building.
+
+```sh
+python3 tests/vendor_contract.py /path/to/bundle/gemini.js /path/to/node /path/to/copilot
+```
+
+The check runs the clients inside a second private network namespace and
+serves synthetic replies over loopback. Gemini CLI 0.74.1 planned and
+reviewed, and GitHub Copilot CLI 1.0.129 supplied the replacement.
+No tools were offered to the fixture. Live subscription sessions, actual
+model reasoning and account charges remain unverified.
 
 ## Set limits and reconcile charges
 

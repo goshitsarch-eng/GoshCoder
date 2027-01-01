@@ -9,17 +9,23 @@ import std.text
 // This adapter is for an operator-trusted subscription client. The client
 // owns authentication. No account files are inspected by the controller.
 fn installedAdapter(adapter String) bool {
-    adapter == "@codex" || adapter == "@claude"
+    adapter == "@codex" || adapter == "@claude" || boxedAdapter(adapter)
 }
 
 fn clientPolicy(adapter String) String {
+    if adapter == "@copilot" return "policy/copilot"
+    if adapter == "@gemini-cli" return "policy/gemini"
     if adapter == "@claude" return "policy/claude"
     if adapter == "@codex" return "policy/codex"
     ""
 }
 
 fn installedProgram(policy String) String {
-    const config = split.Fields(read(policy))
+    verifyInstalledPin(read(policy))
+}
+
+fn verifyInstalledPin(line String) String {
+    const config = split.Fields(line)
     if len(config) != 2 || text.ByteLen(config[1]) != 64 return ""
     const actual = fs.Canonicalize(config[0]) else { return "" }
     if actual != config[0] return ""
@@ -112,7 +118,9 @@ fn installedCall(role String, input String, config String, seq u64, focus String
     const path = dir + "/prompt"
     const request = assignmentGuide(role, focus) + "\nDo not use tools.\n" + input
     const result = if !write(path, request) { failed() }
-    else if parts[0] == "@claude" { runClaude(binary, parts[1], dir, seq) }
+    else if boxedAdapter(parts[0]) {
+        invokeBoxed(parts[0], binary, parts[1], dir, seq)
+    } else if parts[0] == "@claude" { runClaude(binary, parts[1], dir, seq) }
     else { runCodex(binary, parts[1], dir, role, seq, focus) }
     fs.RemoveTree(dir, 1024, 16) else { return failed() }
     if result.code != 0 {

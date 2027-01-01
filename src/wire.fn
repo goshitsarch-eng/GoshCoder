@@ -34,7 +34,8 @@ fn validRoutes() bool {
         if len(parts) > 0 && installedAdapter(parts[0]) {
             if len(parts) != 2 || !validSegment(parts[1]) return false
             if !exists(clientPolicy(parts[0])) return false
-            if role == "coder" && projectMode() && parts[0] == "@claude" &&
+            if boxedAdapter(parts[0]) && !clientScopeValid(parts[0], parts[1]) return false
+            if role == "coder" && projectMode() && parts[0] != "@codex" &&
                 exists("policy/structured") return false
             continue
         }
