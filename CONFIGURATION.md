@@ -22,7 +22,9 @@ goshcoder team
 goshcoder doctor
 ```
 
-Use `HEAD` instead of a branch name to take the current committed revision, including a detached HEAD. Replace the objective with `@/absolute/path` to read a file or `-` to read standard input. Choose a fresh workspace outside the project.
+Start from the main checkout or a linked Git worktree. Supply the literal local branch name, for example `'topic/売上+tax'`, or `HEAD` to take the current committed revision, including a detached HEAD. Tags and revision expressions are excluded. The private repository uses the source object format, SHA-1 or SHA-256. Replace the objective with `@/absolute/path` to read a file or `-` to read standard input.
+
+Use a new absolute workspace path with an existing parent outside **all** worktrees of the source repository. Use the physical path without symlinks or `..` components. Keep the original checkout at its recorded location through export.
 
 The last arguments are exact writable paths. New paths are allowed. Prefix a path with `-` to permit its deletion, for example `-old.txt`. Authorize both the old and new name for a rename. Keep acceptance checks outside the writable set whenever possible.
 
@@ -114,12 +116,26 @@ When `policy/decisions` exists, the decision maker must return a JSON object wit
 
 After a successful run, use `goshcoder export` to create a new `goshcoder/<mission-id>` branch in the original repository. Inspect it there and use your normal integration process. Git verifies the source and creates the destination in one reference transaction. Export refuses a moved source, an existing unrelated branch or a destination checked out in another worktree. The preliminary local fetch can leave unreferenced objects after a refusal. The controller never switches your checkout or pushes.
 
+### Review in a separate Git worktree
+
+After export, run this command from the merged private workspace to open the verified commit for inspection. Choose a new absolute path outside the private workspace and all source worktrees.
+
+```sh
+goshcoder worktree "$parent/review"
+git -C "$parent/review" status
+git -C "$parent/review" show --stat HEAD
+```
+
+Git registers a detached worktree in the original repository. GoshCoder checks the recorded approval and exported branch, creates a separate index and populates the checkout without running the source's hooks or configured smudge filters. Files that normally require a filter such as Git LFS can remain in their committed form. This checkout shares Git metadata and configuration with the original. Commands you run here have normal host access and can run repository hooks and filters. Mission checks still run in isolated snapshots.
+
+Save any edits you want to keep. From the original checkout, inspect `git worktree list` and use `git worktree remove "$parent/review"` when finished. If creation was interrupted, inspect both the destination and the worktree list before retrying. GoshCoder leaves partial worktrees in place and refuses to overwrite existing destinations.
+
 ### When the source advances
 
 From the merged workspace, run `goshcoder reconcile /absolute/path/to/new-workspace`. Choose an unused path outside both repositories. This checks the previous approval, compares the old base, approved result and new source per writable path, and creates a private draft at the new source revision. If every change is already present, no draft is needed.
 
 Inspect the new workspace's `policy/transfer`, `policy/changes`, objective, check commands, routes and spending limits. The draft copies settings and selected documents. It has its **own budget** and inherits no authorization, approval or receipts. Account for the earlier charges before calling a model. Run `setup` and `step` there, read `plan`, then `authorize` and `run` if satisfied.
 
-If the edits affect separate paths, the controller reapplies the remaining changes without a Coder call. Competing edits to a path go to the Coder with the earlier diff and current files. An amended objective also requires implementation. Every result needs fresh verification and review before integration. Use `export` from the new workspace. If paths are no longer suitable or the source moves again before setup, return to the old workspace and start from the current revision.
+If the edits affect separate paths, the controller reapplies the remaining changes without a Coder call. Competing edits to a path go to the Coder with the earlier diff and current files. A mission with `policy/resolve-first` sends all remaining edits through agreement and implementation, even on separate paths. An amended objective also requires implementation. Every result needs fresh verification and review before integration. Use `export` from the new workspace. If paths are no longer suitable or the source moves again before setup, return to the old workspace and start from the current revision.
 
 ![A deterministic project mission showing additions and an authorized removal](docs/screenshots/diff.png)
