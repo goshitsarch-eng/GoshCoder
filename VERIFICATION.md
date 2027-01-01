@@ -7,7 +7,8 @@ Use a native Debian 13 x86-64 host with [the pinned SDK and prerequisites](INSTA
 | `make check` | SDK pin, type checking, formatting and lint |
 | `make test` | Build, units, negative compiler probes, OS bindings, Git integration, project recovery, terminal, finance, provider protocols and client boundary |
 | `make reproduce` | Compile two separate source trees with the native cache disabled and compare executables |
-| `make local-acceptance` | Test suite, archive verification, catalog, 100 simulated missions, one 100-assignment project, isolated packager exercise and reproducibility |
+| `make local-acceptance` | Test suite, archive verification, catalog, 100 simulated missions, one 100-assignment project, interrupted 24-assignment run, isolated packager exercise and reproducibility |
+| `python3 tests/autonomy.py` | Two scripted local HTTP identities, 24 dependent assignments, interrupted request, invalid code, real Python checks, rejected review, Coder objection, Lead resolution, accounting and export |
 | `make linux-test` | Stage a private Linux build, run tests, verify package and compare builds |
 | `python3 tests/terminal_metrics.py --frames 6000 --max-rss-growth-kib 2048` | Sustained navigation and a Linux dashboard RSS growth check |
 | `python3 tests/measure.py` | CLI launch, history replay, transcript and diff timings |
@@ -23,6 +24,8 @@ For native CMake workers, run `cmake -S . -B build/worker`, `cmake --build build
 A passing fixture establishes controller behavior against that fixture. The 100-mission run uses synthetic provider replies and reservations. The endurance test uses shell programs for the two roles. The self-test uses simulated models on a disposable copy of the actual packager. Neither measures vendor quality or prices.
 
 For a real two-model exercise, use the [project guide](CONFIGURATION.md) with two local inference endpoints. A successful run must show a verified tree, a current review, a merged local commit and the intended behavior when checked independently. Inspect the proposed tests as well as their exit code. The optional subscription fixture in `tests/live` is account-specific and can consume quota. It is excluded from ordinary checks.
+
+The 24-assignment test kills the controller during a real loopback call. It then requires 28 Coder and four Lead dispatches, the original request in every prompt, 23 provisional refs and a successful export over a dirty source checkout. It compares the separate live observer’s output with the complete journal. Charges in this test are scripted reservations. Use `python3 tests/monitor.py` for cursor recovery, task changes and spending holds, `python3 tests/descriptors.py` for child descriptor hygiene and `python3 tests/azure.py` for network-isolated Azure contract checks.
 
 For focused runs after building, use `python3 tests/decisions.py` for amendments, independent check snapshots and evidence tampering. Use `tests/discovery.py` and `tests/library.py` for read permissions, `tests/standby.py` and `tests/stream.py` for loopback failures, and `tests/sessions.py` for archive integrity. Invoke each with Python 3. The terminal soak restores and rearchives every finished mission.
 

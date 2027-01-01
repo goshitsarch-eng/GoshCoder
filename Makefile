@@ -55,6 +55,7 @@ local-acceptance: test
 	python3 tests/stress.py
 ifeq ($(shell uname -s),Linux)
 	python3 tests/endurance.py
+	python3 tests/autonomy.py
 	python3 tests/dogfood.py
 endif
 	sh tools/host.sh sh "$(CURDIR)/tests/reproduce.sh"
