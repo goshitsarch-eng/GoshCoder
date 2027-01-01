@@ -119,7 +119,7 @@ fn menuRow(c String, n u64, width u64, selected bool) String {
         "Latest exchange", "Requests and costs", "Team wizard", "Keyboard shortcuts",
         "Initialize workspace", "Advance one operation", "Approve local work",
         "Run until next gate", "Integrate checkpoint", "Request a stop",
-        "Pause after operation", "Resume mission"]
+        "Pause after operation", "Resume mission", "Export to new branch", "Archive mission"]
     const hint = if width < 55 { text.Copy(brief[usize.From(n)]) } else { menuHint(n) }
     paint(c, bg) + paint(c, fg) + cell(marker + pageName(n), 18) +
         paint(c, light) + cell(hint, width - 18)
@@ -135,7 +135,7 @@ fn paletteLines(ui screen, c String, width u64, rows u64) String {
         if !matches(n, ui.input) continue
         if ui.input == "" && n < skip continue
         if count >= rows break
-        if rows > 19 && n == 11 && ui.input == "" {
+        if rows > commandCount && n == 11 && ui.input == "" {
             content += paint(c, faint) + cell("  MISSION CONTROLS", width) + "\n"
             count += 1
         }
@@ -156,7 +156,8 @@ fn helpText() String {
         "PgUp/PgDn     Scroll a page\n" +
         "Home Top      End Follow latest\n" +
         "[ ] Browse exchanges on Activity\n" +
-        "/pause   /resume   /cancel\n\n" +
+        "/pause   /resume   /cancel\n" +
+        "/export  /archive\n\n" +
         "Use /start, /step, /authorize and /run.\n" +
         "The dashboard follows the mission journal.\n\nEsc to return."
 }
@@ -165,13 +166,20 @@ fn panelText(ui screen, s state) String {
     if ui.mode == "help" return helpText()
     if ui.mode == "action" return actionText(ui, s)
     if ui.mode == "menu" return ""
+    if ui.form.source != "" {
+        return "GET STARTED\n\nOpen /setup to create a private workspace.\n\n" +
+            "SOURCE CHECKOUT\n" + ui.form.source + "\nHEAD   " + safe(ui.form.base, 12) +
+            "\n\nOnly committed files are copied. Your working tree stays unchanged." +
+            "\nChoose two local models, writable paths, an objective and a verification command." +
+            "\nSave the draft, then open the dashboard in the new workspace."
+    }
     if s.id == "" {
         if exists("mission") return "Journal unavailable. Inspect the workspace before recovery."
         if ui.width < 64 {
             return "GET STARTED\n\n1   /setup       Configure team\n" +
                 "2   /start       Set up workspace\n3   /step        Request a plan\n" +
                 "4   /authorize   Approve local work\n5   /run         Run mission\n\n" +
-                "WORKSPACE\nRun goshcoder mission in your project.\n" +
+                "WORKSPACE\nUse /setup in your Git checkout.\n" +
                 "Journal unavailable. No active mission."
         }
         return "GET STARTED\n\n" +
@@ -180,7 +188,7 @@ fn panelText(ui screen, s state) String {
             "3   /step        Ask the Lead for a plan\n" +
             "4   /authorize   Review and approve the plan\n" +
             "5   /run         Work through verification and review\n\n" +
-            "WORKSPACE\nFor existing projects, run goshcoder mission in the source repository.\n" +
+            "WORKSPACE\nFor existing projects, open /setup in a Linux Git checkout.\n" +
             "Open this dashboard in the resulting private workspace.\n" +
             "Journal unavailable. No active mission."
     }
@@ -219,7 +227,9 @@ fn mainPanel(&ui screen, c String, s state, width u64) String {
     const title = pageName(ui.page)
     const phase = if s.id == "" { "idle" }
     else if paused(s) { "paused" } else { text.Copy(s.phase) }
-    const status = f"  ${phase}   |   ${s.attempts}/${requestLimit(s)} requests   |   main"
+    const status = if ui.form.source != "" { "  New project  /  HEAD" } else {
+        f"  ${phase}   |   ${s.attempts}/${requestLimit(s)} requests   |   main"
+    }
     var frame = brand(c) + paint(c, faint) + cell("   /   ENGINEERING", width - 24) +
         paint(c, aqua) + "  LOCAL ONLY"
     frame += pos(c, 2) + paint(c, aqua) + cell(status, width)
@@ -264,6 +274,11 @@ fn redraw(&ui screen, esc String) void {
     const width = ui.width - 1
     const panel = match ui.mode {
         "home" | "menu" | "help" | "action": {
+            if ui.form.source != "" {
+                discard io.WriteStdoutText(start + mainPanel(&ui, c, initial(), width) +
+                    paint(c, "0"))
+                return
+            }
             const s = replay(false) else { discard io.WriteStdoutText(start +
                     mainPanel(&ui, c, initial(), width) + paint(c, "0")) return }
             mainPanel(&ui, c, s, width)

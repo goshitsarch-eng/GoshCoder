@@ -1,6 +1,22 @@
 # Monitor and recover a mission
 
-After [configuring a workspace](../CONFIGURATION.md), open a second terminal in that workspace. Run `goshcoder tui`. The controller continues in the first terminal. You can also start it from the dashboard.
+## Create a workspace from a checkout
+
+On Linux, start `goshcoder wizard` in a Git checkout or use `/setup` in the dashboard. The wizard copies the committed HEAD into a new private workspace. It leaves staged, unstaged and untracked files in the checkout. To start from a different branch or supply a larger scope, use the [project command](../CONFIGURATION.md).
+
+Use Tab and Shift+Tab to change steps, or jump with a number. Press Enter to edit and Enter again to apply a field.
+
+1. **Engineering Lead**. Choose a local provider. Enter the model ID and port separated by a space, such as `qwen-coder-3 18152` for a local OpenAI Chat server advertising that alias.
+2. **Coder**. Choose a different model, such as `qwen-coder-1.5 18151`. Ctrl+G requests strict JSON from a compatible local OpenAI Chat server. Only use trusted, unmetered endpoints. The wizard pins model IDs and checks each response.
+3. **Advisor**. Skip this step to use the Lead for review. Ctrl+U on this step removes an override.
+4. **Mission**. Enter exact writable paths separated by spaces, such as `shapes.py README.md`. A leading minus permits deletion. Ctrl+T groups dependent changes into one assignment. Press Down to edit the objective.
+5. **Budget**. Set the request limit, including retries. The default is 24. The project deadline is four hours from setup.
+6. **Git permissions**. Enter a new absolute directory outside the checkout. Its parent must exist.
+7. **Verification**. Enter a Bash check such as `python3 check.py && grep -qi area README.md`. It runs from the root of each isolated snapshot. Use nonzero exits for failures. Keep secrets out of commands and diagnostics.
+8. **Arbitrator**. Skip to use the Lead for technical decisions. Ctrl+U removes an override.
+9. **Review and save**. Inspect paths, models, verification and limits. Press Enter, then Ctrl+S separately. Saving makes no model requests and grants no authorization.
+
+Open the printed workspace and run `goshcoder tui`. Review the generated policy, including read-only context, before starting. An eligible root `AGENTS.md` is included automatically. Before setup, use the wizard to change local roles, objective or request cap. Source, path permissions and verification are fixed in the wizard after import. Active missions and advanced policies, including financial controls, are read-only there.
 
 ## Navigate the terminal
 
@@ -20,7 +36,9 @@ Press `/` to search commands. Select one with the arrow keys and Enter. Read any
 
 Set `NO_COLOR=1` to suppress colors. Use a terminal of at least 42 columns by 12 rows. Some combined characters and emoji can occupy different cells in different terminals. Use CLI panels for copyable text.
 
-The wizard edits simple local policies in a private bare repository with a local main branch. Choose the Lead and Coder first. The Advisor and Arbitrator are optional. In the objective editor, Ctrl+J inserts a newline, Ctrl+P and Ctrl+N browse up to 16 prompts in this session, Escape retains a draft and Enter applies the field. Review the policy and use Ctrl+S to save. Advanced policies are read-only in the wizard. Configure project files and verification in the workspace before setup.
+The objective editor accepts multiline UTF-8 prompts up to 32 KiB. Ctrl+J inserts a newline, Ctrl+P and Ctrl+N browse up to 16 prompts in this session, Escape retains a draft and Enter applies the field. Other fields take a single ASCII line up to 512 bytes. Ctrl+U clears the current field.
+
+Use a second dashboard to monitor an active controller. After integration, `/export` creates a new local branch in the source repository without switching the checkout. Confirm the named branch and commit. Use `/archive` only after exporting wanted changes.
 
 ![Editing a two-line objective in a local policy](screenshots/editor.png)
 

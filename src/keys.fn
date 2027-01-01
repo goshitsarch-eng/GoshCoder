@@ -38,6 +38,16 @@ fn escapeKey(data String, i u64) u64 {
 }
 
 fn pasteText(&ui screen, content String) void {
+    if ui.mode == "edit" && !objectiveEditor(ui) && !ui.lossy {
+        if text.ByteLen(content) + text.ByteLen(ui.input) > 512 ||
+            safe(content, 512) != content || text.ByteLen(content) != fit(content, 512).used {
+            ui.lossy = true
+            ui.notice = "Paste one ASCII line. Ctrl+U resets."
+            return
+        }
+        ui.input += content
+        return
+    }
     if !objectiveEditor(ui) || ui.lossy {
         ui.notice = "Paste into the mission objective editor."
         return

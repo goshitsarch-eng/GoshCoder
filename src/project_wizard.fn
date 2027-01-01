@@ -1,0 +1,142 @@
+package gosh.coder
+import std.array
+import std.fs
+import std.path
+import std.split
+import std.text
+
+// A normal checkout contributes only its path and committed HEAD. In
+// particular, never import policy files from the user's source tree.
+fn checkoutDraft(root String) draft {
+    const base = sourceRef(root, "HEAD")
+    const previous = if base == "" { "" } else { "checkout" }
+    draft {
+        coder = "" advisor = "" arbitrator = "" lead = "" file = "" objective = ""
+        requests = "24" verify = "" previous = previous base = base
+        project = true source = text.Copy(root) workspace = "" paths = ""
+    }
+}
+
+fn workspacePath(root String, value String) bool {
+    if root == "/" return false
+    if !path.IsAbsolute(value) || path.Normalize(value) != value || exists(value) return false
+    const parent = fs.Canonicalize(path.Parent(value)) else { return false }
+    if parent != path.Parent(value) || parent == root || text.StartsWith(parent, root + "/") {
+        return false
+    }
+    const kind = fs.Kind(parent) else { return false }
+    match kind { Directory: true _: false }
+}
+
+fn scopeDraft(&ui screen, value String) bool {
+    if !ui.form.project {
+        if !validName(value) return false
+        ui.form.file = text.Copy(value)
+        return true
+    }
+    if ui.form.source == "" return false
+    const paths = split.Fields(value)
+    if len(paths) == 0 || len(paths) > 128 return false
+    var seen = "\n"
+    var list = ""
+    for file in paths {
+        const key = fileKey(file)
+        if !validName(key) || text.Contains(seen, "\n" + key + "\n") return false
+        seen += key + "\n"
+        list += file + "\n"
+    }
+    ui.form.file = fileKey(paths[0])
+    ui.form.paths = list
+    true
+}
+
+// The wizard never edits the source mapping, permissions, context, grouping,
+// output protocol or deadline of an imported workspace.
+fn copyProjectPolicy(dir String) bool {
+    for name in ["files", "repository", "ref", "context", "deadline", "single-task", "structured"] {
+        const src = "policy/" + name
+        if !exists(src) continue
+        const body = fs.ReadTextSync(src, 1048576) else { return false }
+        if !write(dir + "/" + name, body) return false
+    }
+    true
+}
+
+fn newProject(d draft) String {
+    if !workspacePath(d.source, d.workspace) return "Choose a new directory outside the checkout."
+    if git(["rev-parse", "--show-toplevel"]) != d.source || sourceRef(d.source, "HEAD") != d.base {
+        return "Checkout changed. Reopen the wizard."
+    }
+    var args = array.New<String>()
+    // The leading blank forces literal text through objectiveArg even when
+    // the operator's first character is @ or the entire objective is "-".
+    for field in ["mission", text.Copy(d.workspace), "HEAD", " " + d.objective,
+        text.Copy(d.verify), text.Copy(d.lead), text.Copy(d.coder)] {
+        args.Push(text.Copy(field))
+    }
+    for name in split.Lines(text.Trim(d.paths)) { args.Push(text.Copy(name)) }
+    if createMission(args) != 0 return "Import failed. Inspect the destination before retrying."
+    if lockWorkspace() != 1 || current() != d.base || exists("mission") || !simpleDirectory() {
+        return "Workspace changed during import. Start again in a fresh destination."
+    }
+    saveWorkspace(d)
+}
+
+fn stageOptions(dir String, d draft) bool {
+    if d.grouped && !write(dir + "/single-task", "") return false
+    if d.strictOutput && !write(dir + "/structured", "") return false
+    true
+}
+
+fn projectToggle(&ui screen, key u64) bool {
+    if ui.form.source == "" || ui.form.previous == "" return false
+    if ui.stepNo == 3 && key == 20 {
+        ui.form.grouped = !ui.form.grouped
+        ui.notice = grouping(ui.form)
+        return true
+    }
+    if ui.stepNo != 1 || key != 7 return false
+    if !ui.form.strictOutput && !text.StartsWith(ui.form.coder, "@openai-local ") {
+        ui.notice = "Choose OpenAI Chat first."
+        return true
+    }
+    ui.form.strictOutput = !ui.form.strictOutput
+    ui.notice = outputPolicy(ui.form)
+    true
+}
+
+fn grouping(d draft) String {
+    if d.grouped return "One assignment for all paths"
+    "Lead selects assignments"
+}
+
+fn outputPolicy(d draft) String {
+    if d.strictOutput return "Strict JSON requested"
+    "Standard response"
+}
+
+fn projectOptions(d draft) String {
+    if !d.project return ""
+    const refs = if d.source == "" { contextNames() } else { "Eligible root AGENTS.md" }
+    const seconds = if d.source == "" { read("policy/deadline") } else { "14400" }
+    "\n" + fieldLabel("Assignments", grouping(d)) + "\n" +
+        fieldLabel("Coder format", outputPolicy(d)) + "\n" +
+        fieldLabel("Deadline (s)", seconds) + "\n" + fieldLabel("Read only", refs)
+}
+
+fn projectScopeLines(d draft) String {
+    const hint = if d.source == "" { "Paths fixed at import." } else {
+        "Enter space-separated paths relative to the project root. New files are allowed." +
+            "\nCtrl+T groups related changes into one assignment."
+    }
+    "SCOPE\n" + hint + "\nA leading - permits removal.\n" + grouping(d) + "\n\n" + d.paths
+}
+
+fn setupDetails() String {
+    const intro = "Objective\n" + read("policy/objective") + "\n\nWritable scope\n" +
+        assignmentScope() + contextSummary()
+    if !projectMode() return intro
+    intro + "\n\nVerification\n" + read("policy/verify") + "\n\nLead   " + identity("lead") +
+        "\nCoder  " + identity("coder") + "\nReview " + identity("advisor") +
+        "\n\nPlanning sends selected source and baseline output to the Lead."
+}

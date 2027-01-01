@@ -10,7 +10,11 @@ fn roleLines(ui screen) String {
     const value = roleProgram(ui.form, ui.stepNo)
     const optional = ui.stepNo == 2 || ui.stepNo == 7
     const spec = if optional && value == "" { "Use Engineering Lead" } else { shownRole(value) }
-    const reset = if optional { "\nCtrl+U restores the two-model default." } else { "" }
+    const reset = if optional { "\nCtrl+U restores the two-model default." }
+    else if ui.stepNo == 1 && ui.form.source != "" {
+        "\nCtrl+G toggles strict JSON for compatible OpenAI Chat servers.\n" +
+            outputPolicy(ui.form)
+    } else { "" }
     const role = if optional && value == "" { "lead" } else { roleTitle(ui.stepNo) }
     const program = if routeValid(value) { "Loopback model" }
     else if value == "" { "Local default" } else if text.StartsWith(value, "@codex ") {
@@ -29,18 +33,25 @@ fn summaryLines(d draft) String {
     const validation = if problem == "" { "Ready for workspace checks" } else { text.Copy(problem) }
     const review = if d.advisor == "" { "Engineering Lead" } else { shownRole(d.advisor) }
     const decision = if d.arbitrator == "" { "Engineering Lead" } else { shownRole(d.arbitrator) }
+    const footer = if d.source != "" {
+        "Save imports committed HEAD and pins model IDs. No requests or authorization."
+    } else { "Save changes to policy/ only.\nExisting settings get a private backup." }
     fieldLabel("Engineering Lead", shownRole(d.lead)) + "\n" +
         fieldLabel("Coder", shownRole(d.coder)) + "\n" +
         fieldLabel("Advisor", review) + "\n" +
         fieldLabel("Arbitrator", decision) + "\n\n" +
-        fieldLabel("File", d.file) + "\n" + fieldLabel("Objective", d.objective) + "\n" +
+        scopeLines(d) + "\n" + fieldLabel("Objective", d.objective) + "\n" +
         fieldLabel("Request cap", d.requests) + "\n" +
-        fieldLabel("Target", "main / local only") + "\n" +
+        destinationLines(d) + projectOptions(d) + "\n" +
         fieldLabel("Verification", verifyName(d)) + "\n\nVALIDATION\n" +
-        validation + "\n\nSave changes to policy/ only.\nExisting settings get a private backup."
+        validation + "\n\n" + footer
 }
 
 fn verifyName(d draft) String {
+    if d.project {
+        if d.verify == "" return "Choose a command"
+        return text.Copy(d.verify)
+    }
     if d.verify == "" return "Set expected text"
     if text.StartsWith(d.verify, "[[ \"$(cat") return "Exact text / ignore final newlines"
     if text.StartsWith(d.verify, "@foundation-check") return "Foundation compiler"
@@ -50,18 +61,33 @@ fn verifyName(d draft) String {
 fn wizardLines(ui screen, d draft) String {
     match ui.stepNo {
         0 | 1 | 2 | 7: roleLines(ui)
-        3: if projectMode() { "SCOPE\n" + fileList() + "\nSee policy/files" }
+        3: if d.project {
+            projectScopeLines(d)
+        }
         else { "SCOPE\nOne existing regular file in main.\nOther paths are excluded.\n" +
                 "Authorize the plan separately." }
         4: fieldLabel("Request cap", d.requests) +
             "\n\nLIMITS\n3 to 1000 calls including retries.\nReservations survive interruptions." +
             "\n\nUse policy/finance for financial caps.\nEditing advanced policies is disabled."
-        5: fieldLabel("Target", "main") + "\n" + fieldLabel("Base", d.base) +
-            "\n\nLOCAL ONLY\nRequires a bare target with no remotes.\nNo checkout of main." +
-            "\n\nOnly the controller can integrate.\nA changed target stops the operation."
-        6: fieldLabel("Verification", verifyName(d)) +
-            "\n\nEVIDENCE\nThe engine checks the candidate, then\nrequests independent review." +
-            "\n\nEnter sets a literal text check.\nKeep existing checks by skipping this step."
+        5: if d.project {
+            if d.source == "" { destinationLines(d) + "\n\nSource fixed at import." }
+            else {
+                destinationLines(d) + "\n\nPRIVATE WORKSPACE\n" +
+                    "Choose an absolute path outside the checkout. Only commits are copied." +
+                    "\nNo remote publication. Use /export after review and integration."
+            }
+        } else { fieldLabel("Target", "main") + "\n" + fieldLabel("Base", d.base) +
+                "\n\nLOCAL ONLY\nRequires a bare target with no remotes.\nNo checkout of main." +
+                "\n\nOnly the controller can integrate.\nA changed target stops the operation."
+        }
+        6: if d.project {
+            fieldLabel("Command", verifyName(d)) + "\n\nEVIDENCE\n" +
+                "Run from the project root under isolated Bash. Failure requires a nonzero exit." +
+                "\nThe models receive diagnostics. Do not include secrets."
+        } else { fieldLabel("Verification", verifyName(d)) +
+                "\n\nEVIDENCE\nCheck the candidate, then\nrequests independent review." +
+                "\n\nEnter sets a literal text check.\nKeep existing checks by skipping this step."
+        }
         _: summaryLines(d)
     }
 }
@@ -78,9 +104,12 @@ fn stepRail(ui screen, c String, i u64) String {
 fn editHint(ui screen) String {
     match ui.stepNo {
         0 | 1 | 2 | 7: adapterAt(ui.provider) + " / MODEL PORT"
-        3: if ui.field == 0 { "Repository file / e.g. src/main.fn" } else { "Mission objective" }
+        3: if ui.form.project { "Paths / e.g. src/a.py test_a.py -old.py" }
+        else { "Repository file / e.g. src/main.fn" }
         4: "Request cap / 3 to 1000"
-        _: "Expected text / no single quotes"
+        5: "New absolute path outside checkout"
+        _: if ui.form.project { "Bash check / e.g. python3 check.py" }
+        else { "Expected text / no single quotes" }
     }
 }
 
@@ -119,7 +148,7 @@ fn wizardBody(&ui screen, c String, left u64, width u64) String {
     const body = wizardLines(ui, ui.form)
     const cols = width - left - 3
     const content = if ui.stepNo == 3 {
-        fieldLabel("File", ui.form.file) + "\n" +
+        scopeLines(ui.form) + "\n" +
             wrapLines(fieldLabel("Objective", ui.form.objective) + "\n\n" + body, cols, true)
     } else { wrapLines(body, cols, true) }
     const lines = split.Lines(content)
@@ -148,7 +177,8 @@ fn editBuffer(value String, width u64) String {
 fn wizardPanel(&ui screen, c String, width u64) String {
     if objectiveEditor(ui) return promptPanel(ui, c, width)
     const left u64 = if width >= 83 && ui.height >= 17 { 30 } else { 0 }
-    const scopeLabel = if ui.form.previous == "" { "READ ONLY" } else { "LOCAL DRAFT" }
+    const scopeLabel = if ui.form.previous == "" { "READ ONLY" }
+    else if ui.form.project { "PROJECT DRAFT" } else { "LOCAL DRAFT" }
     var frame = brand(c) + paint(c, light) + "   TEAM SETUP   " + paint(c, aqua) +
         "[" + scopeLabel + "]"
     const name = stepName(ui.stepNo)
@@ -160,6 +190,7 @@ fn wizardPanel(&ui screen, c String, width u64) String {
     frame += wizardBody(&ui, c, left, width)
     const hint = if ui.mode == "edit" { editHint(ui) }
     else if ui.mode == "picker" { "Loopback protocols only" }
+    else if ui.mode == "confirm" && ui.form.source != "" { "Import HEAD? No authorization." }
     else if ui.mode == "confirm" { "Save policy only? No authorization." }
     else if ui.stepNo == 8 { reviewDraft(ui.form) }
     else { "Next   " + stepName(ui.stepNo + 1) }
@@ -185,4 +216,19 @@ fn protocolLabel(n u64) String {
     const names = ["Ollama", "OpenAI Chat", "OpenAI Responses", "Anthropic Messages",
         "Google Gemini", "Google Vertex", "Amazon Bedrock", "Mistral", "Azure Responses"]
     text.Copy(names[usize.From(n)])
+}
+
+fn scopeLines(d draft) String {
+    if !d.project return fieldLabel("File", d.file)
+    fieldLabel("Paths", text.Replace(text.Trim(d.paths), "\n", " "))
+}
+
+fn destinationLines(d draft) String {
+    if !d.project return fieldLabel("Target", "main / local only")
+    const root = if d.source != "" { text.Copy(d.source) } else { read("policy/repository") }
+    const ref = if d.source != "" { "HEAD" } else { read("policy/ref") }
+    const dest = if d.source == "" { "Current workspace" }
+    else if d.workspace == "" { "Enter a new absolute path" } else { text.Copy(d.workspace) }
+    fieldLabel("Workspace", dest) + "\n" + fieldLabel("Source", root) +
+        "\n" + fieldLabel("Revision", ref + " / " + d.base)
 }

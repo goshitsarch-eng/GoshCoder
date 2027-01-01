@@ -1,9 +1,13 @@
 """Interactive terminal checks against the real native binary."""
 import fcntl
+import http.server
+import json
+import threading
 import os
 import pty
 import select
 import signal
+import sys
 import shutil
 import struct
 import subprocess as sp
@@ -284,6 +288,189 @@ class Terminal(unittest.TestCase):
                          ['lead @ollama planner','coder @ollama quick'])
         self.cli('setup')
         self.assertIn(b'Advisor  Engineering Lead',self.cli('config'))
+
+    def project_wizard(self):
+        self.root = self.root.parent/'src'
+        self.destination = self.root.parent/'project.git'
+        self.policy = self.destination/'policy'
+        self.start('wizard')
+        self.see(b'PROJECT DRAFT')
+        for k, model in [(b'1', b'planner'), (b'2', b'quick')]:
+            self.see(b'MODEL PROVIDER', k+b'\r')
+            self.see(b'MODEL PORT', b'\r')
+            self.see(b'Draft updated', model+b' 11434\r')
+        self.see(b'Invalid value', b'4\r../escape\r')
+        self.see(b'Invalid value', b'\x15x.txt -x.txt\r')
+        self.see(b'Draft updated', b'\x15new.txt solution.txt -other.txt\r')
+        self.see(b'Draft updated', b'j\r@literal objective\r')
+        self.see(b'Invalid value', b'6\r'+os.fsencode(self.root/'inside')+b'\r')
+        self.see(b'Draft updated', b'\x15'+os.fsencode(self.destination)+b'\r')
+        self.see(b'Draft updated', b'7\rtest -s new.txt && grep -q 42 solution.txt\r')
+        self.see(b'Ctrl+S', b'9\r')
+        self.assertFalse(self.destination.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_create_project_from_checkout(self):
+        source = self.root.parent/'src'
+        (source/'policy').mkdir()
+        (source/'policy/lead').write_text('echo unexpected')
+        (source/'solution.txt').write_text('local draft')
+        self.project_wizard()
+        self.see(b'Policy saved.', b'\x13')
+        self.assertEqual(self.proc.wait(timeout=3), 0)
+        self.assertEqual((self.policy/'files').read_text(), 'new.txt\nsolution.txt\n-other.txt\n')
+        self.assertEqual((self.policy/'objective').read_text(), '@literal objective')
+        self.assertEqual((self.policy/'verify').read_text(), 'test -s new.txt && grep -q 42 solution.txt')
+        self.assertEqual((self.policy/'lead').read_text(), '@ollama planner 11434')
+        self.assertEqual((source/'policy/lead').read_text(), 'echo unexpected')
+        self.assertEqual((source/'solution.txt').read_text(), 'local draft')
+        self.assertFalse((source/'inside').exists())
+        self.assertFalse((self.destination/'mission').exists())
+        self.root = self.destination
+        self.cli('setup')
+        self.assertIn(b'Advisor  Engineering Lead', self.cli('config'))
+        self.assertEqual(sp.check_output(['git','show','main:solution.txt'],cwd=self.root), b'0\n')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_refuse_moved_checkout(self):
+        self.project_wizard()
+        sp.check_call(['git','-c','maintenance.auto=false','-c','user.name=Test',
+                       '-c','user.email=test@example.invalid','commit','--allow-empty',
+                       '-qm','new base'], cwd=self.root)
+        self.see(b'Checkout changed', b'\x13')
+        self.assertEqual(self.proc.wait(timeout=3), 1)
+        self.assertFalse(self.destination.exists())
+
+    def import_project(self):
+        self.source = self.root.parent/'src'
+        self.root = self.root.parent/'snapshot.git'
+        self.policy = self.root/'policy'
+        lead = """if grep -q 'Actual Git diff' "$1"; then echo APPROVE; else echo 'TASK Fix'; fi"""
+        coder = """echo '{"solution.txt":"42"}'"""
+        sp.check_output([APP, 'mission', self.root, 'HEAD', 'Fix result', 'grep -q 42 solution.txt',
+                         lead, coder, 'solution.txt', 'new.txt', '-other.txt'],cwd=self.source)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_edit_project_team_before_setup(self):
+        self.import_project()
+        (self.policy/'context').write_text('docs/Reference.txt\n')
+        (self.policy/'single-task').touch()
+        (self.policy/'structured').touch()
+        keep = {f.name:f.read_bytes() for f in self.policy.iterdir() if f.name not in ('lead','coder')}
+        self.start('wizard')
+        self.see(b'PROJECT DRAFT')
+        self.see(b'Fixed at import', b'4\r')
+        self.see(b'Fixed at import', b'7\r')
+        for key, model in [(b'1', b'lead'), (b'2', b'coder'), (b'3', b'reviewer'), (b'8', b'judge')]:
+            self.see(b'MODEL PROVIDER', key+b'\r')
+            self.see(b'MODEL PORT', b'\x1b[B\r')
+            self.see(b'Draft updated', model+b' 12345\r')
+        self.see(b'Using the Engineering Lead', b'3\x15')
+        self.see(b'Using the Engineering Lead', b'8\x15')
+        self.see(b'Ctrl+S', b'9\r')
+        self.see(b'Policy saved.', b'\x13')
+        self.assertEqual(self.proc.wait(timeout=3), 0)
+        for name, value in keep.items():
+            self.assertEqual((self.policy/name).read_bytes(), value)
+        self.assertFalse((self.policy/'advisor').exists())
+        self.assertFalse((self.policy/'arbitrator').exists())
+        self.assertEqual((self.policy/'models').read_text().splitlines(),
+                         ['lead @openai-local lead', 'coder @openai-local coder'])
+        self.cli('setup')
+        self.start('wizard')
+        self.see(b'READ ONLY')
+        self.see(b'Read only', b'1\r')
+        self.quit()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_scoped_export_and_archive(self):
+        self.import_project()
+        for step in ('setup','step','authorize','run'):
+            self.cli(step)
+        self.start()
+        self.see(b'q quit')
+        self.see(b'Preserves the current checkout', b'/export\r')
+        self.see(b'q quit', b'\x1b')
+        def branches():
+            return sp.check_output(['git','for-each-ref','--format=%(refname:short)',
+                                    'refs/heads/goshcoder'],cwd=self.source).strip()
+        self.assertFalse(branches())
+        self.command('export')
+        self.assertTrue(branches().startswith(b'goshcoder/'))
+        self.assertEqual((self.source/'solution.txt').read_bytes(), b'0\n')
+        self.command('archive')
+        self.assertFalse((self.root/'mission').exists())
+        self.assertEqual(len(list((self.root/'archive').iterdir())), 1)
+        self.quit()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_two_model_project_via_ui(self):
+        # Both endpoints are deterministic. The executable, repository,
+        # verifier, authorization and export all use their normal code paths.
+        calls = []
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                calls.append(body)
+                if body['model'] == 'worker':
+                    result = json.dumps({'solution.txt': '42', 'docs/result.md': 'Result is 42.'})
+                elif len(calls) == 1:
+                    result = 'TASK Repair the output\nTASK Document the result'
+                else:
+                    result = 'APPROVE'
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    'model': body['model'], 'choices': [{'message': {'content': result}}],
+                    'usage': {'total_tokens': 10}
+                }).encode())
+
+        server = http.server.HTTPServer(('127.0.0.1',0), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever,args=(.02,),daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.root = self.root.parent/'src'
+        dest = self.root.parent/'new project.git'
+        self.start()
+        self.see(b'SOURCE CHECKOUT')
+        self.see(b'Create a workspace', b'/start\r')
+        self.see(b'PROJECT DRAFT', b'/setup\r')
+        for k, model in [(b'1', b'planner'), (b'2', b'worker')]:
+            self.see(b'MODEL PROVIDER', k+b'\r')
+            self.see(b'MODEL PORT', b'\x1b[B\r')
+            self.see(b'Draft updated', model + f" {server.server_port}\r".encode())
+        self.see(b'Strict JSON requested', b'\x07')
+        self.see(b'One assignment for all paths', b'4\x14')
+        self.see(b'Draft updated', b'\rsolution.txt docs/result.md\r')
+        self.see(b'Draft updated', b'j\rFix the answer and document it.\r')
+        self.see(b'New absolute path', b'6\r')
+        self.see(b'new project.git', b'\x1b[200~'+os.fsencode(dest)+b'\x1b[201~')
+        self.see(b'Draft updated', b'\r')
+        self.see(b'Draft updated', b'7\rgrep -q 42 solution.txt && grep -q 42 docs/result.md\r')
+        self.see(b'Ctrl+S', b'9\r')
+        self.see(b'Policy saved.', b'\x13')
+        self.assertEqual(self.proc.wait(timeout=3), 0)
+        self.assertEqual(calls, [])
+        self.root = dest
+        self.start()
+        self.see(b'q quit')
+        self.command('start')
+        self.command('step')
+        self.assertEqual(len(calls), 1)
+        self.command('authorize')
+        self.command('run')
+        self.assertIn(b'merged', self.cli('status'))
+        self.assertEqual([q['model'] for q in calls], ['planner','worker','planner'])
+        self.assertEqual(calls[1]['response_format']['type'], 'json_schema')
+        self.assertIn('docs/result.md', json.dumps(calls[2]['messages']))
+        self.assertIn(b'Known tokens 30', self.cli('usage'))
+        self.assertEqual(sp.check_output(['git','show','main:solution.txt'],cwd=self.root), b'42')
+        self.quit()
 
     def test_refuse_self_review(self):
         self.start('wizard')

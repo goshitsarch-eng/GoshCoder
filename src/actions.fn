@@ -19,6 +19,7 @@ fn commandToken(cmd String) String {
 fn boundCommand(cmd String, token String) i32 {
     match cmd {
         "setup" | "step" | "run" | "authorize" | "merge" | "cancel" | "pause" | "resume": {}
+        "export" | "archive": {}
         _: { return 2 }
     }
     if token == "" || detachInput() != 1 return 2
@@ -37,9 +38,21 @@ fn operationLabel(index u64) String {
 fn chooseCommand(&ui screen) void {
     const cmd = operationLabel(ui.menu)
     ui.mode = "home"
+    if ui.form.source != "" {
+        ui.notice = "Create a workspace with /setup first."
+        return
+    }
     if ui.busy && cmd != "cancel" && cmd != "pause" {
         ui.notice = "Controller busy. Use /pause or /cancel."
         return
+    }
+    if cmd == "export" || cmd == "archive" {
+        const s = replay(false) else { ui.notice = "No active mission." return }
+        if !terminalPhase(s.phase) { ui.notice = "Finish this mission first." return }
+        if cmd == "export" && (s.phase != "merged" || !projectMode() || s.policy != fingerprint()) {
+            ui.notice = "Export requires an integrated project with unchanged policy."
+            return
+        }
     }
     const token = commandToken(cmd)
     if token == "" {
@@ -57,7 +70,15 @@ fn actionText(ui screen, s state) String {
     const cmd = operationLabel(ui.menu)
     const heading = "Confirm /" + pageName(ui.menu) + "\n" + menuHint(ui.menu) + "\n\n"
     if ui.token != commandToken(cmd) return "Workspace changed. Press Esc and review again."
-    if cmd == "setup" return heading + assignmentScope() + "\n" + read("policy/objective")
+    if cmd == "export" {
+        return heading + "Source    " + read("policy/repository") + "\nBranch    goshcoder/" +
+            s.id + "\nCommit    " + s.object + "\n\nPreserves the current checkout. No push."
+    }
+    if cmd == "archive" {
+        return heading + "Move this journal to archive/" + s.id +
+            "\n\nExport accepted work before archiving. This ends active access to the mission."
+    }
+    if cmd == "setup" return heading + setupDetails()
     if cmd == "authorize" {
         if s.phase != "planned" return "A planned mission is required. Press Esc to return."
         return heading + "Includes local integration into main.\n\n" + read("mission/plan")
@@ -101,6 +122,9 @@ fn commandResult(cmd String, code i32) String {
 fn invokeCli(cmd String, token String) String {
     const app = process.Executable() else { return "Cannot locate controller." }
     const result = execute(app, [text.Copy(cmd), "--at", text.Copy(token)], 7200000)
+    if cmd == "export" && result.code == 0 {
+        return "/export    Done   " + safe(text.Trim(result.body), 128)
+    }
     commandResult(cmd, result.code)
 }
 

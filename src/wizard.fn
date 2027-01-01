@@ -4,9 +4,15 @@ import std.parse
 import std.split
 import std.text
 
-// The editor is a draft, never a mission state. Only simple, single-file
-// policies can be replaced. Other policies stay inspectable in the wizard.
+// Only workspaces without a mission can be edited. Advanced policies remain
+// inspectable. Creating a draft never authorizes a controller operation.
 struct draft {
+    grouped bool = false
+    strictOutput bool = false
+    project bool
+    source String
+    workspace String
+    paths String
     coder String
     advisor String
     arbitrator String
@@ -30,6 +36,10 @@ fn simpleDirectory() bool {
         match name {
             "coder" | "lead" | "advisor" | "arbitrator" | "verify": {}
             "file" | "objective" | "requests": {}
+            "files" | "repository" | "ref" | "context" | "deadline" | "structured" |
+                "single-task": {
+                if !projectMode() return false
+            }
             "models": {
                 for line in split.Lines(read("policy/models")) {
                     if len(split.Fields(line)) > 3 return false
@@ -48,15 +58,26 @@ fn policyVersion() String {
     const kind = fs.Kind("policy") else { return "" }
     match kind { Missing: { return "new" } _: {} }
     if !simpleDirectory() return ""
-    fingerprint()
+    const policy = fingerprint()
+    if policy == "" return ""
+    if !projectMode() return policy
+    return digest(policy + digest(read("policy/files")) + digest(read("policy/context")) +
+        digest(read("policy/single-task")) + digest(read("policy/structured")))
 }
 
 fn newDraft() draft {
     const bare = git(["rev-parse", "--is-bare-repository"]) == "true"
+    if !bare && hostPlatform() == 2 {
+        const root = git(["rev-parse", "--show-toplevel"])
+        if root != "" return checkoutDraft(root)
+    }
     const version = if bare { policyVersion() } else { "" }
     const base = if bare { current() } else { "" }
     const amount = if version == "new" { "6" } else { text.Trim(read("policy/requests")) }
     draft {
+        grouped = bare && exists("policy/single-task")
+        strictOutput = bare && exists("policy/structured")
+        project = bare && projectMode() source = "" workspace = "" paths = read("policy/files")
         coder = read("policy/coder") advisor = read("policy/advisor")
         arbitrator = read("policy/arbitrator")
         lead = read("policy/lead") file = scope() objective = read("policy/objective")
@@ -116,11 +137,15 @@ fn roleKey(value String) String {
 fn reviewDraft(d draft) String {
     if d.previous == "" return "Read only / active mission or advanced policy"
     if d.base == "" return "Open a bare repository with a local main branch"
+    if d.source != "" && d.workspace == "" return "Step 6 / choose a new workspace"
+    if d.source != "" && d.strictOutput && !text.StartsWith(d.coder, "@openai-local ") {
+        return "Step 2 / structured output needs OpenAI Chat"
+    }
     if !validName(d.file) return "Step 4 / choose a valid file path"
     if text.Trim(d.objective) == "" return "Step 4 / enter the objective"
     const amount = parse.U64(d.requests) else { return "Step 5 / enter a request cap" }
     if amount < 3 || amount > 1000 return "Step 5 / choose 3 to 1000 requests"
-    if text.Trim(d.verify) == "" return "Step 7 / set the expected output"
+    if text.Trim(d.verify) == "" return "Step 7 / choose a verification check"
     reviewRoles(d)
 }
 
@@ -161,6 +186,8 @@ fn stageDraft(dir String, d draft) bool {
         }
     }
     if pins != "" && !write(dir + "/models", pins) return false
+    if d.project && !copyProjectPolicy(dir) return false
+    if d.source != "" && !stageOptions(dir, d) return false
     write(dir + "/objective", d.objective) && write(dir + "/file", d.file) &&
         write(dir + "/verify", d.verify) && write(dir + "/requests", d.requests)
 }
@@ -168,13 +195,25 @@ fn stageDraft(dir String, d draft) bool {
 // Called once on exit. The process holds the same lock as the headless CLI.
 // Preserve the previous directory even if the final rename fails.
 fn saveDraft(d draft) String {
-    if reviewDraft(d) != "" || lockWorkspace() != 1 return "Save refused. Check policy or lock."
+    if reviewDraft(d) != "" return "Save refused. Check policy."
+    if d.source != "" return newProject(d)
+    if lockWorkspace() != 1 return "Save refused. Workspace busy."
     if policyVersion() != d.previous || current() != d.base return "Workspace changed."
+    saveWorkspace(d)
+}
+
+fn saveWorkspace(d draft) String {
     if git(["rev-parse", "--is-bare-repository"]) != "true" || !offlineTarget() {
         return "Use a bare target without remotes or a main checkout."
     }
-    const blob = original(d.base, d.file) else { return "File missing or unsupported." }
-    discard blob
+    if d.project {
+        if !validManifest() || read("policy/files") != d.paths return "Scope changed."
+        const files = manifest(d.base) else { return "Unsupported file type or size." }
+        discard files
+    } else {
+        const blob = original(d.base, d.file) else { return "File missing or unsupported." }
+        discard blob
+    }
     const dir = fs.CreateTempDirectory(".", "gosh-draft-") else { return "Cannot stage policy." }
     if !stageDraft(dir, d) return "Write failed. Inspect " + dir
     const backup = dir + ".previous"

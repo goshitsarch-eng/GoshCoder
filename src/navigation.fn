@@ -15,7 +15,7 @@ const pageUp u64 = 1114120
 const pageDown u64 = 1114121
 const homeButton u64 = 1114122
 const endButton u64 = 1114123
-const commandCount u64 = 19
+const commandCount u64 = 21
 
 struct screen {
     prompts prompts
@@ -57,7 +57,7 @@ fn newScreen(width u64, height u64, wizard bool) screen {
 fn pageName(n u64) String {
     const names = ["overview", "plan", "diff", "verify", "review", "events",
         "config", "activity", "usage", "setup", "help", "start", "step", "authorize",
-        "run", "merge", "cancel", "pause", "resume"]
+        "run", "merge", "cancel", "pause", "resume", "export", "archive"]
     text.Copy(names[usize.From(n)])
 }
 
@@ -69,7 +69,8 @@ fn menuHint(n u64) String {
         "Advance one operation", "Approve plan and local integration",
         "Continue until a gate or completion", "Integrate a checked checkpoint",
         "Stop at the next controller boundary", "Pause at the next controller boundary",
-        "Resume the authorized mission"]
+        "Resume the authorized mission", "Create a local branch in the source project",
+        "Archive the finished mission"]
     text.Copy(hints[usize.From(n)])
 }
 
@@ -152,7 +153,10 @@ fn menuKey(&ui screen, key u64) void {
 
 fn homeKey(&ui screen, key u64) void {
     if scrollKey(&ui, key) return
-    if ui.page == 7 && (key == 91 || key == 93) { browseHistory(&ui, key == 91) return }
+    if ui.page == 7 && (key == 91 || key == 93) {
+        if ui.form.source == "" { browseHistory(&ui, key == 91) }
+        return
+    }
     ui.follow = false
     ui.eventNo = 0
     if key == 47 || key == 13 { ui.mode = "menu" ui.menu = 0 ui.input = "" return }
@@ -181,10 +185,15 @@ fn editField(&ui screen) void {
     }
     ui.mode = "edit"
     if ui.stepNo == 3 {
-        if ui.field == 0 { ui.input = text.Copy(ui.form.file) }
+        if ui.field == 0 {
+            ui.input = if ui.form.project { text.Replace(text.Trim(ui.form.paths), "\n", " ") }
+            else { text.Copy(ui.form.file) }
+        }
         else { startPrompt(&ui) }
     }
     if ui.stepNo == 4 { ui.input = text.Copy(ui.form.requests) }
+    if ui.stepNo == 5 { ui.input = text.Copy(ui.form.workspace) }
+    if ui.stepNo == 6 && ui.form.project { ui.input = text.Copy(ui.form.verify) }
 }
 
 fn pickKey(&ui screen, key u64) void {
@@ -207,8 +216,7 @@ fn commitField(&ui screen) bool {
         0 | 1 | 2 | 7: { return setRoute(&ui, value) }
         3: {
             if ui.field == 0 {
-                if !validName(value) return false
-                ui.form.file = text.Copy(value)
+                return scopeDraft(&ui, value)
             } else {
                 ui.form.objective = text.Copy(value)
                 storePrompt(&ui)
@@ -219,7 +227,16 @@ fn commitField(&ui screen) bool {
             if n < 3 || n > 1000 return false
             ui.form.requests = text.Copy(value)
         }
+        5: {
+            if !workspacePath(ui.form.source, value) return false
+            ui.form.workspace = text.Copy(value)
+        }
         6: {
+            if ui.form.project {
+                if ui.form.source == "" || text.StartsWith(value, "@") return false
+                ui.form.verify = text.Copy(value)
+                return true
+            }
             if text.Contains(value, "'") return false
             ui.form.verify = "[[ \"$(cat \"$1\")\" == '" + value + "' ]]"
         }
@@ -267,13 +284,20 @@ fn enterStep(&ui screen) void {
         if ui.notice == "" { ui.mode = "confirm" }
         return
     }
-    if ui.stepNo == 5 { ui.offset = 0 ui.stepNo += 1 return }
+    if ui.stepNo == 5 && ui.form.source == "" { ui.offset = 0 ui.stepNo += 1 return }
+    if ui.form.project && ui.form.source == "" {
+        if ui.stepNo == 3 && ui.field == 0 || ui.stepNo == 6 {
+            ui.notice = "Fixed at import. Create a fresh workspace to change."
+            return
+        }
+    }
     if ui.form.previous == "" { ui.notice = "Read only / use a fresh workspace" return }
     editField(&ui)
 }
 
 fn wizardKey(&ui screen, key u64) void {
     if key == 27 { ui.mode = "home" return }
+    if projectToggle(&ui, key) return
     if key == 21 && ui.form.previous != "" && (ui.stepNo == 2 || ui.stepNo == 7) {
         if ui.stepNo == 2 { ui.form.advisor = "" } else { ui.form.arbitrator = "" }
         ui.notice = "Using the Engineering Lead"
