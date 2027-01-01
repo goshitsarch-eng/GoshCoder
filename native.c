@@ -61,7 +61,22 @@ static int private_descriptors(void) {
     return closedir(files) == 0 && ok;
 }
 
+#ifdef __linux__
+int gc_finish_children(void);
+
+// Read-only commands (notably doctor) also create namespace helpers.
+// They must never acquire a writer lock just to collect descendants.
+// Keep per-step collection for long missions and cover every normal exit.
+static void collect_at_exit(void) {
+    (void)gc_finish_children();
+}
+#endif
+
 int gc_protect_descriptors(void) {
+#ifdef __linux__
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0 ||
+        atexit(collect_at_exit) != 0) return 0;
+#endif
     return standard_stream(STDIN_FILENO, O_RDONLY) &&
            standard_stream(STDOUT_FILENO, O_WRONLY) &&
            standard_stream(STDERR_FILENO, O_WRONLY) &&
@@ -80,14 +95,6 @@ int gc_lock(void) {
         close(fd);
         return 0;
     }
-#ifdef __linux__
-    // Adopt detached descendants of bubblewrap, including on timeout. Some
-    // container init processes never collect them. Only the controller opts in.
-    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0) {
-        close(fd);
-        return 0;
-    }
-#endif
     return 1;
 }
 

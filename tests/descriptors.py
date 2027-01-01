@@ -10,6 +10,7 @@ import sys
 import tempfile
 import termios
 import unittest
+from pathlib import Path
 
 import clients
 import terminal
@@ -42,6 +43,23 @@ else:
     print(json.dumps(dict(type='item.completed', item=dict(type='agent_message', text='42'))))
     print(json.dumps(dict(type='turn.completed')))
 """
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'Linux bubblewrap probe')
+class Diagnostics(unittest.TestCase):
+    def test_doctor_reaps_namespace_helper_without_writer_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            check = Path(__file__).with_name('clean_children.py').resolve()
+            # Also cover read-only probes run against a busy directory.
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                result = subprocess.run([sys.executable, check, terminal.APP, 'doctor'],
+                                        cwd=folder, capture_output=True, timeout=12)
+                self.assertEqual(result.returncode, 0, (result.stdout, result.stderr))
+                self.assertIn(b'Exit 0 adopted 0', result.stdout)
+            finally:
+                os.close(fd)
 
 
 class Descriptors(unittest.TestCase):
