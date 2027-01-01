@@ -1,8 +1,0 @@
-# cargo-audit configuration. `make vuln` fails on any advisory that is not
-# listed here, so every entry needs a reason that survives review.
-#
-# The list is empty: RUSTSEC-2023-0071 (the rsa "Marvin" timing side
-# channel) was retired by moving to rsa 0.10, which signs in constant time.
-
-[advisories]
-ignore = []

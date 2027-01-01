@@ -1,6 +1,0 @@
-[toolchain]
-# Pinned so every build, local or release, uses the same compiler and lints.
-# Bump together with `rust-version` in Cargo.toml.
-channel = "1.100.1"
-profile = "minimal"
-components = ["clippy", "rustfmt"]

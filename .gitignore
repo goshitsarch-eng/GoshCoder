@@ -1,24 +1,10 @@
-# Reference clone of the upstream pi repo (not our code)
-reference/
-
-# Build artifacts
-bin/
-*.exe
-
-# Rust workspace
+/goshcoder
+/.foundation/
+/build/
 /target/
-
-# Local scratch
+/bin/
+/dist/
 .tmp/
-
-# Release output
-dist/
-
-# Coverage output
-coverage.out
-
-# Agent worktrees created during automated sessions
 .claude/worktrees/
-
-# Python bytecode from the handbook generator
+*.o
 __pycache__/

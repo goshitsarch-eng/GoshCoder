@@ -1,8 +1,7 @@
 GoshCoder — attribution notices
 ===============================
 
-GoshCoder is a Rust reimplementation derived from pi. It is not an original
-work: the design, wire protocols, session format, tool surface, resource
+GoshCoder derives from pi. The original design, wire protocols, session format, tool surface, resource
 conventions and credential layout are all pi's. GoshCoder's own licence is in
 LICENSE; this file records the upstream copyrights it is built on.
 

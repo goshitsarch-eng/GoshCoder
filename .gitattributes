@@ -1,6 +1,6 @@
 # Auto detect text files and perform LF normalization
 * text=auto
 # Keep executable test programs and shell/Python scripts LF so shebangs execute cleanly across Linux, macOS, and WSL
-tests/agents/programs/* text eol=lf
+*.fn text eol=lf
 *.sh text eol=lf
 *.py text eol=lf

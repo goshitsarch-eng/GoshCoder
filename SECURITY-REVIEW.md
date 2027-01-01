@@ -1,0 +1,21 @@
+# Security boundaries
+
+Use a trusted, owner-controlled source repository and a private workspace. The controller is a local tool. Anyone who can change its executable, policy or journal can affect the outcome. Keep the working directory private, preferably under a parent created with `mktemp -d`. Hashes detect accidental changes. They cannot authenticate records against an attacker with write access.
+
+## What leaves the workspace
+
+The Lead receives the objective, selected source, eligible project instructions, verification command and baseline excerpt during planning. Implementation and review can transmit source, model output, diagnostics and diffs to the chosen endpoints. A test can print committed content outside the model's writable scope. Check the whole repository before using external providers. Treat all selected services and clients as recipients of that data.
+
+Keep credentials outside policy and outside source files. See the [provider setup](PROVIDERS.md). Private archives include inputs, responses, diffs and diagnostics. Error messages from tools can contain secrets. There is no universal redaction, encryption or retention service. Never post the entire mission directory as a bug report.
+
+## Execution and authorization
+
+The operator controls verification and role routes. Instructions in the project and model replies are untrusted. The controller validates changed paths, current evidence, role separation, reservations and local ref identity. It never runs a model-supplied shell command as verification policy.
+
+On Debian, project checks run as the invoking user inside bubblewrap with separate namespaces, a clean environment, a disposable writable checkout, private temporary storage and a read-only host `/usr`. They can execute programs available there. The host home, source Git directory, controller policy and host network are absent. Do not put private data under the mounted runtime. Checks can consume CPU, storage and memory. This is not a hardened multi-tenant service. Use additional OS resource controls for untrusted workloads.
+
+Simple role scripts and native adapters have a narrower sandbox. Their approved input is a file named by the first argument. macOS uses sandbox-exec for these simple roles. Direct HTTPS, loopback and installed subscription clients have different trust boundaries. Codex read-only settings depend on its implementation. An alias or a dishonest endpoint can misstate physical model identity or usage.
+
+## Interruptions
+
+Cancellation is cooperative. A process may continue until its deadline. Shutdown cannot undo a completed Git update or a remote request. A killed process can leave a temporary directory or an unpublished record. Preserve the entire repository and follow the [recovery guide](docs/guide.md). Do not alter events to obtain an approval.
