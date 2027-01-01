@@ -7,6 +7,7 @@ import std.text
 fn repairPath(s state, job String) String {
     if s.phase != "revision" || s.failures < 1 || s.failures > 2 return ""
     if s.failures == 2 && s.focus == "" return ""
+    if resolveFirst() return ""
     if !text.StartsWith(s.retryReason, "verification-exit-") return ""
     if !exists("policy/structured") || s.tree == "" return ""
     const route = split.Fields(roleSettings("coder"))

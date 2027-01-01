@@ -44,7 +44,7 @@ fn projectPlan(s state) bool {
         "\nLocal snapshot " + s.base + ". No publication.\nVERIFY\n" + gatePlan() +
         f"\nBaseline exit ${baseline.code}. Every assignment must pass." +
         f"\nRequest limit ${limit()}. Seconds " + read("policy/deadline") +
-        financePlan() + limitPlan() + cadencePlan()
+        financePlan() + limitPlan() + cadencePlan() + resolutionPlan()
     if !write("mission/" + planName(s), planText) return false
     const kind = if autoCarry(s) { "authorize-transfer" } else { "awaiting-authorization" }
     recordNext("planning", "planned", digest(planText), kind)
@@ -107,6 +107,7 @@ fn delegateTask(s state, refs String) bool {
     const number = s.completedTasks + 1
     const files = workFiles(snapshot)
     if files == "" || s.attempts > requestLimit(s) return false
+    if awaitingObjection(s) return requestObjection(s, refs, files)
     const remaining = requestLimit(s) - s.attempts
     const context = activePlan(s) + refs + f"\nAssignment ${number}: " + job +
         f"\nRequests left ${remaining}. Files for this assignment" + files +
@@ -119,7 +120,9 @@ fn delegateTask(s state, refs String) bool {
         "\nImplement now: " + goalText(s)
     } else { "" }
     const focus = repairPath(s, job)
-    const prompt = if focus == "" { context + previous + goal }
+    const prompt = if resolveFirst() && s.opinionAt > 0 {
+        resolvedAssignment(s, refs, files, job)
+    } else if focus == "" { context + previous + goal }
     else { repairPrompt(s, focus, refs, job) }
     if remaining == 1 {
         print("One request left. A successful change will still need a separate review request.")
@@ -136,6 +139,7 @@ fn dispatchAssignment(s state, prompt String, focus String) bool {
         if !write("mission/feedback", "Coder unavailable. Retry the same task.") return false
         return retryRole("coding", "revision", result.code)
     }
+    if focus == objectionScope return submitObjection(pending, result.body)
     if libraryRequest(result.body) {
         if pending.lookups >= 3 return recordNext("coding", "blocked", "-", "library-limit")
         return recordNext("coding", "revision", digest(result.body), "library")

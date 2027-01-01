@@ -53,6 +53,12 @@ fn extraPolicy(seed String) String {
 
 fn additionalGates(before String) String {
     var data = text.Copy(before)
+    if resolveFirst() {
+        if !validResolutionPolicy() {
+            return ""
+        }
+        data = digest(data + "resolve-first")
+    }
     if exists("policy/decisions") { data = digest(data + "decisions") }
     for name in ["final", "confirm", "check-timeout"] {
         if !exists("policy/" + name) continue

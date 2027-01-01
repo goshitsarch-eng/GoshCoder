@@ -60,7 +60,7 @@ fn agentResult(raw String, seq u64) String {
     message
 }
 
-fn runCodex(client String, model String, dir String, role String, seq u64) outcome {
+fn runCodex(client String, model String, dir String, role String, seq u64, focus String) outcome {
     const options = process.Options {
         WorkingDirectory = .Some(text.Copy(dir))
         InheritEnvironment = false
@@ -74,9 +74,9 @@ fn runCodex(client String, model String, dir String, role String, seq u64) outco
         text.Copy(model), "--json"] {
         cmd.AddArgument(arg) else { return failed() }
     }
-    if role == "coder" && projectMode() && exists("policy/structured") {
+    if role == "coder" && focus != objectionScope && projectMode() && exists("policy/structured") {
         const schema = dir + "/proposal.json"
-        if !write(schema, proposalSchema()) return failed()
+        if !write(schema, schemaFor(focus)) return failed()
         cmd.AddArgument("--output-schema") else { return failed() }
         cmd.AddArgument(schema) else { return failed() }
     }
@@ -95,7 +95,7 @@ fn runCodex(client String, model String, dir String, role String, seq u64) outco
     outcome { code = 0 body = text.Copy(answer) }
 }
 
-fn installedCall(role String, input String, config String, seq u64) outcome {
+fn installedCall(role String, input String, config String, seq u64, focus String) outcome {
     const parts = split.Fields(config)
     if len(parts) != 2 || !validSegment(parts[1]) || instruction(role) == "" return failed()
     const binary = installedProgram(clientPolicy(parts[0]))
@@ -105,10 +105,10 @@ fn installedCall(role String, input String, config String, seq u64) outcome {
     }
     const dir = fs.CreateTempDirectory("/tmp", "goshcoder") else { return failed() }
     const path = dir + "/prompt"
-    const request = instruction(role) + "\nDo not use tools.\n" + input
+    const request = assignmentGuide(role, focus) + "\nDo not use tools.\n" + input
     const result = if !write(path, request) { failed() }
     else if parts[0] == "@claude" { runClaude(binary, parts[1], dir, seq) }
-    else { runCodex(binary, parts[1], dir, role, seq) }
+    else { runCodex(binary, parts[1], dir, role, seq, focus) }
     fs.RemoveTree(dir, 1024, 16) else { return failed() }
     if result.code != 0 {
         print(parts[0] + " failed. Check client version, sign-in, model ID and response format.")

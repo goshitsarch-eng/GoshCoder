@@ -33,7 +33,7 @@ fn emitRecord(dir String, s state) i32 {
     for i in 1..s.seq + 1 {
         if !recordPart(dir, f"events/${i}") return 4
         for part in ["terms", "plan", "input", "output", "tokens", "breakdown", "receipt",
-            "verify", "final", "confirm", "report"] {
+            "verify", "final", "confirm", "report", "decision"] {
             if !recordPart(dir, f"${part}-${i}") return 4
         }
     }

@@ -50,6 +50,8 @@ fn retrySeal() String {
 }
 
 fn retryCurrent(s state) bool {
+    if s.opinionAt > 0 && resolveFirst() && opinion(s) == "" return false
+    if s.investigate && opinion(s) == "" return false
     if s.phase != "revision" || !projectMode() return true
     if s.retryEvidence != "" return s.retryEvidence == retrySeal()
     if s.retryReason == "opinion-recorded" return digest(read("mission/feedback")) == s.object
@@ -72,30 +74,38 @@ fn arbitrate(s state) bool {
     if s.phase != "disputed" || dispute(source) != s.object return false
     const refs = contextFor(s.base) else { return false }
     if !reserve(s, "arbitrating") return false
-    const prompt = activePlan(s) + refs + "\nBASE\n" + read("mission/original") +
+    const prompt = resolutionContext(s) + refs + "\nBASE\n" + read("mission/original") +
         "\nPROPOSAL\n" + source + "\nTEST\n" + excerpt(read("mission/test")) +
         "\nFINDINGS\n" + read("mission/review") + "\nOBJECTION OR FAILURE\n" +
         arbitrationIssue() + decisionInstructions()
     const result = dispatch("arbitrator", prompt, s.seq + 1)
     if result.code != 0 || text.Trim(result.body) == "" {
-        return recordNext("arbitrating", "revision", "-", "arbitrator-unavailable")
+        const pending = replay(false) else { return false }
+        return retryDecision(pending, result.code)
     }
-    if exists("policy/decisions") && !validDecision(result.body) {
+    if structuredDecision() && !validDecision(result.body) {
         return recordNext("arbitrating", "blocked", digest(result.body), "invalid-decision")
     }
     if dispute(read("mission/source")) != s.object return false
     const feedback = read("mission/feedback") + "\nSECOND OPINION\n" + result.body
-    if !write("mission/feedback", feedback) return false
-    recordNext("arbitrating", "revision", digest(feedback), "opinion-recorded")
+    if !write(f"mission/decision-${s.seq + 1}", feedback) return false
+    // Keep the disputed evidence intact while a decision is pending. A crash
+    // before publishing the event can safely re-enter the same dispute.
+    if !resolveFirst() && !write("mission/feedback", feedback) return false
+    const reason = if projectMode() && structuredDecision() && asksForEvidence(result.body) {
+        "research-requested"
+    } else { "opinion-recorded" }
+    recordNext("arbitrating", "revision", digest(feedback), reason)
 }
 
 fn decisionInstructions() String {
-    if !exists("policy/decisions") {
+    if !structuredDecision() {
         return "\nGive a correction, rationale and acceptance criteria."
     }
     "\nReturn a JSON object only. Set decision to confirm, alternative, modify or investigate. " +
         "Include nonempty strings for reasoning, action, acceptance and uncertainty. " +
-        "Give concrete corrective directions. Do not approve a candidate."
+        "Trace one example with exact intermediate values. Explain the boundary condition. " +
+        "Give a precise implementation in action. Limit each field to 40 words. No approval."
 }
 
 fn validDecision(raw String) bool {

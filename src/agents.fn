@@ -31,7 +31,7 @@ fn dispatchScoped(role String, input String, seq u64, focus String) outcome {
     } else if text.Trim(program) == "@native" {
         nativeCall(physicalRole(role), path)
     } else if len(route) > 0 && installedAdapter(route[0]) {
-        installedCall(role, input, program, seq)
+        installedCall(role, input, program, seq, focus)
     } else if text.StartsWith(text.Trim(program), "@") {
         modelCall(role, program, input, seq, focus)
     } else { isolatedShell(path, program, seq) }

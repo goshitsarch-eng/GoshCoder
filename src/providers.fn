@@ -116,7 +116,7 @@ fn modelCall(role String, config String, input String, seq u64, focus String) ou
     const model = if parts[0] == "@azure" { azureDeployment(role, parts[1], parts[2]) }
     else { text.Copy(parts[1]) }
     if model == "" return failed()
-    const raw = wireBody(wire, model, instruction(role), input)
+    const raw = wireBody(wire, model, assignmentGuide(role, focus), input)
     const body = if streaming { streamRequest(raw) } else { text.Copy(raw) }
     const request = if remote { remoteRequest(role, parts[0], body) } else {
         structuredRequest(role, parts[0], body, focus)

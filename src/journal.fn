@@ -17,6 +17,9 @@ struct state {
     confirmed bool = false
     carryPlan bool = false
     retryEvidence String = ""
+    investigate bool = false
+    opinionAt u64 = 0
+    opinionHash String = ""
     retryReason String = ""
     extra u64 = 0
     terms String = ""
@@ -79,7 +82,7 @@ fn allowed(before String, after String) bool {
             after == "approved" ||
             after == "revision" || after == "disputed"
         "disputed": after == "arbitrating"
-        "arbitrating": after == "revision"
+        "arbitrating": after == "revision" || after == "disputed"
         "approved": after == "saving"
         "saving": after == "checkpoint"
         "checkpoint": after == "merging"
@@ -239,6 +242,14 @@ fn progress(&s state, fields [String], hash String) bool {
 
 fn reviewTransition(&s state, fields [String]) bool {
     const next = text.Copy(fields[1])
+    if next == "amended" { s.opinionAt = 0 s.opinionHash = "" s.investigate = false }
+    if next == "revision" && (fields[6] == "opinion-recorded" ||
+        fields[6] == "research-requested") {
+        if s.phase != "arbitrating" return false
+        s.investigate = fields[6] == "research-requested"
+        s.opinionAt = s.seq
+        s.opinionHash = text.Copy(fields[4])
+    }
     if next == "verified" && s.phase == "testing" {
         s.interim = fields[6] == "assignment-passed"
     }

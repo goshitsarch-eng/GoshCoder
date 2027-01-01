@@ -235,11 +235,19 @@ fn gatePlan() String {
 // For compatible local servers, constrain generation as well as validating
 // every response. The controller enforces the same scope without this hint.
 fn structuredRequest(role String, adapter String, raw String, focus String) String {
-    if role != "coder" || adapter != "@openai-local" || !projectMode() return text.Copy(raw)
-    if !exists("policy/structured") return text.Copy(raw)
+    if adapter != "@openai-local" || !projectMode() return text.Copy(raw)
+    if role == "arbitrator" && structuredDecision() {
+        return constrainRequest(raw, "decision", decisionSchema())
+    }
+    if role != "coder" || focus == objectionScope return text.Copy(raw)
+    if !exists("policy/structured") && !resolveFirst() return text.Copy(raw)
+    constrainRequest(raw, "proposal", schemaFor(focus))
+}
+
+fn constrainRequest(raw String, name String, schema String) String {
     const prefix = text.Slice(raw, 0, text.ByteLen(raw) - 1) else { return "" }
     prefix + ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{" +
-        "\"name\":\"proposal\",\"strict\":true,\"schema\":" + schemaFor(focus) + "}}}"
+        "\"name\":" + quote(name) + ",\"strict\":true,\"schema\":" + schema + "}}}"
 }
 
 fn proposalSchema() String { schemaFor("") }
