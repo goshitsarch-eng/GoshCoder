@@ -21,7 +21,7 @@ fn validResolutionPolicy() bool {
 // Built-in model routes receive the five-field decision contract even when
 // the Lead arbitrates. Keep operator-defined program protocols opt-in.
 fn structuredDecision() bool {
-    if resolveFirst() || exists("policy/decisions") return true
+    if resolveFirst() || leadFallback() || exists("policy/decisions") return true
     if !projectMode() return false
     const route = split.Fields(roleSettings("arbitrator"))
     len(route) > 0 && (transportKnown(route[0]) || installedAdapter(route[0]))
@@ -47,7 +47,7 @@ fn assignmentGuide(role String, focus String) String {
             "<discrepancy> | Example: <worked input and both different results> | Risk: " +
             "<impact> | Alternative: <recommendation>."
     }
-    if role == "arbitrator" && structuredDecision() {
+    if decisionRequest(role, focus) {
         return "Resolve the conflict independently. Use the actual baseline and objective. " +
             "Check the boundary case by hand. Respond in concise JSON, one sentence per field."
     }
@@ -137,11 +137,11 @@ fn decisionSchema() String {
 
 fn retryDecision(s state, code i32) bool {
     if !structuredDecision() {
-        return recordNext("arbitrating", "revision", "-", "arbitrator-unavailable")
+        return recordNext(s.phase, "revision", "-", "arbitrator-unavailable")
     }
     if arbitrationExhausted(s) {
-        return recordNext("arbitrating", "blocked", s.object, "arbitration-limit")
+        return recordNext(s.phase, "blocked", s.object, "arbitration-limit")
     }
     if dispute(read("mission/source")) != s.object return false
-    retryRole("arbitrating", "disputed", code)
+    retryRole(s.phase, "disputed", code)
 }

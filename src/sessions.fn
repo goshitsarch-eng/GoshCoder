@@ -111,7 +111,7 @@ fn summaryFor(dir String, s state) i32 {
     for i in 1..s.seq + 1 {
         const row = split.Fields(read(f"${dir}/events/${i}"))
         if len(row) < 7 return 4
-        if row[1] != "arbitrating" && row[1] != "reviewing" continue
+        if !deciding(row[1]) && row[1] != "reviewing" continue
         if decisions != "" { decisions += "," }
         decisions += f"${i}"
     }

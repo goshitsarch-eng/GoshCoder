@@ -59,6 +59,10 @@ fn additionalGates(before String) String {
         }
         data = digest(data + "resolve-first")
     }
+    if leadFallback() {
+        if !validLeadFallback() return ""
+        data = digest(data + "lead-fallback")
+    }
     if exists("policy/decisions") { data = digest(data + "decisions") }
     for name in ["final", "confirm", "check-timeout"] {
         if !exists("policy/" + name) continue

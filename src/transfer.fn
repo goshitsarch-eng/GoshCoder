@@ -57,7 +57,7 @@ fn transferPolicy(dest String, goal String) bool {
     fs.CreateDirectory(dest) else { return false }
     for name in ["file", "files", "lead", "coder", "advisor", "arbitrator", "verify",
         "final", "confirm", "criteria", "check-timeout", "repository", "ref", "requests",
-        "deadline",
+        "deadline", "lead-fallback",
         "finance", "tokens", "models", "caps", "decisions", "local-timeout", "standby",
         "structured", "single-task", "context", "library", "attachments", "stream",
         "revisions", "arbitrations", "review-every", "profile", "resolve-first", "splice",

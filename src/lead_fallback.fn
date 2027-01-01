@@ -1,0 +1,72 @@
+package gosh.coder
+import std.fs
+import std.split
+import std.text
+
+// This focus is internal to a Lead call. The provider, model pin and all
+// financial controls remain those of the Lead. Reviewer settings never move.
+const decisionScope = "/lead-decision"
+
+fn leadFallback() bool { exists("policy/lead-fallback") }
+
+fn validLeadFallback() bool {
+    if !projectMode() || !exists("policy/arbitrator") return false
+    const route = split.Fields(roleSettings("arbitrator"))
+    if len(route) == 0 || installedAdapter(route[0]) return false
+    const kind = fs.Kind("policy/lead-fallback") else { return false }
+    match kind { File: {} _: { return false } }
+    const raw = fs.ReadTextSync("policy/lead-fallback", 32) else { return false }
+    raw == ""
+}
+
+fn decisionPhase(s state) String {
+    if s.leadDecision return "lead-deciding"
+    "arbitrating"
+}
+
+fn deciding(phase String) bool {
+    phase == "arbitrating" || phase == "lead-deciding"
+}
+
+fn decisionRequest(role String, focus String) bool {
+    (role == "arbitrator" || role == "lead" && focus == decisionScope) && structuredDecision()
+}
+
+fn rememberDecisionRoute(&s state, fields [String]) bool {
+    const next = text.Copy(fields[1])
+    if deciding(next) && next != decisionPhase(s) return false
+    if fields[6] == "lead-fallback" {
+        if s.phase != "arbitrating" || next != "disputed" || fields[4] != s.object return false
+        s.leadDecision = true
+        s.unavailable = 0
+    }
+    if next == "amended" || next == "milestone" || next == "generated" ||
+        next == "revision" && fields[6] == "opinion-recorded" { s.leadDecision = false }
+    true
+}
+
+// HTTP adapters already classify temporary failures for replica routing.
+// An operator program explicitly signals a temporary failure with EX_TEMPFAIL.
+fn temporaryDecisionFailure(code i32) bool {
+    const route = split.Fields(roleSettings("arbitrator"))
+    if len(route) == 0 return false
+    if transportKnown(route[0]) return transient(code)
+    code == 75
+}
+
+// An actual outage can select the preauthorized fallback. Never do this
+// for a rejected decision, an interrupted call or a depleted allocation.
+fn decisionOutage(s state, code i32) bool {
+    if s.phase != "arbitrating" || !leadFallback() || !temporaryDecisionFailure(code) ||
+        arbitrationExhausted(s) {
+        return retryDecision(s, code)
+    }
+    if dispute(read("mission/source")) != s.object return false
+    print("Arbitrator unavailable. The authorized Lead can decide under its own limits.")
+    recordNext("arbitrating", "disputed", s.object, "lead-fallback")
+}
+
+fn fallbackPlan() String {
+    if !leadFallback() return ""
+    "\nArbitrator outage: the Lead may decide. Both calls consume reservations and dispute limits."
+}

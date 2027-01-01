@@ -260,7 +260,10 @@ fn nextAction(s state) String {
         "testing": "Controller is verifying the proposed changes."
         "reviewing": "Advisor is checking the evidence."
         "arbitrating": "Technical decision requested from " + identity("arbitrator")
-        "disputed": "Technical disagreement. Use /run for a decision."
+        "lead-deciding": "Lead deciding after an Arbitrator outage."
+        "disputed": if s.leadDecision {
+            "Arbitrator unavailable. Use /run for an authorized Lead decision."
+        } else { "Technical disagreement. Use /run for a decision." }
         "milestone": "Assignment verified. Use /run for the next assignment."
         "saving": "Controller is recording a local checkpoint."
         "merging": "Controller is integrating locally."

@@ -11,7 +11,7 @@ fn step(s state) bool {
         "verified" | "review-pending": review(s)
         "confirming": confirmProject(s)
         "disputed": arbitrate(s)
-        "arbitrating": retryDecision(s, -1)
+        "arbitrating" | "lead-deciding": retryDecision(s, -1)
         "approved": checkpoint(s)
         "reviewing": if projectMode() { retryRole("reviewing", "review-pending", -1) }
         else { record(s, "revision", "-", "interrupted") }

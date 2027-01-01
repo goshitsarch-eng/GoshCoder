@@ -26,7 +26,12 @@ fn openDecisions(&ui screen) void {
 fn decisionRole(dir String, n u64) String {
     const row = split.Fields(read(f"${dir}/events/${n}"))
     if len(row) < 7 return ""
-    match row[1] { "reviewing": "Reviewer" "arbitrating": "Arbitrator" _: "" }
+    match row[1] {
+        "reviewing": "Reviewer"
+        "arbitrating": "Arbitrator"
+        "lead-deciding": "Lead fallback"
+        _: ""
+    }
 }
 
 fn findDecision(dir String, start u64, last u64, older bool) u64 {
@@ -155,6 +160,7 @@ fn liveRole(s state) String {
     if s.id == "" return ""
     const activity = match s.phase {
         "planning": "Lead planning"
+        "lead-deciding": "Lead resolving unavailable arbitration"
         "coding": if awaitingObjection(s) { "Coder assessing conflict" }
         else { "Coder implementing" }
         "assisting": "Coder and specialist implementing"

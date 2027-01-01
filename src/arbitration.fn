@@ -79,24 +79,27 @@ fn arbitrate(s state) bool {
     const source = read("mission/source")
     if s.phase != "disputed" || dispute(source) != s.object return false
     const refs = contextFor(s.base) else { return false }
-    if !reserve(s, "arbitrating") return false
+    const phase = decisionPhase(s)
+    if s.leadDecision && !leadFallback() return false
+    if !reserve(s, phase) return false
     const prompt = resolutionContext(s) + refs + "\nBASE\n" + read("mission/original") +
         "\nPROPOSAL\n" + source + "\nTEST\n" + reviewEvidence(s) +
         "\nFINDINGS\n" + read("mission/review") + "\nOBJECTION OR FAILURE\n" +
         arbitrationIssue() + decisionInstructions()
-    const result = dispatch("arbitrator", prompt, s.seq + 1)
+    const focus = if s.leadDecision { decisionScope } else { "" }
+    const result = dispatchScoped(roleOf(phase), prompt, s.seq + 1, focus)
     if result.code != 0 || text.Trim(result.body) == "" {
         const pending = replay(false) else { return false }
-        return retryDecision(pending, result.code)
+        return decisionOutage(pending, result.code)
     }
     if structuredDecision() && !validDecision(result.body) {
-        return recordNext("arbitrating", "blocked", digest(result.body), "invalid-decision")
+        return recordNext(phase, "blocked", digest(result.body), "invalid-decision")
     }
     const research = projectMode() && structuredDecision() && asksForEvidence(result.body)
     // A request for more evidence may lead to one follow-up decision. It
     // cannot start an open-ended chain of model-only investigations.
     if research && s.investigate {
-        return recordNext("arbitrating", "blocked", digest(result.body), "repeated-investigation")
+        return recordNext(phase, "blocked", digest(result.body), "repeated-investigation")
     }
     if !retryCurrent(s) || dispute(read("mission/source")) != s.object return false
     const feedback = read("mission/feedback") + "\nSECOND OPINION\n" + result.body
@@ -105,7 +108,7 @@ fn arbitrate(s state) bool {
     // before publishing the event can safely re-enter the same dispute.
     if !projectMode() && !write("mission/feedback", feedback) return false
     const reason = if research { "research-requested" } else { "opinion-recorded" }
-    recordNext("arbitrating", "revision", digest(feedback), reason)
+    recordNext(phase, "revision", digest(feedback), reason)
 }
 
 fn decisionInstructions() String {

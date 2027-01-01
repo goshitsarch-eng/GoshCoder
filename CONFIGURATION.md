@@ -70,6 +70,7 @@ Read the generated files in `policy/` before setup. They specify the objective, 
 | `deadline` | Elapsed seconds allowed at controller boundaries. A running child can finish after the deadline. |
 | `lead`, `coder` | Required role routes. |
 | `advisor`, `arbitrator` | Optional additional routes. Absent files reuse the Lead. |
+| `lead-fallback` | Empty file authorizing a Lead decision if the separately configured Arbitrator reports a temporary outage. |
 | `requests`, `caps`, `tokens`, `finance`, `models` | Request limits, transport controls, financial reservations and model pins. |
 
 Add read-only dependencies before setup, for example `goshcoder discover attach check.py`. Only include content the models may receive. A verifier can read the entire committed snapshot. Its output also goes to models.
@@ -125,6 +126,12 @@ When the combined report exceeds 32 KiB, the controller shares that prompt space
 A bare rejection such as `REVISE` triggers one clarification request to the same reviewer if corrections are enabled. It consumes another request and the usual budget reservation. The controller rechecks the evidence first. A second vague rejection blocks the mission. If the Coder resubmits an unchanged rejected tree, the controller retests it and asks the reviewer to trace the proposed behavior. A repeated finding against that tree can go to arbitration even if the wording changes. The arbitrator can direct a correction. Approval still requires a fresh review. A further rejection of the same disputed tree stops the loop.
 
 Built-in project model routes require a JSON object with exactly five nonempty string fields for every arbitration, including when the Lead serves as arbitrator. Set `policy/decisions` to require the same from a custom script or native program. The field `decision` takes `confirm`, `alternative`, `modify` or `investigate`. The other fields are `reasoning`, `action`, `acceptance` and `uncertainty`. An investigation allows one follow-up decision on new evidence. Another investigation request blocks the dispute. A technical opinion can direct a correction. It cannot approve a merge.
+
+### Optional fallback for a separate Arbitrator
+
+Before setup, create an empty `policy/lead-fallback` file to allow the Lead to resolve a dispute after a transient Arbitrator connection error, rate limit or service outage. This option supports an HTTP Arbitrator or a custom program that signals a temporary failure with exit code 75. Installed clients lack a distinct temporary-failure signal. Both the primary and fallback must produce structured decisions. The authorization plan lists the fallback.
+
+The failed attempt stays charged. The Lead receives the same dispute evidence in a fresh request under its own model, provider and spending limits. Both calls count against the mission dispute limit. The journal records `lead-fallback` and `lead-deciding`. The configured reviewer still conducts the review. A malformed opinion, denied access or exhausted budget cannot trigger this switch.
 
 ## Export the result
 

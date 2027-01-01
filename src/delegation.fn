@@ -45,7 +45,7 @@ fn projectPlan(s state) bool {
         "\nLocal snapshot " + s.base + ". No publication.\nVERIFY\n" + gatePlan() +
         f"\nBaseline exit ${baseline.code}. Every assignment must pass." +
         f"\nRequest limit ${limit()}. Seconds " + read("policy/deadline") +
-        financePlan() + limitPlan() + cadencePlan() + resolutionPlan()
+        financePlan() + limitPlan() + cadencePlan() + resolutionPlan() + fallbackPlan()
     if !write("mission/" + planName(s), planText) return false
     const kind = if autoCarry(s) { "authorize-transfer" } else { "awaiting-authorization" }
     recordNext("planning", "planned", digest(planText), kind + " " + digest(baseline.body))

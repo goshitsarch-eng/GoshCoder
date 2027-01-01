@@ -46,7 +46,7 @@ fn nextDispatch(s state) String {
         "authorized": if s.carryPlan { "" } else { "coding" }
         "revision" | "milestone": "coding"
         "verified" | "review-pending": "reviewing"
-        "disputed": "arbitrating"
+        "disputed": decisionPhase(s)
         _: ""
     }
 }

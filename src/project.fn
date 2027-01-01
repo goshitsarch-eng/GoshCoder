@@ -255,7 +255,7 @@ fn gatePlan() String {
 // every response. The controller enforces the same scope without this hint.
 fn structuredRequest(role String, adapter String, raw String, focus String) String {
     if adapter != "@openai-local" || !projectMode() return text.Copy(raw)
-    if role == "arbitrator" && structuredDecision() {
+    if decisionRequest(role, focus) {
         return constrainRequest(raw, "decision", decisionSchema())
     }
     if role != "coder" || focus == objectionScope return text.Copy(raw)

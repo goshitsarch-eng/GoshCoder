@@ -4,6 +4,7 @@ import json
 import platform
 import unittest
 import projects
+import autonomy
 
 ANSWER = dict(decision='alternative', reasoning='The contract requires addition',
               action='Combine both integer inputs', acceptance='Four and three make seven',
@@ -192,6 +193,80 @@ else echo '{OBJECT}'; fi""")
         self.assertEqual(self.snapshot()['requests'],6)
         self.assertEqual(self.cli('history').count(' opinion-recorded'),1)
 
+    def fallback(self, arbitrator='exit 75', *, lead_budget=100):
+        self.prepare()
+        (self.policy/'lead-fallback').touch()
+        (self.policy/'arbitrator').write_text(arbitrator)
+        (self.policy/'advisor').write_text("""grep -q 'Actual Git diff' "$1" && echo APPROVE""")
+        (self.policy/'finance').write_text(
+            f'mission 500\nlead 50 {lead_budget}\ncoder 10 100\nadvisor 20 100\narbitrator 30 100\n')
+
+    def test_optional_outage_keeps_separate_reviewer(self):
+        self.fallback()
+        self.start()
+        self.assertIn('Arbitrator outage', self.cli('plan'))
+        self.cli('run')
+        state = self.snapshot()
+        self.assertEqual(state['phase'], 'merged')
+        self.assertEqual((state['requests'], state['reservedMicrousd']), (6, 170))
+        self.assertIn('lead-fallback', self.cli('history'))
+        self.assertIn('lead-deciding', self.cli('history'))
+        self.assertEqual(self.cli('history').count(' reviewing '), 1)
+        self.assertEqual((self.journal/'input-7').read_text(), (self.journal/'input-9').read_text())
+        self.assertIn(ANSWER['action'], (self.journal/'input-11').read_text())
+        self.assertNotIn(ANSWER['action'], (self.journal/'input-15').read_text())
+
+    def test_optional_outage_does_not_bypass_lead_budget(self):
+        self.fallback(lead_budget=50)
+        self.start()
+        self.cli('run', code=1)
+        state = self.snapshot()
+        self.assertEqual((state['phase'], state['nextRequestRole']), ('disputed', 'lead'))
+        self.assertEqual((state['requests'], state['reservedMicrousd']), (3, 90))
+        self.assertNotIn('lead-deciding', self.cli('history'))
+        (self.policy/'lead-fallback').unlink()
+        self.cli('run', code=6)
+        self.assertEqual(self.snapshot()['requests'], 3)
+
+    def test_optional_outage_respects_dispute_limit(self):
+        self.fallback()
+        (self.policy/'arbitrations').write_text('1')
+        self.start()
+        self.cli('run', code=5)
+        self.assertEqual(self.snapshot()['detail'], 'arbitration-limit')
+        self.assertEqual(self.snapshot()['requests'], 3)
+        self.assertNotIn('lead-deciding', self.cli('history'))
+
+    def test_unclassified_error_is_not_an_outage(self):
+        self.fallback(arbitrator='exit 1')
+        (self.policy/'arbitrations').write_text('2')
+        self.start()
+        self.cli('run', code=5)
+        self.assertEqual(self.snapshot()['detail'], 'arbitration-limit')
+        self.assertEqual(self.snapshot()['requests'], 4)
+        self.assertEqual(self.cli('history').count(' arbitrating '), 2)
+        self.assertNotIn('lead-deciding', self.cli('history'))
+
+    def test_temporary_outage_requires_operator_opt_in(self):
+        self.fallback()
+        (self.policy/'lead-fallback').unlink()
+        (self.policy/'arbitrations').write_text('2')
+        self.start()
+        self.cli('run', code=5)
+        self.assertNotIn('Arbitrator outage', self.cli('plan'))
+        self.assertEqual(self.snapshot()['detail'], 'arbitration-limit')
+        self.assertEqual(self.snapshot()['requests'], 4)
+        self.assertEqual(self.cli('history').count(' arbitrating '), 2)
+        self.assertNotIn('lead-deciding', self.cli('history'))
+
+    def test_invalid_opinion_is_not_an_outage(self):
+        self.fallback(arbitrator='echo APPROVE')
+        self.start()
+        self.cli('run', code=5)
+        self.assertEqual(self.snapshot()['detail'], 'invalid-decision')
+        self.assertEqual(self.snapshot()['requests'], 3)
+        self.assertNotIn('lead-deciding', self.cli('history'))
+
     def ordinary_decision(self):
         self.prepare()
         (self.policy/'resolve-first').unlink()
@@ -260,6 +335,60 @@ else {projects.emit(self.files)}; fi"""
         self.cli('extend-requests','3','--at',chain,code=6)
         self.assertEqual(self.snapshot()['limit'],23)
 
+
+@unittest.skipUnless(platform.system() == 'Linux', 'Linux project verifier')
+class OptionalArbitrator(unittest.TestCase):
+    setUp = autonomy.Autonomy.setUp
+    init = projects.Project.init
+    git = projects.Project.git
+    commit = projects.Project.commit
+    cli = projects.Project.cli
+    snapshot = projects.Project.snapshot
+    start = projects.Project.start
+
+    def test_opted_in_model_outage_routes_decision_to_lead(self):
+        port = (self.policy/'lead').read_text().split()[-1]
+        (self.policy/'arbitrator').write_text(f'@openai-local unavailable {port}')
+        with (self.policy/'models').open('a') as models:
+            models.write('arbitrator @openai-local unavailable\n')
+        with (self.policy/'finance').open('a') as finance:
+            finance.write('arbitrator 20 40\n')
+        (self.policy/'lead-fallback').touch()
+        (self.policy/'requests').write_text('3')
+
+        def respond(key, prompt):
+            self.calls.append(key)
+            if key == 'unavailable':
+                return None
+            if key == 'director':
+                if 'OBJECTION OR FAILURE' in prompt:
+                    return json.dumps(dict(decision='modify', reasoning='Amounts are integers.',
+                                           action='Keep whole cents.', acceptance='Test zero.',
+                                           uncertainty='No rounding rule.'))
+                if 'Actual Git diff' in prompt:
+                    return 'APPROVE'
+                return 'TASK Handle addition and document the rule.'
+            if 'SECOND OPINION' not in prompt:
+                return 'OBJECT Confirm the handling of rounded totals.'
+            self.assertIn('Keep whole cents.', prompt)
+            proposal = {**self.files, 'stage.txt':str(autonomy.COUNT)}
+            del proposal['obsolete']
+            return json.dumps(proposal)
+
+        self.respond = respond
+        self.start()
+        self.cli('run', code=1)
+        state = self.snapshot()
+        self.assertEqual(state['nextRequestRole'], 'lead')
+        self.assertEqual(state['blocker'], 'requests-exhausted')
+        self.assertEqual(state['reservedMicrousd'], 80)
+        self.cli('extend-requests', '3')
+        self.cli('resume')
+        self.assertEqual(self.errors, [])
+        self.assertEqual(self.calls, ['director', 'implementer', 'unavailable',
+                                     'director', 'implementer', 'director'])
+        self.assertEqual(self.snapshot()['phase'], 'merged')
+        self.assertEqual(self.snapshot()['reservedMicrousd'], 190)
 
 if __name__ == '__main__':
     unittest.main()

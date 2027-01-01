@@ -20,6 +20,7 @@ struct state {
     confirmed bool = false
     carryPlan bool = false
     retryEvidence String = ""
+    leadDecision bool = false
     investigate bool = false
     opinionAt u64 = 0
     opinionHash String = ""
@@ -67,7 +68,7 @@ fn allowed(before String, after String) bool {
     }
     if after == "blocked" {
         return before == "planning" || before == "coding" || before == "reviewing" ||
-            before == "testing" || before == "confirming" || before == "arbitrating"
+            before == "testing" || before == "confirming" || deciding(before)
     }
     match before {
         "empty": after == "setup"
@@ -87,8 +88,8 @@ fn allowed(before String, after String) bool {
         "reviewing": after == "milestone" || after == "confirming" || after == "review-pending" ||
             after == "approved" ||
             after == "revision" || after == "disputed"
-        "disputed": after == "arbitrating"
-        "arbitrating": after == "revision" || after == "disputed"
+        "disputed": deciding(after)
+        "arbitrating" | "lead-deciding": after == "revision" || after == "disputed"
         "approved": after == "saving"
         "saving": after == "checkpoint"
         "checkpoint": after == "merging"
@@ -99,7 +100,7 @@ fn allowed(before String, after String) bool {
 
 fn reserves(phase String) bool {
     phase == "planning" || phase == "coding" ||
-        phase == "assisting" || phase == "reviewing" || phase == "arbitrating"
+        phase == "assisting" || phase == "reviewing" || deciding(phase)
 }
 
 fn exists(path String) bool {
@@ -197,7 +198,7 @@ fn foldEntry(&s state, dir String, entry String, history bool) bool {
     s.policy = text.Copy(fields[3])
     s.object = text.Copy(fields[4])
     s.chain = text.Copy(pair[1])
-    if fields[1] == "arbitrating" { s.arbitrations += 1 }
+    if deciding(fields[1]) { s.arbitrations += 1 }
     if reserves(s.phase) { s.attempts += 1 }
     true
 }
@@ -248,11 +249,12 @@ fn progress(&s state, fields [String], hash String) bool {
 
 fn reviewTransition(&s state, fields [String]) bool {
     const next = text.Copy(fields[1])
+    if !rememberDecisionRoute(&s, fields) return false
     if !rememberFindings(&s, fields) || !rememberRecovery(&s, fields) return false
     if next == "amended" { s.opinionAt = 0 s.opinionHash = "" s.investigate = false }
     if next == "revision" && (fields[6] == "opinion-recorded" ||
         fields[6] == "research-requested") {
-        if s.phase != "arbitrating" return false
+        if !deciding(s.phase) return false
         s.investigate = fields[6] == "research-requested"
         s.opinionAt = s.seq
         s.opinionHash = text.Copy(fields[4])
