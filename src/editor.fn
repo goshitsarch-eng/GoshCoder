@@ -6,8 +6,8 @@ import std.unicode
 
 const promptMax u64 = 32768
 
-// History stays in this terminal session. Esc holds an unfinished prompt
-// separately from policy. Only an explicit save persists the objective.
+// Keep drafts separate from previously accepted entries. No raw keystrokes
+// or canceled drafts are ever written to disk.
 struct prompts {
     history array.Array<String>
     position usize
@@ -39,29 +39,30 @@ fn startPrompt(&ui screen) void {
     else { text.Trim(ui.form.objective) }
     ui.prompts.position = ui.prompts.history.Len()
     ui.prompts.cursor = text.ByteLen(ui.input)
-    if ui.prompts.cursor > promptMax { ui.lossy = true }
+    if ui.prompts.cursor > promptMax || !validPrompt(ui.input) {
+        ui.lossy = true
+    } else if !ui.prompts.held && ui.prompts.history.Len() == 0 {
+        const value = text.Copy(ui.input)
+        rememberPrompt(&ui.prompts, value)
+    }
 }
 
 fn storePrompt(&ui screen) void {
-    if ui.prompts.history.Len() == 16 { discard ui.prompts.history.Remove(0) }
-    ui.prompts.history.Push(text.Copy(ui.form.objective))
+    const value = text.Copy(ui.form.objective)
+    rememberPrompt(&ui.prompts, value)
     ui.prompts.held = false
     ui.prompts.scratch = ""
 }
 
 fn recallPrompt(&ui screen, older bool) void {
-    const count = ui.prompts.history.Len()
-    if older {
-        if ui.prompts.position == 0 return
-        if ui.prompts.position == count { ui.prompts.scratch = text.Copy(ui.input) }
-        ui.prompts.position -= 1
+    const current = text.Copy(ui.input)
+    if ui.mode == "amend" {
+        ui.input = historyItem(&ui.amendments, current, older)
+        ui.notice = historyPosition(ui.amendments)
     } else {
-        if ui.prompts.position == count return
-        ui.prompts.position += 1
+        ui.input = historyItem(&ui.prompts, current, older)
+        ui.notice = historyPosition(ui.prompts)
     }
-    const n = ui.prompts.position
-    ui.input = if n == count { text.Copy(ui.prompts.scratch) }
-    else { text.Copy(ui.prompts.history[n]) }
     ui.prompts.cursor = text.ByteLen(ui.input)
 }
 
@@ -142,8 +143,7 @@ fn promptPanel(ui screen, c String, width u64) String {
     const hint = if ui.lossy { "Cannot apply. Ctrl+U to reset." }
     else if ui.mode == "amend" { "Enter review   Ctrl+J newline   Esc keep draft" }
     else { "Enter apply   Ctrl+J newline   Esc keep draft" }
-    const keys = if ui.mode == "amend" { "  Ctrl+A/E start/end   Ctrl+U clear" }
-    else { "  Ctrl+P/N history   Ctrl+U clear" }
+    const keys = "  Ctrl+P/N history   Ctrl+U clear   Ctrl+A/E start/end"
     frame + pos(c, ui.height - 2) + paint(c, panelBg) + paint(c, aqua) +
         cell("  " + hint, width) + pos(c, ui.height - 1) + paint(c, baseBg) + paint(c, faint) +
         cell(keys, width) +

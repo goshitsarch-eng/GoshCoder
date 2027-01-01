@@ -43,6 +43,7 @@ fn escapeKey(data String, i u64) u64 {
 }
 
 fn pasteText(&ui screen, content String) void {
+    if ui.mode == "archives" && ui.archive.filtering { appendQuery(&ui, content) return }
     if ui.mode == "edit" && !objectiveEditor(ui) && !ui.lossy {
         if text.ByteLen(content) + text.ByteLen(ui.input) > 512 ||
             safe(content, 512) != content || text.ByteLen(content) != fit(content, 512).used {
@@ -58,15 +59,10 @@ fn pasteText(&ui screen, content String) void {
         return
     }
     const normalized = text.Replace(text.Replace(content, "\r\n", "\n"), "\r", "\n")
-    var i u64 = 0
-    while i < text.ByteLen(normalized) {
-        const ch = unicode.At(normalized, i)
-        if !ch.Valid || ch.Code != 10 && visibleCode(ch.Code) != ch.Code {
-            ui.lossy = true
-            ui.notice = "Control in paste. Ctrl+U to reset."
-            return
-        }
-        i += ch.Width
+    if !validPrompt(normalized) {
+        ui.lossy = true
+        ui.notice = "Control in paste. Ctrl+U to reset."
+        return
     }
     insertPrompt(&ui, normalized, false)
 }

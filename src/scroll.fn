@@ -1,6 +1,4 @@
 package gosh.coder
-import std.split
-import std.text
 
 // Offsets are viewport positions, not commands to snap to the latest event.
 fn scrollKey(&ui screen, key u64) bool {
@@ -44,19 +42,4 @@ fn browseHistory(&ui screen, older bool) void {
     }
     ui.eventNo = 0
     ui.notice = "Following latest exchange"
-}
-
-fn assignmentProgress(s state) String {
-    const tasks = split.Lines(activePlan(s))
-    var total u64 = 0
-    for line in tasks {
-        if !text.StartsWith(line, "TASK ") break
-        total += 1
-    }
-    if total == 0 return ""
-    if s.phase == "merged" return f"   /   ${total} of ${total} complete"
-    if s.completedTasks >= total return ""
-    const number = s.completedTasks + 1
-    const currentTask = text.Copy(tasks[usize.From(s.completedTasks)])
-    f"   /   ${number} of ${total}\n${currentTask}\n\nOBJECTIVE"
 }

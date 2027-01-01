@@ -1,0 +1,61 @@
+package gosh.coder
+import std.split
+import std.text
+
+// Rebuild only on Enter or explicit refresh. Search the frozen IDs and
+// complete objectives without caching full records or scanning transcripts.
+fn filterArchives(&ui screen) void {
+    const needle = text.Lower(ui.archive.query)
+    ui.archive.ids = ""
+    ui.archive.rows = ""
+    ui.archive.count = 0
+    ui.archive.cursor = 0
+    ui.offset = 0
+    for id in split.Lines(ui.archive.index) {
+        if id == "" continue
+        const row = archiveRow(id, needle)
+        if row == "" continue
+        ui.archive.ids += id + "\n"
+        ui.archive.rows += row + "\n"
+        ui.archive.count += 1
+    }
+}
+
+fn appendQuery(&ui screen, value String) void {
+    if text.ByteLen(ui.input) + text.ByteLen(value) > 128 ||
+        text.Contains(value, "\n") || !validPrompt(value) {
+        ui.notice = "Use a single line of up to 128 bytes."
+        return
+    }
+    ui.input += value
+}
+
+fn archiveSearchKey(&ui screen, key u64) void {
+    if key == 27 || key == 13 || key == 10 {
+        if key != 27 {
+            ui.archive.query = text.Trim(ui.input)
+            filterArchives(&ui)
+        }
+        ui.archive.filtering = false
+        ui.input = ""
+        ui.lossy = false
+        return
+    }
+    if key == 21 { ui.input = "" return }
+    if key == 127 || key == 8 {
+        const n = priorRune(ui.input, text.ByteLen(ui.input))
+        const prefix = text.Slice(ui.input, 0, n) else { return }
+        ui.input = text.Copy(prefix)
+        return
+    }
+    if key <= 1114111 && visibleCode(key) == key { appendQuery(&ui, keyText(key)) }
+}
+
+fn queryFooter(ui screen, c String, width u64) String {
+    const lines = split.Lines(wrapLines(ui.input + "▏", width - 4, false))
+    const last = text.Copy(lines[len(lines) - 1])
+    const hint = if ui.notice != "" { "  " + ui.notice }
+    else { "  Enter apply   Ctrl+U clear   Esc cancel" }
+    pos(c, ui.height - 1) + paint(c, panelBg) + paint(c, aqua) + cell("  / " + last, width) +
+        pos(c, ui.height) + paint(c, baseBg) + paint(c, faint) + cell(hint, width)
+}

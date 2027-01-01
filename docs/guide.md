@@ -42,7 +42,18 @@ Press `/` to search commands. Select one with the arrow keys and Enter. Read any
 
 Set `NO_COLOR=1` to suppress colors. Use a terminal of at least 42 columns by 12 rows. Some combined characters and emoji can occupy different cells in different terminals. Use CLI panels for copyable text.
 
-The objective editor accepts multiline UTF-8 prompts up to 32 KiB. Ctrl+J inserts a newline, Ctrl+P and Ctrl+N browse up to 16 prompts in this session, Escape retains a draft and Enter applies the field. Other fields take a single ASCII line up to 512 bytes. Ctrl+U clears the current field.
+Overview and Plan show assignment progress and any reason work is on hold. The remaining count includes the current assignment. A verified assignment remains provisional until integration. After an amendment, Plan labels the earlier plan separately until the Lead publishes its replacement.
+
+The objective editor accepts multiline UTF-8 prompts up to 32 KiB. Ctrl+J inserts a newline, Esc retains a draft and Enter applies the field. Other fields take a single ASCII line up to 512 bytes. Ctrl+U clears the current field.
+
+### Recall a prompt
+
+Use Up or Ctrl+P for older entries and Down or Ctrl+N for newer ones. Move past the newest entry to return to the draft you were typing. Both editors keep up to 16 entries and combine consecutive duplicates.
+
+- The wizard starts with the saved objective, if present, and adds objectives you apply during this session.
+- The amendment editor recalls only recorded changes for the active mission, including those made before restarting the dashboard. Recalling a note leaves the journal unchanged. Confirming it again appends a new amendment.
+
+Unsaved drafts disappear when you close the dashboard. GoshCoder reads saved history from the workspace policy and journal without creating a separate history file.
 
 Use a second dashboard to monitor an active controller. After integration, `/export` creates a new local branch in the source repository without switching the checkout. Confirm the named branch and commit. Use `/archive` only after exporting wanted changes.
 
@@ -93,7 +104,9 @@ Use `cancel` for a permanent stop. If no controller is active, use `run` to reco
 
 ## Browse archived missions
 
-In the private workspace dashboard press **a**. Use Up or Down to select a saved mission, then Enter to inspect it. The list stays fixed until you press **r** to refresh. Press Esc to return.
+In the private workspace dashboard press **a**. Use Up or Down to select a saved mission, then Enter to inspect it. The list of mission IDs stays fixed until you press **r** to refresh. Press Esc to return.
+
+Press **/** in the archive list to search by ID, state, saved objective or amendment. The search includes text beyond the preview. Type or paste a single line up to 128 bytes and press Enter to apply it. Esc cancels an edit. To show all records again, press **/**, Ctrl+U and Enter. Refresh keeps the current filter.
 
 | Key | Archived evidence |
 | --- | --- |

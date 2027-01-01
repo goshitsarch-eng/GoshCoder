@@ -39,12 +39,15 @@ fn brand(c String) String {
 }
 
 fn shade(line String) String {
-    if line == "GET STARTED" || line == "WORKSPACE" return faint
-    if line == "REPLAN REQUIRED" return amber
-    if line == "NEW INSTRUCTION" || line == "CURRENT OBJECTIVE" return aqua
-    if line == "AFTER CONFIRMATION" || line == "WRITABLE FILES" return faint
-    if text.StartsWith(line, "ASSIGNMENT") return faint
-    if line == "RECENT ACTIVITY" || line == "NEXT STEP" return faint
+    match line {
+        "GET STARTED" | "WORKSPACE" | "AFTER CONFIRMATION" | "WRITABLE FILES" |
+            "ASSIGNMENT" | "RECENT ACTIVITY" | "NEXT STEP": { return faint }
+        "NEW INSTRUCTION" | "CURRENT OBJECTIVE": { return aqua }
+        "REPLAN REQUIRED": { return amber }
+        _: {}
+    }
+    if text.StartsWith(line, "Hold   ") return amber
+    if text.StartsWith(line, "Assignment ") return aqua
     if text.StartsWith(line, "#") || text.StartsWith(line, "```") return aqua
     if text.Contains(line, "verification-exit-") return bad
     if text.StartsWith(line, "+") || text.Contains(line, "   approved ") return good
@@ -198,10 +201,7 @@ fn panelText(ui screen, s state) String {
             "Journal unavailable. No active mission."
     }
     if ui.page == 0 return overviewText(s)
-    if ui.page == 1 && needsReplan(s) {
-        return "REPLAN REQUIRED\n" + nextAction(s) +
-            "\n\nCURRENT OBJECTIVE\n" + goalText(s) + "\n\nPREVIOUS PLAN\n" + activePlan(s)
-    }
+    if ui.page == 1 return planPanel(s)
     if ui.page == 5 return eventRows(s, 1)
     if ui.page == 7 && ui.eventNo > 0 && ui.eventNo <= s.seq return transcriptBody(ui.eventNo)
     section(s, pageName(ui.page))
@@ -330,10 +330,23 @@ fn eventRows(s state, first u64) String {
     result
 }
 
+fn planPanel(s state) String {
+    const status = assignmentText(s)
+    const progress = if status == "" { "" } else { status + "\n\n" }
+    if needsReplan(s) {
+        return progress + "REPLAN REQUIRED\n" + nextAction(s) +
+            "\n\nCURRENT OBJECTIVE\n" + goalText(s) + "\n\nPREVIOUS PLAN\n" + activePlan(s)
+    }
+    if !s.hasPlan return progress + "No current plan.\n" + nextAction(s)
+    progress + activePlan(s)
+}
+
 fn overviewText(s state) String {
     const first u64 = if s.seq > 5 { s.seq - 4 } else { 1 }
-    const heading = if needsReplan(s) { "REPLAN REQUIRED\n\nCURRENT OBJECTIVE" }
-    else if projectMode() { "ASSIGNMENT" + assignmentProgress(s) } else { "ASSIGNMENT" }
+    const status = assignmentText(s)
+    const title = if needsReplan(s) { "REPLAN REQUIRED\n\nCURRENT OBJECTIVE" }
+    else if status == "" { "ASSIGNMENT" } else { "CURRENT OBJECTIVE" }
+    const heading = if status == "" { text.Copy(title) } else { status + "\n\n" + title }
     heading + "\n" + text.Trim(goalText(s)) + "\n\n" +
         fieldLabel("Scope", assignmentScope()) + "\n" +
         fieldLabel("Base commit", safe(s.base, 12)) + "\n" +

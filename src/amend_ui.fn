@@ -14,7 +14,7 @@ const amendMenu u64 = 21
 const amendmentMax u64 = 16384
 
 fn needsReplan(s state) bool {
-    s.lastAmendment != 0 && s.planFile != planName(s)
+    s.lastAmendment != 0 && !s.hasPlan
 }
 
 fn amendmentIssue(s state) String {
@@ -40,6 +40,11 @@ fn openAmendment(&ui screen) void {
     if ui.amendment.id != s.id {
         ui.amendment = amendmentDraft { id = text.Copy(s.id) }
     }
+    const history = amendmentPrompts(s) else {
+        ui.notice = "Amendment history changed. Reopen /amend."
+        return
+    }
+    ui.amendments = history
     ui.token = text.Copy(s.chain)
     ui.menu = amendMenu
     ui.input = text.Copy(ui.amendment.note)
@@ -63,8 +68,6 @@ fn amendEditorKey(&ui screen, key u64) void {
     if key == 27 { holdAmendment(&ui) return }
     if key == 21 { ui.lossy = false }
     if ui.lossy { ui.notice = "Ctrl+U to reset or Esc to exit." return }
-    // Wizard prompts must never appear in an amendment.
-    if key == 16 || key == 14 || key == upKey || key == downKey return
     if key != 13 { promptKey(&ui, key) return }
     const note = text.Trim(ui.input)
     if note == "" { ui.notice = "Enter a change to the objective." return }
