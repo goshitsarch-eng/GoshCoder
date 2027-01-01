@@ -157,7 +157,7 @@ fn helpText() String {
         "Home Top      End Follow latest\n" +
         "[ ] Browse exchanges on Activity\n" +
         "/pause   /resume   /cancel\n" +
-        "/export  /archive\n\n" +
+        "a Archived missions    /export  /archive\n\n" +
         "Use /start, /step, /authorize and /run.\n" +
         "The dashboard follows the mission journal.\n\nEsc to return."
 }
@@ -283,6 +283,7 @@ fn redraw(&ui screen, esc String) void {
                     mainPanel(&ui, c, initial(), width) + paint(c, "0")) return }
             mainPanel(&ui, c, s, width)
         }
+        "archives" | "record" | "restore": archivePanel(&ui, c, width)
         _: wizardPanel(&ui, c, width)
     }
     discard io.WriteStdoutText(start + panel + paint(c, "0"))
@@ -296,8 +297,8 @@ fn promptText(ui screen) String {
     if ui.notice != "" return "  " + ui.notice
     if ui.busy return "  Running    /pause    /cancel"
     if ui.follow return "  Following latest    Scroll up to hold"
-    if ui.width < 74 return "  /  Commands    1-9  Views"
-    "  /  Search commands     1-9  Views     F3  Team setup"
+    if ui.width < 74 return "  / Commands    1-9 Views    a Archives"
+    "  /  Search commands     1-9  Views     F3  Team setup    a  Archives"
 }
 
 fn eventRows(s state, first u64) String {

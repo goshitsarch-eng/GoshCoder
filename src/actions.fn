@@ -121,6 +121,11 @@ fn commandResult(cmd String, code i32) String {
 
 fn invokeCli(cmd String, token String) String {
     const app = process.Executable() else { return "Cannot locate controller." }
+    if cmd == "restore" {
+        if !sessionKey(token) return "Invalid mission ID"
+        const result = execute(app, ["restore", text.Copy(token)], 60000)
+        return commandResult(cmd, result.code)
+    }
     const result = execute(app, [text.Copy(cmd), "--at", text.Copy(token)], 7200000)
     if cmd == "export" && result.code == 0 {
         return "/export    Done   " + safe(text.Trim(result.body), 128)

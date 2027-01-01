@@ -73,3 +73,20 @@ An interrupted controller also resumes from this record. A reserved but unfinish
 | Invalid journal | Stop writers and back up the entire private repository. Use `recover` only for a complete event just beyond the published head. Restore a complete backup for corruption or missing records. |
 
 Use `cancel` for a permanent stop. If no controller is active, use `run` to record the cancellation. A branch update that already happened is reconciled first. Export any accepted work before using `archive`. Archival moves terminal mission records to `archive/<id>` inside the private repository. Keep the complete repository, including its objects and refs, for inspection.
+
+## Browse archived missions
+
+In the private workspace dashboard press **a**. Use Up or Down to select a saved mission, then Enter to inspect it. The list stays fixed until you press **r** to refresh. Press Esc to return.
+
+| Key | Archived evidence |
+| --- | --- |
+| 1 | Original objective, amendments, mission ID, state and request count |
+| 2 | Last plan |
+| 3 | Verification report |
+| 4 | Review |
+| 5 | Latest model exchange. Use `[` and `]` for older and newer exchanges. |
+| 6 | Baseline report |
+
+Tab cycles through views. Use j and k or Page Up and Page Down to scroll. You can inspect an archive while another mission is active. For older records without a saved objective, GoshCoder shows the current objective only if the policy matches. Otherwise check the archived plan.
+
+To restore a finished record, press **Shift+R**, verify the full mission ID and commit, then press **Ctrl+Y** separately. Restore requires an empty mission slot, a valid journal, the original policy and the expected local target. It moves the selected record back to `mission/`. The mission remains finished. No model runs and no Git branch moves.

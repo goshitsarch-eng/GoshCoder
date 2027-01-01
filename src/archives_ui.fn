@@ -1,0 +1,209 @@
+package gosh.coder
+import std.fs
+import std.split
+import std.text
+
+// Freeze IDs while navigating. Directory changes must never shift the selection
+// to a different mission between a redraw and the operator pressing Enter.
+struct archiveBrowser {
+    ids String = ""
+    rows String = ""
+    count u64 = 0
+    cursor u64 = 0
+    selected String = ""
+    chain String = ""
+    tab u64 = 0
+}
+
+fn archiveFile(id String, name String) String {
+    const path = "archive/" + id + "/" + name
+    const kind = fs.Kind(path) else { return "" }
+    match kind { File: read(path) _: "" }
+}
+
+fn archiveRow(id String) String {
+    const s = archivedState(id) else { return safe(id, 12) + "   Invalid journal" }
+    const goal = text.Trim(archiveFile(id, "objective"))
+    const title = safe(text.Replace(goal, "\n", " "), 90)
+    const preview = if title == "" { safe(s.base, 12) } else { text.Copy(title) }
+    safe(id, 12) + "   " + cell(s.phase, 12) + preview
+}
+
+fn openArchives(&ui screen) void {
+    if ui.form.source != "" { ui.notice = "Open a private workspace to browse archives." return }
+    ui.mode = "archives"
+    ui.offset = 0
+    ui.follow = false
+    ui.archive = archiveBrowser {}
+    if !exists("archive") return
+    if !actualDir("archive") { ui.notice = "Archive directory unavailable" return }
+    const reader = fs.OpenDir("archive") else { ui.notice = "Cannot open archive" return }
+    var handle = reader
+    while true {
+        const item = handle.Next() else { ui.notice = "Cannot read archive" return }
+        const id = item else { break }
+        if !sessionKey(id) continue
+        ui.archive.ids += id + "\n"
+        ui.archive.rows += archiveRow(id) + "\n"
+        ui.archive.count += 1
+    }
+}
+
+fn archiveExchange(id String, start u64, last u64, older bool) u64 {
+    var i = start
+    while true {
+        if older {
+            if i <= 1 break
+            i -= 1
+        } else {
+            if i >= last break
+            i += 1
+        }
+        if exists(f"archive/${id}/input-${i}") return i
+    }
+    if start > last return 0
+    start
+}
+
+fn archiveEvidence(ui screen) String {
+    const id = text.Copy(ui.archive.selected)
+    const s = archivedState(id) else { return "Archive unavailable. Return to the list." }
+    if s.chain != ui.archive.chain return "Journal changed. Reopen the archive."
+    if ui.mode == "restore" {
+        const target = if s.phase == "merged" { text.Copy(s.object) } else { text.Copy(s.base) }
+        return "Restore this terminal record?\n\nMission   " + id + "\nState     " + s.phase +
+            "\nTarget    " + target + "\n\nMove this journal to mission/.\n" +
+            "No model request, authorization or branch change."
+    }
+    if ui.archive.tab == 0 {
+        const goal = archiveFile(id, "objective")
+        const title = if goal != "" { text.Copy(goal) }
+        else if fingerprint() == s.policy { read("policy/objective") }
+        else { "No saved objective. See the archived plan or transcript." }
+        return text.Trim(title) + s.terms + "\n\nMission   " + id +
+            "\nBase      " + s.base + f"\nState     ${s.phase}\nRequests  ${s.attempts}" +
+            f"\nEvents    ${s.seq}\n\nPolicy    ${s.policy}"
+    }
+    if ui.archive.tab == 4 {
+        const n = ui.eventNo
+        if n == 0 return "No saved exchanges."
+        const event = split.Fields(read(f"archive/${id}/events/${n}"))
+        const phase = if len(event) > 1 { text.Copy(event[1]) } else { "" }
+        return f"Exchange at event ${n}   /   ${phase}\n\nINPUT\n" +
+            archiveFile(id, f"input-${n}") +
+            "\n\nREPLY\n" + archiveFile(id, f"output-${n}")
+    }
+    const file = match ui.archive.tab {
+        1: text.Copy(s.planFile)
+        2: "test"
+        3: "review"
+        _: "baseline"
+    }
+    const body = archiveFile(id, file)
+    if body == "" return "No saved report."
+    text.Copy(body)
+}
+
+fn archiveRestore(&ui screen, key u64) void {
+    const confirm = ui.mode == "restore"
+    ui.mode = "record"
+    if confirm && key != 25 return
+    if ui.busy || exists("mission") { ui.notice = "Active workspace. Archive it first." return }
+    const s = archivedState(ui.archive.selected) else { ui.notice = "Invalid journal" return }
+    const target = if s.phase == "merged" { text.Copy(s.object) } else { text.Copy(s.base) }
+    if s.chain != ui.archive.chain || s.policy != fingerprint() || current() != target {
+        ui.notice = "Journal, policy or target changed."
+        return
+    }
+    ui.offset = 0
+    ui.follow = false
+    if !confirm { ui.mode = "restore" return }
+    ui.mode = "home"
+    ui.page = 0
+    ui.eventNo = 0
+    ui.queued = "restore"
+    ui.token = text.Copy(s.id)
+}
+
+fn archiveListKey(&ui screen, key u64) void {
+    if key == 27 { ui.mode = "home" ui.offset = 0 return }
+    if key == 114 { openArchives(&ui) return }
+    const count = ui.archive.count
+    if count == 0 return
+    if key == 106 || key == downKey { ui.archive.cursor = (ui.archive.cursor + 1) % count }
+    if key == 107 || key == upKey { ui.archive.cursor = previous(ui.archive.cursor, count) }
+    if key != 13 && key != 10 return
+    const ids = split.Lines(ui.archive.ids)
+    const id = text.Copy(ids[usize.From(ui.archive.cursor)])
+    const s = archivedState(id) else { ui.notice = "Invalid journal. Cannot inspect." return }
+    ui.archive.selected = text.Copy(id)
+    ui.archive.chain = text.Copy(s.chain)
+    ui.archive.tab = 0
+    ui.offset = 0
+    ui.mode = "record"
+    ui.eventNo = archiveExchange(id, s.seq + 1, s.seq, true)
+}
+
+fn archiveKey(&ui screen, key u64) void {
+    if ui.mode == "archives" { archiveListKey(&ui, key) return }
+    if ui.mode == "restore" || key == 82 { archiveRestore(&ui, key) return }
+    if scrollKey(&ui, key) return
+    ui.offset = 0
+    ui.follow = false
+    if key == 27 { ui.mode = "archives" ui.eventNo = 0 return }
+    if key == 9 || key == rightKey { ui.archive.tab = (ui.archive.tab + 1) % 6 }
+    if key == backTab || key == leftKey { ui.archive.tab = previous(ui.archive.tab, 6) }
+    if key >= 49 && key <= 54 { ui.archive.tab = key - 49 }
+    if key == 91 || key == 93 {
+        const id = text.Copy(ui.archive.selected)
+        const s = archivedState(id) else { return }
+        ui.archive.tab = 4
+        ui.eventNo = archiveExchange(id, ui.eventNo, s.seq, key == 91)
+    }
+}
+
+fn archivePanel(&ui screen, c String, width u64) String {
+    const listing = ui.mode == "archives"
+    const labels = ["OBJECTIVE", "PLAN", "VERIFICATION", "REVIEW", "TRANSCRIPT", "BASELINE"]
+    const title = if listing { "ARCHIVED MISSIONS" } else if ui.mode == "restore" {
+        "CONFIRM RESTORE"
+    } else { text.Copy(labels[usize.From(ui.archive.tab)]) }
+    const scope = if listing { "  /  ARCHIVES" } else { "  /  " + ui.archive.selected }
+    var frame = brand(c) + paint(c, faint) + cell(scope, width - 11)
+    frame += pos(c, 2) + bar(c, width, title)
+    const rows = ui.height - 5
+    const data = if listing {
+        if ui.archive.count == 0 { "No archived missions." } else { text.Copy(ui.archive.rows) }
+    } else { wrapLines(archiveEvidence(ui), width - 4, false) }
+    const lines = split.Lines(data)
+    const count = u64.From(len(lines))
+    if listing {
+        if ui.archive.cursor < ui.offset { ui.offset = ui.archive.cursor }
+        if ui.archive.cursor >= ui.offset + rows { ui.offset = ui.archive.cursor + 1 - rows }
+    }
+    if ui.follow { ui.offset = count }
+    clampScroll(&ui, count, rows)
+    for i in 0..rows {
+        const n = i + ui.offset
+        if n >= count break
+        const line = text.Copy(lines[usize.From(n)])
+        const active = listing && n == ui.archive.cursor && ui.archive.count > 0
+        const fg = if active { aqua } else { shade(line) }
+        const bg = if active { focusBg } else { baseBg }
+        const marker = if active { " > " } else { "   " }
+        frame += pos(c, i + 3) + paint(c, bg) + paint(c, fg) + cell(marker + line, width)
+    }
+    frame + archiveFooter(ui, c, width)
+}
+
+fn archiveFooter(ui screen, c String, width u64) String {
+    const hint = if ui.mode == "archives" { "  j/k select   Enter inspect   r refresh" }
+    else if ui.mode == "restore" { "  Ctrl+Y confirm    Esc cancel" }
+    else if width < 75 { "  Tab views   [ ] chats   R restore" }
+    else { "  1 Goal   2 Plan   3 Tests   4 Review   5 Chats   6 Baseline   R Restore" }
+    const more = if ui.mode == "record" { "  Esc back   j/k scroll   [ ] exchanges" }
+    else { "  Esc back" }
+    const notice = if ui.notice == "" { text.Copy(hint) } else { "  " + ui.notice }
+    pos(c, ui.height - 1) + paint(c, panelBg) + paint(c, aqua) + cell(notice, width) +
+        pos(c, ui.height) + paint(c, baseBg) + paint(c, faint) + cell(more, width)
+}

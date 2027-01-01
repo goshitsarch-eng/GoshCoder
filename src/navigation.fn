@@ -18,6 +18,7 @@ const endButton u64 = 1114123
 const commandCount u64 = 21
 
 struct screen {
+    archive archiveBrowser
     prompts prompts
     pasteBuffer String
     pasting bool
@@ -46,6 +47,7 @@ struct screen {
 fn newScreen(width u64, height u64, wizard bool) screen {
     const mode = if wizard { "wizard" } else { "home" }
     screen {
+        archive = archiveBrowser {}
         pasteBuffer = "" prompts = freshPrompts() pasting = false follow = false eventNo = 0
         busy = false queued = "" token = ""
         width = width height = height page = 0 offset = 0 mode = mode
@@ -160,6 +162,7 @@ fn homeKey(&ui screen, key u64) void {
     ui.follow = false
     ui.eventNo = 0
     if key == 47 || key == 13 { ui.mode = "menu" ui.menu = 0 ui.input = "" return }
+    if key == 97 { openArchives(&ui) return }
     if key == 63 { ui.mode = "help" ui.offset = 0 return }
     if key == sideKey || key == 98 { ui.side = !ui.side return }
     if key == teamKey || key == 119 { openWizard(&ui) return }
@@ -323,6 +326,7 @@ fn handleKey(&ui screen, key u64) bool {
         return true
     }
     match ui.mode {
+        "archives" | "record" | "restore": { archiveKey(&ui, key) }
         "action": { actionKey(&ui, key) }
         "menu": { menuKey(&ui, key) }
         "wizard": { wizardInput(&ui, key) }
