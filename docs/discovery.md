@@ -29,6 +29,8 @@ goshcoder discover attach check.py
 goshcoder discover --json
 ```
 
+To attach only selected lines, append an inclusive, one-based range. For example, `goshcoder discover attach check.py:1-2` includes just the first two lines. Both endpoints must be present in the file.
+
 The command appends to `policy/context`. Pass several paths in one call to add them together. A rejected selection leaves the existing list unchanged. To replace the list, run `goshcoder discover clear` and attach the desired paths. Clearing removes all read-only references, including the root guide. Writable scope stays the same.
 
 A project skill is a text reference. For example, in a project with a pricing skill, inspect it with `goshcoder discover show .agents/skills/prices/SKILL.md` and select it with `goshcoder discover attach .agents/skills/prices/SKILL.md`. The team receives the document alone. Its scripts and other files stay unselected.
@@ -38,3 +40,27 @@ A project skill is a text reference. For example, in a project with a pricing sk
 - Keep credentials and private material out of model inputs. A reference can influence model suggestions. It cannot grant permissions, change the budget or authorize a command.
 
 After setup the selection is locked. Discovery continues to read the mission’s original commit, even after integration. To use a different revision or reference set, create a new private workspace.
+
+## Let the Coder request a small excerpt
+
+To make an additional file available on demand, inspect it locally and list its exact path in `policy/library` before setup. For example, use the area test as an on-demand reference **instead of attaching it** in the earlier example. Start in a fresh mission workspace.
+
+```sh
+goshcoder discover show check.py
+printf '%s\n' check.py > policy/library
+```
+
+The authorization plan lists the permitted paths. Only the Coder can request excerpts. Each lookup uses a normal model request and counts against the mission budget. The controller records it as a revision, returns the results to the Coder and resumes implementation. Review the exchange with `goshcoder transcript EVENT`.
+
+A lookup replaces one proposal. The Coder can send either of the following single-line replies.
+
+| Reply | Result |
+| --- | --- |
+| `READ check.py 1 10` | Lines 1 through 10, starting at the first line |
+| `SEARCH check.py area` | Up to 16 lines containing the case-sensitive literal text `area` |
+
+Read counts range from 1 to 40. Search text is limited to 256 bytes. Each excerpt is bounded to 8 KiB. A line that would exceed the bound is omitted. Results come from the original commit and include line numbers.
+
+The Coder gets three lookups per assignment. Refused paths and malformed lookup arguments use an attempt. A fourth lookup blocks the mission. The Coder still has to submit a valid proposal and pass verification and review.
+
+Use up to 32 distinct regular text files, at most 256 KiB each, one path per line. The same path restrictions as attached references apply. No globs, directories, ranges, writable paths or already attached files are allowed. Omit `policy/structured` when using this feature because its JSON-only response format cannot express a lookup. Remove `policy/library` before setup to disable on-demand access.
