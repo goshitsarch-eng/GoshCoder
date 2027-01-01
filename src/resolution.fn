@@ -32,9 +32,10 @@ fn resolutionPlan() String {
 
 fn assignmentGuide(role String, focus String) String {
     if role == "coder" && focus == objectionScope {
-        return "Your only task is to report the conflict. No edits, JSON or Markdown. " +
-            "Write one line starting with OBJECT followed by a concrete counterexample, " +
-            "the risk and your proposed alternative. Use at most 80 words."
+        return "You are the implementation engineer. Analyze the conflict between the two " +
+            "specifications. Do not modify files. Answer with one single line: OBJECT " +
+            "<discrepancy> | Example: <worked input and both different results> | Risk: " +
+            "<impact> | Alternative: <recommendation>."
     }
     if role == "arbitrator" && structuredDecision() {
         return "Resolve the conflict independently. Use the actual baseline and objective. " +
@@ -52,7 +53,10 @@ fn requestObjection(s state, refs String, files String) bool {
         "\nInvestigate this decision. Bring new evidence before editing.\n" + opinion(s)
     } else { "" }
     const prompt = reviewBrief(s) + refs + question + files + "\nBaseline\n" +
-        excerpt(read("mission/baseline")) + "\n" + assignmentGuide("coder", objectionScope)
+        excerpt(read("mission/baseline")) +
+        "\n\nUse the failing baseline input to show where the required result differs from " +
+        "the existing behavior. Give actual numbers. Do not repeat the assignment. " +
+        "Start your answer with OBJECT followed by a space on the same line."
     if !retryCurrent(s) || !reserve(s, "coding") return false
     dispatchAssignment(s, prompt, objectionScope)
 }

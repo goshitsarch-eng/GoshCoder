@@ -15,6 +15,7 @@ class Resolution(unittest.TestCase):
     setUp = projects.Project.setUp
     init = projects.Project.init
     git = projects.Project.git
+    commit = projects.Project.commit
     cli = projects.Project.cli
     snapshot = projects.Project.snapshot
     start = projects.Project.start
@@ -89,7 +90,7 @@ else echo '{OBJECT}'; fi''')
         self.assertEqual(self.snapshot()['phase'],'merged')
 
     def test_extra_investigation_must_produce_new_evidence(self):
-        self.prepare(decision=projects.emit({**ANSWER,'decision':'investigate'}))
+        self.prepare(coder=f"echo '{OBJECT}'", decision=projects.emit({**ANSWER,'decision':'investigate'}))
         self.start()
         self.cli('run',code=5)
         log = self.cli('history')

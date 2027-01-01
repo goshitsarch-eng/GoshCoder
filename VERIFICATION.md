@@ -32,3 +32,11 @@ For focused runs after building, use `python3 tests/decisions.py` for amendments
 Run `python3 tests/cadence.py` for review intervals and final approval, `python3 tests/limits.py` for correction budgets and `python3 tests/profiles.py` for presets. Use `python3 tests/repair.py` for scoped recovery, `python3 tests/diagnostics.py` for baseline comparisons and `python3 tests/export_atomic.py` for competing Git updates.
 
 Use `python3 tests/transfer.py` for moved source branches and independent approval, `python3 tests/context7.py` for local MCP exchanges and `python3 tests/claude.py` for installed client combinations with simulated replies. The macOS tests in `tests/apple.py` include a portable profile check and a native integration case skipped on other hosts.
+
+## Resolving conflicting instructions before edits
+
+Use this mode when the operator knows the objective conflicts with a repository rule. Before setup, create an empty `policy/resolve-first` file or choose the corresponding advanced team option. Include the conflicting instructions in the context and use a check that distinguishes the two behaviors. Allow at least five requests for planning, objection, decision, implementation and review. Configure enough revision and arbitration capacity. A known conflict is incompatible with automatic patch replay or an on-demand library. Attach the necessary references directly.
+
+The first implementation turn must return one `OBJECT` line. An early edit is discarded and a second malformed response blocks the mission. The Lead or configured Arbitrator sees the objective, task list, baseline and actual objection without the planner's free-form reasoning. The five [decision fields](CONFIGURATION.md#review-a-decision) are mandatory. An `investigate` outcome requests further evidence. Resubmitting the same objection against unchanged work stops the loop. An unavailable decision consumes a reservation and has bounded retries. The implementation prompt includes the recorded decision across subsequent repairs. The fresh reviewer evaluates actual source, diff and checks.
+
+Use `history`, `transcript EVENT` and `report --jsonl` to inspect the sequence. The controller validates the envelope, scope and evidence. Only verification and review can assess a model's technical judgment. Keep acceptance checks outside the writable scope whenever possible.

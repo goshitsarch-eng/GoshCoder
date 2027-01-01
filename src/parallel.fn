@@ -1,0 +1,146 @@
+package gosh.coder
+import foundation.worker
+import std.fs
+import std.parse
+import std.process
+import std.split
+import std.text
+
+// Launch only this controller. Each child rechecks its own authorization,
+// takes its own lock and enforces its existing limits. No shell or chdir in
+// the parent. Child transcripts and credentials stay in their own workspace.
+fn childController(dir String, args [String]) outcome {
+    const app = process.Executable() else { return failed() }
+    const options = process.Options {
+        WorkingDirectory = .Some(text.Copy(dir))
+        InheritEnvironment = true
+        OutputLimit = 1048576
+    }
+    const child = process.Open(app, $options) else { return failed() }
+    var cmd = child
+    for arg in args { cmd.AddArgument(arg) else { return failed() } }
+    const result = cmd.Capture() else { return failed() }
+    const body = result.StdoutText() else { return failed() }
+    outcome { code = result.ExitCode body = text.Copy(body) }
+}
+
+task independentJob($path String, $chain String, $done Sender<bool>) void {
+    const result = childController(path, ["run", "--at", text.Copy(chain)])
+    const ok = result.code == 0
+    discard done.send(ok)
+}
+
+fn workerScope(path String, base String, &seen String) String {
+    const dir = fs.Canonicalize(path) else { return "" }
+    if dir != path || !text.StartsWith(dir, "/") || safe(dir, 8192) != dir return ""
+    const s = replayDir(dir + "/mission", false) else { return "" }
+    if s.base != base || s.phase == "planned" || !s.hasPlan return ""
+    if read(dir + "/policy/repository") != read("policy/repository") return ""
+    const files = text.Trim(read(dir + "/policy/files"))
+    if files == "" || exists(dir + "/mission/stop") || exists(dir + "/mission/pause") return ""
+    for row in split.Lines(files) {
+        const name = fileKey(row)
+        if !inScope(name, text.StartsWith(row, "-")) return ""
+        const key = text.Lower(name) + "\n"
+        if text.Contains(seen, "\n" + key) return ""
+        seen += key
+    }
+    text.Copy(s.chain)
+}
+
+fn workerHeads(args [String], base String) String {
+    var seen = "\n"
+    var heads = ""
+    for i in 2..len(args) {
+        const head = workerScope(args[i], base, &seen)
+        if head == "" {
+            print("Check child authorization, workspace, source base and disjoint scope: " +
+                safe(args[i], 4096))
+            return ""
+        }
+        if heads != "" { heads += "\n" }
+        heads += head
+    }
+    heads
+}
+
+fn runIndependent(args [String], heads [String], workers u64) bool {
+    const pool = worker.NewPool(workers)
+    const Channel { sender receiver } = channel<bool>(16)
+    for i in 0..len(heads) {
+        pool.Start(spawn independentJob(text.Copy(args[i + 2]), text.Copy(heads[i]),
+                sender.clone()))
+    }
+    $pool.Shutdown()
+    const pending = spawn workerResults($receiver, u64.From(len(heads)))
+    $pending.wait()
+}
+
+task workerResults($results Receiver<bool>, count u64) bool {
+    var ok = true
+    var inbox = results
+    for i in 0..count {
+        const value = inbox.receive()
+        const passed = value else { return false }
+        if !passed { ok = false }
+    }
+    ok
+}
+
+// A manifest is data. Neither child approval nor child authority transfers.
+fn contribution(base String, chain String) i32 {
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    const s = replay(false) else { return 4 }
+    if !projectMode() || s.phase != "merged" || s.policy != fingerprint() return 6
+    if s.chain != chain || s.base != base || current() != s.object return 6
+    const source = read("mission/source")
+    if !matchesCheckpoint(s, s.object, source, approval(source)) return 6
+    const pending = pendingChanges(s, read("policy/repository"), base) else { return 4 }
+    if pending.changed == 0 || pending.conflicts != "" return 6
+    print(pending.changes)
+    0
+}
+
+fn collectWorkers(args [String], base String, policy String) bool {
+    const heads = workerHeads(args, base)
+    if heads == "" return false
+    const rows = split.Lines(heads)
+    var changes = ""
+    for i in 0..len(rows) {
+        const patch = childController(args[i + 2], ["contribution", text.Copy(base),
+                text.Copy(rows[i])])
+        if patch.code != 0 || text.Trim(patch.body) == "" return false
+        if changes != "" { changes += "," }
+        changes += text.Trim(patch.body)
+        if text.ByteLen(changes) > 262142 return false
+    }
+    if current() != base || fingerprint() != policy || workerHeads(args, base) != heads return false
+    if sourceRef(read("policy/repository"), read("policy/ref")) != base return false
+    const header = "carry " + base + " " + digest(heads) + " " + base + " " +
+        digest(changes) + " " + digest(fileList())
+    write("policy/changes", "{" + changes + "}") && write("policy/transfer", header)
+}
+
+fn parallel(args [String]) i32 {
+    if len(args) < 4 || len(args) > 18 return 2
+    const workers = parse.U64(args[1]) else { return 2 }
+    if workers < 1 || workers > 4 return 2
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    if !projectMode() || exists("mission") || exists("policy/transfer") || resolveFirst() return 1
+    const base = current()
+    const policy = fingerprint()
+    if base == "" || policy == "" || exists("policy/prior-diff") return 1
+    if sourceRef(read("policy/repository"), read("policy/ref")) != base return 6
+    const heads = workerHeads(args, base)
+    if heads == "" return 6
+    if !runIndependent(args, split.Lines(heads), workers) {
+        print("A child stopped. Inspect each child's status and resume with the same command.")
+        return 1
+    }
+    if !collectWorkers(args, base, policy) {
+        print("Cannot combine results. Check child records, source tip and total size.")
+        return 6
+    }
+    print("Combined draft ready. Run setup and step, inspect the plan, then authorize.")
+    0
+}

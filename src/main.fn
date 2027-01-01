@@ -108,6 +108,8 @@ fn main(args [String]) i32 {
 }
 
 fn adjustments(args [String]) i32 {
+    if args[0] == "parallel" return parallel(args)
+    if len(args) == 3 && args[0] == "contribution" return contribution(args[1], args[2])
     if len(args) == 2 && args[0] == "worktree" return reviewWorktree(args[1])
     if args[0] == "extend-requests" {
         if len(args) == 2 return extendRequests(args[1], "")
@@ -149,6 +151,10 @@ fn maintenance(args [String]) i32 {
         return 4
     }
     if args[0] == "setup" {
+        if resolveFirst() && !validResolutionPolicy() {
+            print("Use an empty policy/resolve-first in a project without library or auto-carry.")
+            return 1
+        }
         if setup() return 0
         print("Setup refused. Check bare repository, main, scope and policy.")
         return 1
