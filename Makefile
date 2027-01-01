@@ -15,6 +15,8 @@ test: build
 	python3 tests/projects.py
 	python3 tests/decisions.py
 	python3 tests/standby.py
+	python3 tests/library.py
+	python3 tests/stream.py
 	python3 tests/discovery.py
 	python3 tests/sessions.py
 ifeq ($(shell uname -s),Linux)

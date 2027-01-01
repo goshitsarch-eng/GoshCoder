@@ -39,6 +39,7 @@ fn projectPlan(s state) bool {
     }
     const planText = tasks + "\nOBJECTIVE\n" + goalText(s) + "\nLEAD\n" +
         result.body + "\nSCOPE (- permits removal)\n" + fileList() + contextSummary() +
+        libraryPlan() +
         "\nLocal snapshot " + s.base + ". No publication.\nVERIFY\n" + gatePlan() +
         f"\nBaseline exit ${baseline.code}. Every assignment must pass." +
         f"\nRequest limit ${limit()}. Seconds " + read("policy/deadline") + financePlan()
@@ -102,7 +103,7 @@ fn delegateTask(s state, refs String) bool {
     const remaining = requestLimit(s) - s.attempts
     const context = activePlan(s) + refs + f"\nAssignment ${number}: " + job +
         f"\nRequests left ${remaining}. Files for this assignment" + files +
-        "\n" + projectInstruction()
+        "\n" + projectInstruction() + libraryInstruction(s) + libraryFeedback(s)
     const previous = if s.phase == "revision" {
         "\nRejected proposal\n" + read("mission/source") + "\nCorrection\n" +
             read("mission/feedback")
@@ -116,6 +117,10 @@ fn delegateTask(s state, refs String) bool {
     if result.code != 0 || result.body == "" {
         if !write("mission/feedback", "Coder unavailable. Retry the same task.") return false
         return retryRole("coding", "revision", result.code)
+    }
+    if libraryRequest(result.body) {
+        if pending.lookups >= 3 return recordNext("coding", "blocked", "-", "library-limit")
+        return recordNext("coding", "revision", digest(result.body), "library")
     }
     if text.StartsWith(result.body, "OBJECT ") {
         return correction(pending, result.body, "coder-objection")

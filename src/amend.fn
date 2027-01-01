@@ -67,6 +67,7 @@ fn loadTerms(&s state, dir String, fields [String], number u64) bool {
         s.terms = text.Copy(updated)
         s.lastAmendment = number
         s.failures = 0
+        s.lookups = 0
         s.unavailable = 0
     }
     if fields[1] == "planned" {

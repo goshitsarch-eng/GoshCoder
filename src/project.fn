@@ -18,7 +18,7 @@ fn projectInstruction() String {
     "Return only a JSON object mapping authorized paths to full new UTF-8 text. " +
         "Omit unchanged files. Use null only for explicitly removable paths. " +
         "Escape newlines. No markdown. If blocked by conflicting directions, " +
-        "instead reply OBJECT followed by evidence, risk and an alternative."
+        "instead reply OBJECT followed by evidence, risk and an alternative." + libraryProtocol()
 }
 
 fn fileList() String { text.Trim(read("policy/files")) }
