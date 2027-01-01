@@ -16,18 +16,12 @@ pi — https://github.com/earendil-works/pi
 Copyright (c) 2025 Mario Zechner
 MIT License (reproduced in full at the end of this file)
 
-Everything in this repository is derived from pi unless stated otherwise.
-Ported files name the pi source path they were written against in a comment at
-the top, and document where GoshCoder's behaviour deviates.
+GoshCoder retains the following credits for upstream design and adaptations.
+This attribution list does not describe installed features or dependencies.
 
 
-Natively adapted extensions
----------------------------
-
-pi loads extensions as TypeScript modules at runtime. GoshCoder has no plugin
-host, so a selected few are reimplemented as Rust built-ins. Each is an
-adaptation, not a repackaging: no upstream code, generated web asset or npm
-dependency is bundled.
+Extension credits
+-----------------
 
 pi-web-access — Web Search
   Nico Bailon — https://github.com/nicobailon/pi-web-access
@@ -38,8 +32,6 @@ pi-web-access — Web Search
   Copyright 2025-2026 backnotprop
   "Dual-licensed under Apache 2.0 or MIT at your option" — GoshCoder exercises
   the MIT option, reproduced below.
-  GoshCoder bundles none of Plannotator's generated web assets or npm
-  dependencies; the browser reviewer is a dependency-free stdlib server.
 
 @tmustier/pi-ralph-wiggum — Ralph loops
   Thomas Mustier — https://github.com/tmustier/pi-extensions
@@ -69,51 +61,18 @@ omniroute-agent-extension — OmniRoute
   MIT License, declared in the package manifest of version 0.21.1, the
   version adapted; the repository publishes no separate licence file, so
   the MIT text below applies per that declaration.
-  Tailscale and Aperture are products of Tailscale Inc.; the adaptation
-  talks to a user-operated Aperture gateway and bundles nothing of
-  Tailscale's.
+  Tailscale and Aperture are products of Tailscale Inc.
 
 @avifen/computer-use-linux (formerly @agent-sh/computer-use-linux) — Desktop control / Screenshots
   Avi Fenesh (agent-sh) — https://github.com/agent-sh/computer-use-linux
   Copyright (c) 2026 Avi Fenesh — MIT License
-  Adapted from version 0.7.67 (first adapted from 0.4.10). The adaptation
-  covers the package's Pi extension (binary discovery, the forwarded
-  environment, result conversion, tool search), the MCP client it bundles,
-  and the bundled skill's operating procedure, for the computer-use-linux
-  server. The Rust MCP server binary itself is NOT bundled: users install it
-  from the upstream npm package, crates.io, or its release binaries, under
-  its own licence.
+  Adapted from version 0.7.67 (first adapted from 0.4.10).
 
 
-Third-party Rust crates
------------------------
+Foundation
+----------
 
-The interactive interface is built on Ratatui and Crossterm; provider requests
-go through reqwest with rustls; serde and serde_json handle the pi-compatible
-JSON formats; the remaining crates (sha2, hmac, rsa, base64, flate2, tar,
-time, unicode-width, unicode-segmentation, url, uuid) cover hashing, signing,
-archives, and text measurement. All of them are fetched from crates.io as
-recorded in Cargo.lock rather than vendored here. Provider wire protocols, SSE
-parsing, AWS SigV4 and the event-stream framing, and the cross-process lock
-are GoshCoder's own code on top of those crates.
-
-A Rust binary statically links its dependencies, so a release archive has to
-carry their notices. `make dist` collects the licence text of every crate that
-survives into the build — for that platform specifically, from `cargo
-metadata --filter-platform` rather than from Cargo.lock as a whole — into a
-`licenses/` directory beside the binary, with an index listing each crate and
-version. A crate with no discoverable licence fails the build rather than
-shipping silently; see scripts/collect-licenses.sh.
-
-Building from source instead? The same texts are in your Cargo registry
-cache, under the source directories `cargo metadata` reports for each
-package. Cargo.lock is not a substitute: it records versions and checksums,
-not licences.
-
-A few crates declare plain SPDX `MIT` in their manifest but ship no licence
-file of their own. For those the standard MIT text recorded under
-scripts/license-exceptions/MIT/ is carried in the archive, so the notice is
-auditable rather than inferred.
+For the Foundation runtime licence and copyright see FOUNDATION-LICENSE.
 
 
 MIT License

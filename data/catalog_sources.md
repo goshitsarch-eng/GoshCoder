@@ -1,38 +1,14 @@
-# Catalog sources, 2026-12-08
+# Catalog source records
 
-Evidence for the 0.8.0 changes to `catalog_extra.json`, `catalog_overrides.json`
-and `catalog_retired.json`: every bundled model of every provider was checked
-against the provider's own current sources (public model APIs, model pages,
-price lists and docs, read without credentials), one line per fact or per
-programmatic diff. Lines marked unverified were not applied. The helper
-scripts the notes mention were one-off and are not kept in the repository.
+These dated notes document the sources for the bundled pi catalog and its
+overrides, additions and retirements. They include providers and clients
+that are unavailable in the application. Use [the provider guide](../PROVIDERS.md)
+for current routes. Verify pricing and availability with the provider.
 
-**Since 2.0.0** two providers checked here are no longer in GoshCoder:
-`openai-codex` (the ChatGPT sign-in) and `github-copilot` (the Copilot
-sign-in). Their sections below are kept as the record of what the 2026-12-08
-check found; none of their models is bundled any more. How that is enforced:
-
-- `catalog.json` is untouched. It is generated from pi, pi still has both
-  providers, and the file still holds their entries (10 under `openai-codex`,
-  33 under `github-copilot`).
-- The two are dropped by provider id when the catalog is loaded
-  (`REMOVED_PROVIDERS` and `merge_catalog_documents` in `src/catalog.rs`), so
-  regenerating `catalog.json` cannot bring them back.
-- `catalog_extra.json`, `catalog_overrides.json` and `catalog_retired.json`
-  may not name a removed provider: loading fails if one does. The six
-  `catalog_retired.json` entries for the two were therefore deleted
-  (`openai-codex`: gpt-5.6-sol, gpt-5.6-terra; `github-copilot`:
-  claude-opus-4.8, claude-sonnet-4.6, grok-4.5, gpt-5.4-nano), which leaves
-  47 hidden models. `catalog_extra.json` and `catalog_overrides.json` had no
-  entry for either.
-- The bundled total went from 1,694 models to 1,657: the 8 `openai-codex`
-  and 29 `github-copilot` models that were listed are gone, and the provider
-  count from 55 to 53.
-
-The plans are used by running the vendors' agents (`codex-cli`,
-`copilot-cli`: see **Coding agents** at the end). `xai` and `kimi-coding`
-lost their sign-ins in the same release and keep every entry: they are
-reached with an API key.
+The resolver in `src/catalog.fn` excludes the account IDs `openai-codex`,
+`github-copilot`, `grok-cli` and `meta-muse` even if the generated layer
+contains entries for them. The records below preserve the source observations
+from December 2026. They have not been revalidated as live service claims.
 
 ## First-party APIs
 
