@@ -4,6 +4,7 @@ import platform
 import shlex
 import subprocess
 import tempfile
+import time
 import unittest
 
 import projects
@@ -164,6 +165,98 @@ else echo 'TASK Set value to 42'; fi""",
         self.assertEqual((self.review / 'staged').read_bytes(),
                          (self.link / 'staged').read_bytes())
         self.assertEqual((self.review / 'app/value').read_text(), '42\n')
+        self.assertEqual(self.before, self.state())
+
+    def test_integrate_only_recorded_free_branch_after_export(self):
+        self.source('sha256')
+        target = 'release/v1+fix'
+        self.git('branch', target, self.base)
+        self.mission(target)
+        self.finish()
+        self.cli('integrate', target, code=6)
+        exported = self.cli('export').strip()
+        self.verify_review()
+        for other in ('HEAD', 'trunk', self.branch, 'release/v1+fix~0', exported):
+            self.cli('integrate', other, code=6)
+        self.assertEqual(self.git('rev-parse', target), self.base)
+        for _ in range(2):
+            self.assertIn(self.result, self.cli('integrate', target))
+        self.assertEqual(self.git('rev-parse', target), self.result)
+        self.assertEqual(self.git('rev-parse', target + '^'), self.base)
+        self.assertEqual(self.before, self.state())
+
+    def test_integrate_refuses_checkout_and_operations_in_progress(self):
+        self.source()
+        self.mission()
+        self.finish()
+        self.cli('export')
+        self.cli('integrate', self.branch, code=6)
+        self.assertEqual(self.before, self.state())
+        self.git('update-ref', '--no-deref', 'HEAD', self.base, cwd=self.link)
+        metadata = pathlib.Path(self.git('rev-parse', '--absolute-git-dir', cwd=self.link))
+        for name in ('HEAD.lock', 'index.lock', 'BISECT_START', 'MERGE_HEAD'):
+            marker = metadata / name
+            marker.write_text('busy')
+            self.cli('integrate', self.branch, code=6)
+            self.assertEqual(marker.read_text(), 'busy')
+            marker.unlink()
+            self.assertEqual(self.git('rev-parse', self.branch), self.base)
+        self.cli('integrate', self.branch)
+        self.assertEqual(self.git('rev-parse', self.branch), self.result)
+        self.assertEqual(self.git('rev-parse', 'HEAD', cwd=self.link), self.base)
+
+    def test_integrate_refuses_symbolic_moved_or_unapproved_refs(self):
+        self.source()
+        self.git('branch', 'release', self.base)
+        self.mission('release')
+        self.finish()
+        exported = self.cli('export').strip()
+        target = 'refs/heads/release'
+        self.git('symbolic-ref', target, 'refs/heads/trunk')
+        self.cli('integrate', 'release', code=6)
+        self.assertEqual(self.git('symbolic-ref', target), 'refs/heads/trunk')
+        new = self.git('-c', 'user.name=User', '-c', 'user.email=u@example.invalid',
+                       'commit-tree', 'HEAD^{tree}', '-p', self.base, '-m', 'upstream')
+        self.git('update-ref', '--no-deref', target, new)
+        self.cli('integrate', 'release', code=6)
+        self.assertEqual(self.git('rev-parse', target), new)
+        self.git('update-ref', target, self.base)
+        self.git('update-ref', exported, new)
+        self.cli('integrate', 'release', code=6)
+        self.git('update-ref', exported, self.result)
+        (self.work / 'mission/review').write_text('APPROVE altered')
+        self.cli('integrate', 'release', code=6)
+        self.assertEqual(self.git('rev-parse', target), self.base)
+        self.assertEqual(self.before, self.state())
+
+    def test_target_lock_blocks_concurrent_head_switches(self):
+        self.source()
+        self.git('branch', 'release', self.base)
+        self.mission('release')
+        self.finish()
+        self.cli('export')
+        self.git('config', 'core.filesRefLockTimeout', '6000')
+        # Pause the update while Git's existing worktree HEAD locks are held.
+        contended = self.repo / '.git/refs/heads/release.lock'
+        heads = [pathlib.Path(self.git('rev-parse', '--absolute-git-dir', cwd=tree)) / 'HEAD.lock'
+                 for tree in (self.repo, self.link)]
+        contended.touch()
+        with subprocess.Popen([projects.APP, 'integrate', 'release'], cwd=self.work, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as app:
+            try:
+                until = time.monotonic() + 5
+                while not all(p.exists() for p in heads) and time.monotonic() < until:
+                    if app.poll() is not None:
+                        break
+                    time.sleep(0.01)
+                self.assertTrue(all(p.exists() for p in heads))
+                self.assertEqual(self.git('rev-parse', 'release'), self.base)
+            finally:
+                contended.unlink()
+            out, err = app.communicate(timeout=20)
+            self.assertEqual(app.returncode, 0, (out, err))
+        self.assertTrue(all(not p.exists() for p in heads))
+        self.assertEqual(self.git('rev-parse', 'release'), self.result)
         self.assertEqual(self.before, self.state())
 
     def test_only_literal_branches_and_fresh_external_workspace(self):

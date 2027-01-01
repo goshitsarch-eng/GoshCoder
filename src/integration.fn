@@ -1,0 +1,108 @@
+package gosh.coder
+import std.split
+import std.text
+
+// A frozen list of existing worktrees. Do not proceed with missing, locked,
+// prunable or bare checkouts, multiline paths or unknown porcelain records.
+fn checkoutRoster(repo String, targetRef String) String {
+    const reply = localRepository(["-C", text.Copy(repo), "worktree", "list", "--porcelain"])
+    if reply.code != 0 || reply.body == "" return ""
+    var paths = ""
+    var seen = false
+    var count u64 = 0
+    for line in split.Lines(reply.body) {
+        if line == "" || line == "detached" || text.StartsWith(line, "HEAD ") continue
+        if text.StartsWith(line, "branch ") {
+            if line == "branch " + targetRef return ""
+            continue
+        }
+        if !text.StartsWith(line, "worktree ") || count >= 8 return ""
+        const path = text.Slice(line, 9, text.ByteLen(line)) else { return "" }
+        if !text.StartsWith(path, "/") || safe(path, 8192) != path return ""
+        if path == repo { seen = true }
+        if count > 0 { paths += "\n" }
+        paths += path
+        count += 1
+    }
+    if !seen return ""
+    paths
+}
+
+// Verify HEAD without dereferencing it. Git takes the per-worktree HEAD lock
+// even for detached HEADs. Only Git itself creates and releases these locks.
+fn headRequest(root String) String {
+    const head = sourceRef(root, "HEAD")
+    if head == "" return ""
+    "start\noption no-deref\nverify HEAD " + head + "\nprepare\n"
+}
+
+fn checkoutIdle(root String, common String, branch String) bool {
+    const dir = sourceLine(["-C", text.Copy(root), "rev-parse", "--absolute-git-dir"])
+    if dir == "" || !exists(dir + "/HEAD.lock") return false
+    if sourceLine(["-C", text.Copy(root), "rev-parse", "--path-format=absolute",
+            "--git-common-dir"]) != common return false
+    // A rebase or bisect can own a branch even while HEAD is detached.
+    for name in ["index.lock", "rebase-merge", "rebase-apply", "BISECT_START",
+        "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"] {
+        if exists(dir + "/" + name) return false
+    }
+    const currentRef = localRepository(["-C", text.Copy(root), "symbolic-ref", "-q", "HEAD"])
+    if currentRef.code == 1 return true
+    currentRef.code == 0 && currentRef.body != branch + "\n"
+}
+
+// Called inside a prepared compare-and-swap holding both direct branch refs
+// and all existing worktree HEADs. A new worktree or changed ref aborts it.
+fn integrationReady(spec publication) bool {
+    if !exportDestination(spec.repo, spec.witness, false) return false
+    const common = sourceLine(["-C", text.Copy(spec.repo), "rev-parse",
+            "--path-format=absolute", "--git-common-dir"])
+    if common == "" || spec.roots == "" return false
+    for path in split.Lines(spec.roots) {
+        if !checkoutIdle(path, common, spec.branch) return false
+    }
+    checkoutRoster(spec.repo, spec.branch) == spec.roots
+}
+
+// Explicit opt-in only. The exact branch selected at mission creation must
+// still be at the approved commit's single parent, or already integrated.
+fn integrateBranch(ref String) i32 {
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    const s = replay(false) else { return 4 }
+    if !projectMode() || s.phase != "merged" || current() != s.object return 1
+    const source = read("mission/source")
+    if !matchesCheckpoint(s, s.object, source, approval(source)) return 6
+    if ref == "" || ref == "HEAD" || ref != read("policy/ref") {
+        print("Name the exact local target branch selected for this mission. HEAD is excluded.")
+        return 6
+    }
+    const repo = read("policy/repository")
+    if !exportedResult(repo, s) {
+        print("Integration needs the verified export branch. Run export first.")
+        return 6
+    }
+    const base = sourceRef(repo, ref)
+    if base != s.base && base != s.object {
+        print("Source moved. Use reconcile /absolute/new/workspace.")
+        return 6
+    }
+    const branch = "refs/heads/" + ref
+    const witness = "refs/heads/goshcoder/" + s.id
+    const roots = checkoutRoster(repo, branch)
+    if roots == "" || !exportDestination(repo, branch, false) {
+        print("Use a direct target branch that is free in all worktrees.")
+        return 6
+    }
+    const request = "start\noption no-deref\nverify " + witness + " " + s.object +
+        "\noption no-deref\nupdate " + branch + " " + s.object + " " + base + "\nprepare\n"
+    const spec = publication {
+        repo = repo branch = text.Copy(branch) request = request creating = false
+        witness = witness roots = roots
+    }
+    if !publishBranch(spec, 0) {
+        print("Integration refused. Check local refs, operations in progress and worktree locks.")
+        return 6
+    }
+    print(branch + " " + s.object)
+    0
+}

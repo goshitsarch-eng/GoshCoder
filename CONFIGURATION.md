@@ -130,6 +130,20 @@ Git registers a detached worktree in the original repository. GoshCoder checks t
 
 Save any edits you want to keep. From the original checkout, inspect `git worktree list` and use `git worktree remove "$parent/review"` when finished. If creation was interrupted, inspect both the destination and the worktree list before retrying. GoshCoder leaves partial worktrees in place and refuses to overwrite existing destinations.
 
+### Fast-forward the selected local branch
+
+When starting a mission that should advance an existing branch, supply its literal name as the target. After export and review, run the following from the private workspace, replacing `trunk` with that exact name.
+
+```sh
+goshcoder integrate trunk
+```
+
+This command is explicit permission to update that one local branch. The branch must be free in **every** worktree, including your original checkout. Keep the repository idle during integration. In particular, do not add, remove or move worktrees concurrently. If your target is checked out or your team requires merge hooks, keep the exported branch and use your normal integration process. GoshCoder disables hooks and never switches, resets or pushes your branch.
+
+The controller checks the verified export and original base under Git reference locks. Any competing target commit requires reconciliation. Detached or symbolic targets, missions started with `HEAD`, inaccessible worktrees and in-progress Git operations are excluded. This operation supports up to eight registered worktrees with Git's file-based ref storage. GoshCoder holds existing worktree HEADs with Git verification transactions and checks the worktree list again before committing. Git has no transaction that also freezes worktree registration.
+
+If interrupted, inspect the target with `git rev-parse refs/heads/trunk` in the source repository. Repeating the same command accepts an already integrated result only when it still exactly matches the verified commit.
+
 ### When the source advances
 
 From the merged workspace, run `goshcoder reconcile /absolute/path/to/new-workspace`. Choose an unused path outside both repositories. This checks the previous approval, compares the old base, approved result and new source per writable path, and creates a private draft at the new source revision. If every change is already present, no draft is needed.

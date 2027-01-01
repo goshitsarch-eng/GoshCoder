@@ -118,7 +118,10 @@ fn exportBranch() i32 {
     const operation = if existing == "" { "create" } else { "verify" }
     const transaction = "start\nverify " + key + " " + s.base + "\noption no-deref\n" +
         operation + " " + branch + " " + s.object + "\nprepare\n"
-    if !publishBranch(repo, branch, transaction, existing == "") {
+    const spec = publication {
+        repo = repo branch = text.Copy(branch) request = transaction creating = existing == ""
+    }
+    if !publishBranch(spec, 0) {
         print("Export refused. Check the source, destination, worktrees and Git locks.")
         return 6
     }
@@ -142,7 +145,23 @@ fn exportDestination(repo String, branch String, creating bool) bool {
     true
 }
 
-fn publishBranch(repo String, branch String, request String, creating bool) bool {
+struct publication {
+    repo String
+    branch String
+    request String
+    creating bool
+    witness String = ""
+    roots String = ""
+}
+
+// For integration, nest up to eight verify-only transactions on existing
+// checkout HEADs. The innermost transaction alone can update a branch.
+fn publishBranch(spec publication, depth usize) bool {
+    const roots = split.Lines(spec.roots)
+    const holding = spec.roots != "" && depth < len(roots)
+    const repo = if holding { text.Copy(roots[depth]) } else { text.Copy(spec.repo) }
+    const request = if holding { headRequest(repo) } else { text.Copy(spec.request) }
+    if request == "" return false
     const options = process.Options {
         WorkingDirectory = .None
         InheritEnvironment = false
@@ -151,7 +170,7 @@ fn publishBranch(repo String, branch String, request String, creating bool) bool
     const created = process.Open("/usr/bin/git", $options) else { return false }
     var cmd = created
     if !gitOptions(&cmd, "/usr/bin/git") return false
-    for arg in ["-C", text.Copy(repo), "update-ref", "--stdin"] {
+    for arg in ["-C", text.Copy(repo), "update-ref", "-m", "GoshCoder local update", "--stdin"] {
         cmd.AddArgument(arg) else { return false }
     }
     for env in ["PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"] {
@@ -162,7 +181,7 @@ fn publishBranch(repo String, branch String, request String, creating bool) bool
     const process.Child { Stdin Stdout Stderr Controller Waiter } = child
     const Channel { sender receiver } = channel<bool>(1)
     const watch = spawn exportDeadline($Controller, $receiver)
-    const committed = exchangeRefs($Stdin, $Stdout, request, repo, branch, creating)
+    const committed = exchangeRefs($Stdin, $Stdout, request, spec, depth, holding)
     const exit = spawn process.Wait($Waiter)
     const result = $exit.wait()
     const finished = spawn finishExport($sender)
@@ -179,9 +198,9 @@ fn exchangeRefs(
     $input own process.Writer,
     $output own process.Reader,
     request String,
-    repo String,
-    branch String,
-    creating bool
+    spec publication,
+    depth usize,
+    holding bool
 ) bool {
     const send = spawn process.Write($input, bytes.FromText(request))
     const process.WriteOutcome { Writer Value } = $send.wait()
@@ -195,7 +214,12 @@ fn exchangeRefs(
         const response = option else { return false }
         if response != expected return false
     }
-    if !exportDestination(repo, branch, creating) return false
+    if holding {
+        if !publishBranch(spec, depth + 1) return false
+    } else {
+        if !exportDestination(spec.repo, spec.branch, spec.creating) return false
+        if spec.witness != "" && !integrationReady(spec) return false
+    }
     const submit = spawn process.Write($Writer, bytes.FromText("commit\n"))
     const process.WriteOutcome { Writer as last Value as sent } = $submit.wait()
     sent else { return false }
