@@ -30,24 +30,26 @@ fn validRoutes() bool {
     if exists("policy/tokens") && !validTokens() return false
     for role in ["lead", "coder", "advisor", "specialist", "arbitrator"] {
         const parts = split.Fields(roleSettings(role))
-        if hostPlatform() == 3 && len(parts) > 0 && !transportKnown(parts[0]) return false
-        if len(parts) > 0 && installedAdapter(parts[0]) {
-            if len(parts) != 2 || !validSegment(parts[1]) return false
-            if !exists(clientPolicy(parts[0])) return false
-            if boxedAdapter(parts[0]) && !clientScopeValid(parts[0], parts[1]) return false
-            if role == "coder" && projectMode() && parts[0] != "@codex" &&
-                exists("policy/structured") return false
-            continue
-        }
-        if len(parts) > 0 && directAdapter(parts[0]) {
-            if !paidRoute(role, parts) return false
-            continue
-        }
-        if len(parts) == 0 || !extended(parts[0]) continue
-        if len(parts) != 3 || !exists("policy/models") return false
-        if !validSegment(text.Replace(parts[1], ":", "_")) return false
+        if !validRoleRoute(role, parts) return false
     }
     true
+}
+
+fn validRoleRoute(role String, parts [String]) bool {
+    if len(parts) == 0 return true
+    if hostPlatform() == 3 && !transportKnown(parts[0]) return false
+    if installedAdapter(parts[0]) {
+        if len(parts) != 2 || !validSegment(parts[1]) return false
+        if !exists(clientPolicy(parts[0])) return false
+        if boxedAdapter(parts[0]) && !clientScopeValid(parts[0], parts[1]) return false
+        if role == "coder" && projectMode() && parts[0] != "@codex" &&
+            exists("policy/structured") return false
+        return true
+    }
+    if directAdapter(parts[0]) return paidRoute(role, parts)
+    if !extended(parts[0]) return true
+    if len(parts) != 3 || !exists("policy/models") return false
+    validSegment(text.Replace(parts[1], ":", "_"))
 }
 
 fn wireBody(provider String, model String, system String, input String) String {

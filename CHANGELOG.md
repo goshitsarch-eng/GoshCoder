@@ -15,3 +15,9 @@ Advanced team settings include optional review and dispute routes. You can requi
 Direct Google Vertex AI and Amazon Bedrock routes require explicit regional pins. HTTP roles can have separate request, output and deadline limits. After export, you can inspect a detached worktree or explicitly fast-forward an idle target branch.
 
 Project mode is currently verified on Debian 13 x86-64. Read the [limits](docs/reference.md#limits) and [security boundaries](SECURITY-REVIEW.md) before use. Development builds have no guaranteed journal upgrade path.
+
+The wizard can configure direct HTTPS providers and pinned installed clients, reserve spending limits and select read-only committed references. The Linux adapters include Gemini CLI and GitHub Copilot CLI. Inspect the effective routing with `team --json`.
+
+Built-in project model routes now require structured decisions during disputes. The controller can clarify vague rejections, retry interrupted checks on the recorded tree and use the Lead for temporary Arbitrator outages when explicitly authorized. A repeated run also checks that a historical merge still has its approved evidence.
+
+A Windows x64 ZIP supports local Git missions with HTTP roles. Content checks can compare exact text and JSON fields directly from Git. Shell checks on Windows require WSL 2. See [the Windows instructions](INSTALL.md#windows-x86-64) for qualification limits.
