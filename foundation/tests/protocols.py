@@ -76,6 +76,118 @@ class Wire(unittest.TestCase):
         self.call('setup',False)
 
 
+class TwoModels(unittest.TestCase):
+    setUp = integration.Mission.setUp
+    call = integration.Mission.call
+    start = integration.Mission.start
+    git = integration.Mission.git
+    unchanged = integration.Mission.unchanged
+
+    def exercise(self, *, finance='', caps='', expected=3, reject=False):
+        (self.root/'policy/advisor').unlink()
+        seen = []
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                data = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                seen.append((data['model'], data['messages'], self.headers))
+                system, prompt = data['messages']
+                if data['model'] == 'builder':
+                    reply = '42' if not reject or 'missing requirement' in prompt['content'] else '41'
+                elif 'EVIDENCE' in prompt['content']:
+                    reply = 'APPROVE' if '\n42\n' in prompt['content'] else 'missing requirement'
+                else:
+                    reply = 'Return the correct sum.'
+                payload = dict(model=data['model'], provider='fixture', usage={'total_tokens': 7},
+                               choices=[dict(message={'content': reply}, finish_reason='stop')])
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(payload).encode())
+
+        with http.server.HTTPServer(('127.0.0.1', 0), Handler) as server:
+            thread = threading.Thread(target=server.serve_forever, args=(0.02,), daemon=True)
+            thread.start()
+            try:
+                opts = {}
+                if caps:
+                    opts['caps'] = caps
+                self.start(lead=f'@openai-local planner {server.server_port}',
+                           coder=f'@openai-local builder {server.server_port}',
+                           models='lead @openai-local planner fixture\ncoder @openai-local builder fixture',
+                           verify='grep -Eq "^4[12]$" "$1"',
+                           finance=finance or 'mission 10\nlead 2 6\ncoder 1 4\nprovider.fixture 10',
+                           **opts)
+                self.call('run', expected > 2)
+            finally:
+                server.shutdown()
+                thread.join()
+
+        self.assertEqual([x[0] for x in seen], ['planner', 'builder', 'planner', 'builder', 'planner'][:expected])
+        for name, messages, headers in seen:
+            self.assertEqual(headers['X-GoshCoder-Provider'], 'fixture')
+            self.assertEqual(headers['X-GoshCoder-Max-MicroUSD'], '2' if name == 'planner' else '1')
+            self.assertEqual(len(messages), 2)
+        self.assertIn(f'Known tokens {7*expected}', self.call('usage'))
+        if expected > 2:
+            self.assertNotEqual(seen[0][1][0], seen[2][1][0])
+            self.assertIn('exit=0', seen[2][1][1]['content'])
+            self.assertIn('reviewing', self.call('history'))
+            self.assertEqual(self.git('show', 'main:solution.txt'), '42')
+        else:
+            self.unchanged()
+            self.assertFalse((self.m/'input-9').exists())
+
+    def test_lead_reviews_and_corrects(self):
+        self.exercise(reject=True, expected=5)
+        self.assertIn('Reserved 8 / 10', self.call('usage'))
+
+    def test_review_shares_lead_budget(self):
+        self.exercise(finance='mission 10\nlead 2 2\ncoder 1 4', expected=2)
+
+    def test_review_respects_shared_model_cost(self):
+        self.exercise(finance='mission 10\nlead 2 6\ncoder 1 4\nmodel.planner 2', expected=2)
+
+    def test_review_respects_shared_model_requests(self):
+        self.exercise(caps='model.planner 1', expected=2)
+
+    def test_coder_cannot_be_lead_even_with_separate_advisor(self):
+        policy = self.root/'policy'
+        (policy/'lead').write_bytes((policy/'coder').read_bytes())
+        self.call('setup', False)
+        self.assertFalse(self.m.exists())
+
+    def test_missing_reviewer_is_not_an_empty_reviewer(self):
+        policy = self.root/'policy'
+        (policy/'advisor').write_text('')
+        self.call('setup', False)
+        self.assertFalse(self.m.exists())
+
+    def test_direct_routes_require_matching_pins_and_positive_ceiling(self):
+        policy = self.root/'policy'
+        (policy/'advisor').unlink()
+        config = {'lead': '@responses planner https://api.openai.com',
+                  'models': 'lead @responses planner api.openai.com',
+                  'finance': 'mission 100\nlead 2 4\ncoder 1 5', 'tokens': '8192 128'}
+        for key, value in config.items():
+            (policy/key).write_text(value)
+        for field, value in [('lead', '@responses planner https://api.openai.com.invalid'),
+                             ('lead', '@responses planner http://api.openai.com'),
+                             ('models', 'lead @responses planner wrong'),
+                             ('finance', 'mission 100\nlead 0 5\ncoder 1 5'),
+                             ('tokens', '0 1'), ('tokens', '')]:
+            with self.subTest(field=field):
+                (policy/field).write_text(value)
+                self.call('setup', False)
+                self.assertFalse(self.m.exists())
+                (policy/field).write_text(config[field])
+        self.call('setup')  # Never issue a real provider request.
+        (policy/'tokens').write_text('8192 256')
+        self.assertIn('Policy changed', self.call('step', False))
+        self.assertFalse((self.m/'input-2').exists())
+
+
 for transport in CASES:
     setattr(Wire,'test_'+transport[1:-6],lambda self,t=transport:self.exercise(t))
 

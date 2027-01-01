@@ -3,7 +3,7 @@ import std.parse
 import std.split
 import std.text
 
-// Fixed upper bounds in millionths of a USD. At most 100 reservations.
+// Fixed upper bounds in millionths of a USD. At most 1000 reservations.
 fn money(raw String) Option<u64> {
     if text.ByteLen(raw) > 13 return .None
     const value = parse.U64(raw) else { return .None }
@@ -13,7 +13,7 @@ fn money(raw String) Option<u64> {
 
 fn chargeKey(key String) bool {
     key == "mission" || key == "sandbox" || key == "@native" ||
-        transportKnown(key) || providerCap(key)
+        key == "@codex" || transportKnown(key) || providerCap(key) || modelCap(key)
 }
 
 fn validRow(row [String]) bool {
@@ -39,10 +39,20 @@ fn financialPolicy() String {
     if !text.Contains(keys, " mission ") return ""
     for role in ["lead", "coder", "advisor", "specialist", "arbitrator"] {
         if role == "specialist" && !paired() continue
-        if role == "arbitrator" && !exists("policy/arbitrator") continue
+        if physicalRole(role) != role continue
         if !text.Contains(keys, " " + role + " ") return ""
     }
     digest(raw)
+}
+
+// A logical role can have its own allocation. Without one it draws from
+// the same cumulative ceiling as the physical connection, including retries.
+fn allocation(role String) String {
+    const route = physicalRole(role)
+    if route == role return text.Copy(role)
+    const ownPrice = term(role, 1) else { return route }
+    discard ownPrice
+    text.Copy(role)
 }
 
 fn term(key String, column usize) Option<u64> {
@@ -63,9 +73,9 @@ fn reserved(s state, key String) Option<u64> {
         if len(fields) != 10 || fields[6] != "reserved" return .None
         const role = roleOf(fields[1])
         const amount = money(fields[8]) else { return .None }
-        const expected = term(role, 1) else { return .None }
+        const expected = term(allocation(role), 1) else { return .None }
         if expected != amount || billingGroup(role) != fields[7] return .None
-        if key == "mission" || key == role || key == fields[7] || key == providerKey(role) {
+        if key == "mission" || key == allocation(role) || matchesCap(key, role) {
             total += amount
         }
     }
@@ -76,12 +86,15 @@ fn reservation(s state, role String, label String) Option<String> {
     const detail = "reserved " + label
     if !exists("policy/finance") return .Some(detail)
     if fingerprint() != s.policy return .None
-    const price = term(role, 1) else { return .None }
-    for key in ["mission", text.Copy(role), text.Copy(label), providerKey(role)] {
+    const account = allocation(role)
+    const price = term(account, 1) else { return .None }
+    const keys = ["mission", text.Copy(account), text.Copy(label),
+        providerKey(role), modelKey(role)]
+    for key in keys {
         if key == "" continue
-        const column usize = if key == role { 2 } else { 1 }
+        const column usize = if key == account { 2 } else { 1 }
         const cap = term(key, column) else {
-            if key == label || key == providerKey(role) continue
+            if key == label || key == providerKey(role) || key == modelKey(role) continue
             return .None
         }
         const spent = reserved(s, key) else { return .None }
@@ -120,7 +133,7 @@ fn financeReport(s state) String {
 fn providerId(role String) String {
     for line in split.Lines(read("policy/models")) {
         const parts = split.Fields(line)
-        if len(parts) == 4 && parts[0] == role return text.Copy(parts[3])
+        if len(parts) == 4 && parts[0] == physicalRole(role) return text.Copy(parts[3])
     }
     ""
 }
@@ -129,6 +142,21 @@ fn providerKey(role String) String {
     const name = providerId(role)
     if name == "" return ""
     "provider." + name
+}
+
+fn modelKey(role String) String {
+    const parts = split.Fields(roleSettings(role))
+    if len(parts) < 2 return ""
+    if parts[0] != "@codex" && !transportKnown(parts[0]) return ""
+    "model." + parts[1]
+}
+
+fn modelCap(key String) bool {
+    if !text.StartsWith(key, "model.") return false
+    for role in ["lead", "coder", "advisor", "specialist", "arbitrator"] {
+        if modelKey(role) == key return true
+    }
+    false
 }
 
 fn providerCap(key String) bool {
@@ -141,6 +169,6 @@ fn providerCap(key String) bool {
 
 fn limitHeader(role String) String {
     if !exists("policy/finance") return "X-GoshCoder-Billing: local"
-    const amount = term(role, 1) else { return "X-GoshCoder-Billing: denied" }
+    const amount = term(allocation(role), 1) else { return "X-GoshCoder-Billing: denied" }
     f"X-GoshCoder-Max-MicroUSD: ${amount}"
 }

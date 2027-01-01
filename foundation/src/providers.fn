@@ -21,33 +21,47 @@ fn property($value json.Value, key String) json.Value {
     }
 }
 
-fn content($value json.Value) String {
-    const message = property($value, "message")
-    match property($message, "content") {
-        Text(body): body
-        _: ""
+// A partial or refused answer must not act as a review verdict. Existing
+// loopback gateways may omit completion metadata, but never contradict it.
+fn optionalStop(&fields json.Object, key String, required bool) bool {
+    const stop = fields.Take(key) else { return !required }
+    match stop { Text(reason): reason == "stop" _: false }
+}
+
+fn messageText($value json.Value, ollama bool, strict bool) String {
+    const item = match value { Object(fields): fields _: { return "" } }
+    var fields = item
+    if ollama {
+        if const done = fields.Take("done") {
+            match done { Bool(flag): { if !flag return "" } _: { return "" } }
+        }
+        if !optionalStop(&fields, "done_reason", false) return ""
+    } else if !optionalStop(&fields, "finish_reason", strict) { return "" }
+    const message = fields.Take("message") else { return "" }
+    const object = match message { Object(data): data _: { return "" } }
+    var blocks = object
+    for key in ["refusal", "tool_calls", "function_call"] {
+        if const extra = blocks.Take(key) {
+            match extra { Null: {} _: { return "" } }
+        }
     }
+    const content = blocks.Take("content") else { return "" }
+    match content { Text(body): body _: "" }
 }
 
 fn decode(provider String, response String) String {
-    if extended(provider) return wireReply(provider, response)
+    const wire = protocol(provider)
+    if extended(wire) return wireReply(wire, response)
     const root = json.Parse(response) else { return "" }
-    if provider == "@ollama" return content($root)
-    if provider != "@openai-local" return ""
-    match property($root, "choices") {
-        Array(list): {
-            var items = list
-            if items.Len() != 1 return ""
-            const choice = items.PopFront() else { return "" }
-            content($choice)
-        }
-        _: ""
-    }
+    if wire == "@ollama" return messageText($root, true, false)
+    if wire != "@openai-local" return ""
+    messageText(firstBlock($root, "choices"), false, origin(provider) != "")
 }
 
 fn instruction(role String) String {
+    if projectMode() && role == "coder" return projectInstruction()
     match role {
-        "lead": "Plan this assignment. Include scope, acceptance, risks and dependencies."
+        "lead": "Plan in at most 100 words. Include scope, acceptance, risks and dependencies."
         "coder" | "specialist": "Return only your complete replacement file. No markdown."
         "arbitrator": "Assess the findings and suggest corrections. No authority to approve."
         "advisor": "Review independently. Reply APPROVE alone or give blocking findings."
@@ -55,25 +69,40 @@ fn instruction(role String) String {
     }
 }
 
-fn modelCall(role String, config String, input String, seq u64) outcome {
-    const parts = split.Fields(config)
-    if len(parts) != 3 || instruction(role) == "" return failed()
-    if !pinned(role, parts[0], parts[1]) return failed()
+fn loopbackCall(role String, parts [String], path String) outcome {
     const port = parse.U64(parts[2]) else { return failed() }
     if port < 1024 || port > 65535 return failed()
     const endpoint = transportPath(parts[0], parts[1])
     if endpoint == "" return failed()
     const url = f"http://127.0.0.1:${port}" + endpoint
-    const request = wireBody(parts[0], parts[1], instruction(role), input)
-    const path = f"mission/request-${seq}"
-    if !write(path, request) return failed()
-    const result = execute("/usr/bin/curl", ["-q", "--noproxy", "*", "--fail", "--silent",
-            "--max-time", "60", "-H", "Content-Type: application/json", "--data-binary", "@" + path,
+    const result = execute("/usr/bin/curl", ["-q", "--noproxy", "*", "--silent",
+            "--write-out", "\n%{response_code}", "--max-time", "60",
+            "-H", "Content-Type: application/json", "--data-binary", "@" + path,
             "-H", "X-GoshCoder-Provider: " + providerId(role), "-H", limitHeader(role),
             text.Copy(url)], 61000)
-    if result.code != 0 || !responseBound(role, result.body) return failed()
-    if !confirmsModel(result.body, parts[1], exists("policy/models")) return failed()
-    const counts = reportedTokens(parts[0], result.body)
+    httpOutcome(result)
+}
+
+fn modelCall(role String, config String, input String, seq u64) outcome {
+    const parts = split.Fields(config)
+    if len(parts) != 3 || instruction(role) == "" return failed()
+    if !pinned(role, parts[0], parts[1]) return failed()
+    const wire = protocol(parts[0])
+    const remote = origin(parts[0]) != ""
+    const body = wireBody(wire, parts[1], instruction(role), input)
+    const request = if remote { remoteRequest(role, parts[0], body) } else { text.Copy(body) }
+    const path = f"mission/request-${seq}"
+    if request == "" || !write(path, request) return failed()
+    const result = if remote { httpsCall(role, parts, path) }
+    else { loopbackCall(role, parts, path) }
+    if result.code != 0 return outcome { code = result.code body = "" }
+    if remote {
+        if !remoteModel(parts[0], parts[1], result.body) return failed()
+    } else {
+        if !responseBound(role, result.body) return failed()
+        if !confirmsModel(result.body, parts[1], exists("policy/models")) return failed()
+    }
+    const counts = reportedTokens(wire, result.body)
     if !write(f"mission/tokens-${seq}", counts) return failed()
     const response = decode(parts[0], result.body)
     if response == "" return failed()

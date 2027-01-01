@@ -1,0 +1,44 @@
+package gosh.coder
+import std.json
+import std.text
+
+test "review requires a finished text message" {
+    const answer = "{\"content\":\"APPROVE\"}"
+    const choice = "{\"choices\":[{\"message\":" + answer
+    for reason in ["length", "content_filter", "tool_calls"] {
+        const body = choice + ",\"finish_reason\":" + quote(reason) + "}]}"
+        expect(decode("@openai-local", body) == "")
+    }
+    expect(decode("@chat", choice + "}]}") == "")
+    expect(decode("@chat", choice + ",\"finish_reason\":\"stop\"}]}") == "APPROVE")
+    const refusal = "{\"choices\":[{\"message\":{\"content\":\"APPROVE\",\"refusal\":\"No\"}}]}"
+    expect(decode("@openai-local", refusal) == "")
+    expect(decode("@ollama", "{\"done\":false,\"message\":" + answer + "}") == "")
+}
+
+test "reasoning items cannot approve or introduce tools" {
+    const prefix = "{\"status\":\"completed\",\"output\":["
+    const body = "{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}"
+    const raw = prefix + "{\"type\":\"reasoning\"}," + body + "]}"
+    expect(decode("@responses", raw) == "ok")
+    expect(decode("@responses", text.Replace(raw, "reasoning", "function_call")) == "")
+    expect(decode("@responses", prefix + body + "," + body + "]}") == "")
+}
+
+test "paid requests carry the configured output ceiling" {
+    for adapter in ["@responses", "@chat", "@gemini", "@anthropic", "@mistral", "@openrouter"] {
+        const wire = protocol(adapter)
+        const raw = wireBody(wire, "test", "guide", "test")
+        const request = boundedBody(adapter, raw, 512, "upstream")
+        const root = json.Parse(request) else { expect(false) return }
+        discard root
+        expect(text.Contains(request, ":512"))
+        expect(!text.Contains(request, "4096"))
+        if adapter == "@openrouter" {
+            expect(text.Contains(request, "\"allow_fallbacks\":false"))
+            expect(text.Contains(request, "\"only\":[\"upstream\"]"))
+        }
+    }
+    expect(remoteModel("@gemini", "test", "{\"modelVersion\":\"test\"}"))
+    expect(!remoteModel("@gemini", "test", "{\"modelVersion\":\"other\"}"))
+}

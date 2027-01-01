@@ -13,7 +13,7 @@ fn pinned(role String, transport String, model String) bool {
         const parts = split.Fields(line)
         if len(parts) == 0 continue
         if len(parts) != 3 && len(parts) != 4 return false
-        if parts[0] != role continue
+        if parts[0] != physicalRole(role) continue
         if parts[1] != transport || parts[2] != model return false
         matches += 1
     }

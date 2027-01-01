@@ -19,7 +19,7 @@ fn transportPath(provider String, model String) String {
 }
 
 fn transportKnown(provider String) bool {
-    transportPath(provider, "model") != ""
+    origin(provider) != "" || transportPath(provider, "model") != ""
 }
 
 fn extended(provider String) bool {
@@ -27,8 +27,13 @@ fn extended(provider String) bool {
 }
 
 fn validRoutes() bool {
+    if exists("policy/tokens") && !validTokens() return false
     for role in ["lead", "coder", "advisor", "specialist", "arbitrator"] {
-        const parts = split.Fields(read("policy/" + role))
+        const parts = split.Fields(roleSettings(role))
+        if len(parts) > 0 && origin(parts[0]) != "" {
+            if !paidRoute(role, parts) return false
+            continue
+        }
         if len(parts) == 0 || !extended(parts[0]) continue
         if len(parts) != 3 || !exists("policy/models") return false
         if !validSegment(text.Replace(parts[1], ":", "_")) return false
@@ -83,8 +88,7 @@ fn firstBlock($value json.Value, key String) json.Value {
 fn completedReply(provider String, raw String) bool {
     const root = json.Parse(raw) else { return false }
     match provider {
-        "@responses-local" | "@azure-local": stringField($root, "status") == "completed" &&
-            validOutput(raw)
+        "@responses-local" | "@azure-local": stringField($root, "status") == "completed"
         "@anthropic-local": stringField($root, "stop_reason") == "end_turn" &&
             validBlock(raw, "content", "text")
         "@google-local" | "@vertex-local": {
@@ -104,11 +108,7 @@ fn wireReply(provider String, raw String) String {
     if !completedReply(provider, raw) return ""
     const root = json.Parse(raw) else { return "" }
     match provider {
-        "@responses-local" | "@azure-local": {
-            const item = firstBlock($root, "output")
-            const block = firstBlock($item, "content")
-            stringField($block, "text")
-        }
+        "@responses-local" | "@azure-local": responseText(property($root, "output"))
         "@anthropic-local": stringField(firstBlock($root, "content"), "text")
         "@google-local" | "@vertex-local": {
             const item = firstBlock($root, "candidates")
@@ -159,10 +159,36 @@ fn validBlock(raw String, array String, kind String) bool {
     stringField($block, "type") == kind
 }
 
-fn validOutput(raw String) bool {
-    if !validBlock(raw, "output", "message") return false
-    const root = json.Parse(raw) else { return false }
-    const item = firstBlock($root, "output")
-    const content = firstBlock($item, "content")
-    stringField($content, "type") == "output_text"
+// Reasoning items are not user-visible messages. Accept just one final
+// assistant output, ignoring preceding reasoning but never tool requests.
+fn responseText($value json.Value) String {
+    const list = match value { Array(items): items _: { return "" } }
+    var outputs = list
+    while outputs.Len() > 0 {
+        const item = outputs.PopFront() else { return "" }
+        const object = match item { Object(data): data _: { return "" } }
+        var fields = object
+        const kind = fields.Take("type") else { return "" }
+        match kind {
+            Text(name): {
+                if name == "reasoning" continue
+                if name != "message" || outputs.Len() != 0 return ""
+            }
+            _: { return "" }
+        }
+        if const status = fields.Take("status") {
+            match status {
+                Text(stateName): { if stateName != "completed" return "" }
+                _: { return "" }
+            }
+        }
+        const blocks = fields.Take("content") else { return "" }
+        const block = match one($blocks) { Object(data): data _: { return "" } }
+        var content = block
+        const tag = content.Take("type") else { return "" }
+        match tag { Text(tagName): { if tagName != "output_text" return "" } _: { return "" } }
+        const message = content.Take("text") else { return "" }
+        return match message { Text(body): body _: "" }
+    }
+    ""
 }
