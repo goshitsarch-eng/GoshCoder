@@ -1,0 +1,220 @@
+package gosh.coder
+import std.fs
+import std.parse
+import std.split
+import std.text
+
+// Only a skill's root document is eligible in an otherwise hidden directory.
+// Never relax the writable scope or interpret the document as a command.
+fn skillDocument(path String) bool {
+    if !text.EndsWith(path, "/SKILL.md") || text.ByteLen(path) > 1024 return false
+    const parts = split.Split(path, "/")
+    if len(parts) != 4 || parts[1] != "skills" || !validSegment(parts[2]) return false
+    match parts[0] {
+        ".agents" | ".opencode" | ".claude" | ".codex": true
+        _: false
+    }
+}
+
+fn validReference(path String) bool {
+    validName(path) || skillDocument(path)
+}
+
+fn referenceText(base String, path String) Option<String> {
+    if !validReference(path) return .None
+    const body = original(base, path) else { return .None }
+    if text.ByteLen(body) > 262144 return .None
+    for i in 0..text.ByteLen(body) {
+        const byte = text.ByteAt(body, i) else { return .None }
+        if byte == 0 return .None
+    }
+    .Some(body)
+}
+
+// Used for both preflight edits and every later reconstruction of the prompt.
+fn referenceBundle(base String, names String) Option<String> {
+    if text.ByteLen(names) > 16400 return .None
+    const files = split.Lines(names)
+    if len(files) == 0 || len(files) > 16 return .None
+    var seen = "\n"
+    var result = ""
+    for path in files {
+        if projectMode() && inScope(path, false) return .None
+        if path == scope() || path == secondary() return .None
+        if text.Contains(seen, "\n" + path + "\n") return .None
+        seen += path + "\n"
+        const source = referenceText(base, path) else { return .None }
+        result += "\nREFERENCE " + quote(path) + "\n" + quote(source) + "\n"
+        if text.ByteLen(result) > 262144 return .None
+    }
+    if result == "" return .None
+    .Some(result)
+}
+
+fn appliesToScope(path String, file String) bool {
+    if path == file return true
+    if !text.EndsWith(path, "/" + file) return false
+    const end = text.ByteLen(path) - text.ByteLen(file)
+    const prefix = text.Slice(path, 0, end) else { return false }
+    for entry in split.Lines(fileList()) {
+        if text.StartsWith(fileKey(entry), prefix) return true
+    }
+    false
+}
+
+fn discoveryKind(path String) String {
+    if skillDocument(path) return "skill"
+    if text.StartsWith(path, "skills/") && text.EndsWith(path, "/SKILL.md") return "skill"
+    if appliesToScope(path, "AGENTS.md") return "instructions"
+    for file in ["Makefile", "CMakeLists.txt", "foundation.package", "pyproject.toml",
+        "package.json", "Cargo.toml", "go.mod", "Gemfile", "pom.xml", "build.gradle"] {
+        if appliesToScope(path, file) return "build"
+    }
+    ""
+}
+
+fn selectedReferences(machine bool) String {
+    var body = ""
+    for path in split.Lines(contextNames()) {
+        if path == "" continue
+        if !validReference(path) continue
+        if machine {
+            if body != "" { body += "," }
+            body += quote(path)
+        } else {
+            body += "  " + path + "\n"
+        }
+    }
+    body
+}
+
+fn inventory(base String, machine bool) i32 {
+    const tree = execute("/usr/bin/git", ["ls-tree", "-r", text.Copy(base)], 15000)
+    if tree.code != 0 {
+        print("Cannot list snapshot within capture limits. Use a scoped search.")
+        return 1
+    }
+    var rows = ""
+    for line in split.Lines(tree.body) {
+        if !text.StartsWith(line, "100644 blob ") continue
+        const pair = text.Cut(line, "\t") else { continue }
+        const path = text.Copy(pair.After)
+        const kind = discoveryKind(path)
+        if kind == "" || !validReference(path) continue
+        if machine {
+            if rows != "" { rows += "," }
+            rows += "{\"kind\":" + quote(kind) + ",\"path\":" + quote(path) + "}"
+        } else {
+            rows += "  " + cell(kind, 14) + path + "\n"
+        }
+    }
+    if machine {
+        print("{\"base\":" + quote(base) + ",\"selected\":[" + selectedReferences(true) +
+            "],\"discovered\":[" + rows + "]}")
+        return 0
+    }
+    print("Committed snapshot  " + base)
+    print("Applicable instructions, project skills and build files\n" + rows)
+    print("Selected read-only references for model requests\n" + selectedReferences(false))
+    print("Inspect with discover show PATH. Before setup, use discover attach PATH... or clear.")
+    0
+}
+
+// Report only path and matching line count. Content requires a separate show.
+fn searchMatch(row String, base String) bool {
+    const revision = text.Cut(row, ":") else { return false }
+    if revision.Before != base return false
+    const entry = text.Cut(revision.After, ":") else { return false }
+    const n = parse.U64(entry.After) else { return false }
+    if n == 0 || !validReference(entry.Before) return false
+    print(entry.Before + f"  ${n}")
+    true
+}
+
+fn searchCommit(args [String], base String) i32 {
+    if len(args) < 3 || len(args) > 4 return 2
+    const needle = text.Copy(args[2])
+    if text.Trim(needle) == "" || text.ByteLen(needle) > 256 return 2
+    if text.Contains(needle, "\n") || text.Contains(needle, "\r") return 2
+    const path = if len(args) == 4 { text.Copy(args[3]) } else { "." }
+    if len(args) == 4 && !validReference(path) return 2
+    const hits = execute("/usr/bin/git", ["--literal-pathspecs", "grep", "--no-textconv",
+            "--no-color", "--threads=1", "-I", "-c", "-F", "-e", text.Copy(needle),
+            text.Copy(base), "--", text.Copy(path)], 15000)
+    if hits.code != 0 && hits.code != 1 {
+        print("Search failed. Narrow the search to one file or directory.")
+        return 1
+    }
+    var found = false
+    for row in split.Lines(hits.body) {
+        if searchMatch(row, base) { found = true }
+    }
+    if !found { print("No matching paths") return 1 }
+    0
+}
+
+fn inspectReference(path String, base String) i32 {
+    const body = referenceText(base, path) else {
+        print("Use a regular UTF-8 text file from the committed snapshot.")
+        return 1
+    }
+    for line in split.Lines(body) { print(safe(line, 262144)) }
+    0
+}
+
+fn selectReferences(args [String], base String) i32 {
+    if exists("mission") {
+        print("References are locked after setup. Create another workspace to change them.")
+        return 1
+    }
+    if args[1] == "clear" {
+        if len(args) != 2 return 2
+        if exists("policy/context") {
+            fs.RemoveFile("policy/context") else { return 1 }
+        }
+        print("Read-only references cleared. Writable scope unchanged.")
+        return 0
+    }
+    if len(args) < 3 || len(args) > 18 return 2
+    var selected = contextNames()
+    if exists("policy/context") && selected == "" return 1
+    for i in 2..len(args) {
+        if !validReference(args[i]) return 2
+        if selected != "" { selected += "\n" }
+        selected += args[i]
+    }
+    const refs = referenceBundle(base, selected) else {
+        print("Check paths, duplicates, scope overlap and the 16-file / 256 KiB reference limit.")
+        return 1
+    }
+    if current() != base return 6
+    if !write("policy/context", selected) return 1
+    print(f"Selected ${text.ByteLen(refs)} bytes of read-only context for model requests.")
+    0
+}
+
+fn discoveryBase() String {
+    const policy = fs.Kind("policy") else { return "" }
+    match policy { Directory: {} _: { return "" } }
+    const context = fs.Kind("policy/context") else { return "" }
+    match context { File: {} Missing: {} _: { return "" } }
+    if !projectMode() || git(["rev-parse", "--is-bare-repository"]) != "true" return ""
+    if exists("mission") {
+        const s = replay(false) else { return "" }
+        return text.Copy(s.base)
+    }
+    current()
+}
+
+fn discover(args [String]) i32 {
+    const modifying = len(args) > 1 && (args[1] == "attach" || args[1] == "clear")
+    if detachInput() != 1 || modifying && lockWorkspace() != 1 return 3
+    const base = discoveryBase()
+    if base == "" { print("Open the private project workspace first.") return 1 }
+    if modifying return selectReferences(args, base)
+    if len(args) == 1 return inventory(base, false)
+    if len(args) == 2 && args[1] == "--json" return inventory(base, true)
+    if args[1] == "search" return searchCommit(args, base)
+    if len(args) == 3 && args[1] == "show" return inspectReference(args[2], base)
+    2
+}
