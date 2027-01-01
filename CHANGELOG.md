@@ -10,4 +10,8 @@ The terminal can amend a mission and request a new plan. A moved source branch c
 
 Use `tasks` to see provisional work and `events --follow` for live JSON output. The dashboard now recalls saved objectives and amendments and searches archived missions. Status explains spending holds before a dispatch. Direct Azure OpenAI Responses routing requires an explicit resource, deployment and model. Child processes no longer inherit extra launcher descriptors.
 
+Advanced team settings include optional review and dispute routes. You can require an objection before editing, limit a change to a single matching fragment, inspect decisions and compare individual acceptance checks. Independent projects can run concurrently and feed a separately reviewed integration draft.
+
+Direct Google Vertex AI and Amazon Bedrock routes require explicit regional pins. HTTP roles can have separate request, output and deadline limits. After export, you can inspect a detached worktree or explicitly fast-forward an idle target branch.
+
 Project mode is currently verified on Debian 13 x86-64. Read the [limits](docs/reference.md#limits) and [security boundaries](SECURITY-REVIEW.md) before use. Development builds have no guaranteed journal upgrade path.

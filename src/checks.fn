@@ -1,0 +1,105 @@
+package gosh.coder
+import std.json
+import std.split
+import std.text
+
+// Emit only commands from a fixed vocabulary. A script body, Make variable
+// or tool setting in the source never becomes an authorization.
+fn projectScripts(name String, body String) String {
+    if name != "Makefile" return npmScripts(body)
+    var rows = ""
+    for targetName in ["check", "lint", "test", "verify", "integration-test"] {
+        if makeTarget(body, targetName) { rows += "make " + targetName + "\n" }
+    }
+    text.Trim(rows)
+}
+
+fn makeTarget(body String, name String) bool {
+    for row in split.Lines(body) {
+        if !text.StartsWith(row, name + ":") continue
+        if !text.StartsWith(row, name + ":=") return true
+    }
+    false
+}
+
+fn npmScripts(body String) String {
+    var rows = ""
+    const manifestJson = json.Parse(body) else { return "" }
+    const members = property($manifestJson, "scripts")
+    var scripts = match members { Object(fields): fields _: { return "" } }
+    for script in ["test", "lint", "typecheck", "build"] {
+        const item = scripts.Take(script) else { continue }
+        match item {
+            Text(value): {
+                if text.Trim(value) != "" { rows += "npm run " + script + "\n" }
+            }
+            _: {}
+        }
+    }
+    text.Trim(rows)
+}
+
+fn suggestedChecks(base String, path String, name String) String {
+    match name {
+        "Makefile" | "package.json": {
+            const body = referenceText(base, path) else { return "" }
+            projectScripts(name, body)
+        }
+        "foundation.package": "foundationc check .\nfoundationc format --check .\n" +
+            "foundationc lint ."
+        "CMakeLists.txt": "cmake -S . -B build && cmake --build build && ctest --test-dir build"
+        "Cargo.toml": "cargo test --offline"
+        "go.mod": "GOPROXY=off go test ./..."
+        "pyproject.toml": "python3 -m pytest"
+        "pom.xml": "mvn -o test"
+        "build.gradle": "gradle --offline test"
+        _: ""
+    }
+}
+
+fn checkHints(base String, path String, machine bool) String {
+    const segments = split.Split(path, "/")
+    const name = text.Copy(segments[len(segments) - 1])
+    const end = text.ByteLen(path) - text.ByteLen(name)
+    const dir = text.Slice(path, 0, end) else { return "" }
+    const prefix = if dir == "" { "" } else { "cd " + dir + " && " }
+    var rows = ""
+    for hint in split.Lines(suggestedChecks(base, path, name)) {
+        if hint == "" continue
+        const cmd = prefix + hint
+        if machine {
+            if rows != "" { rows += "," }
+            rows += "{\"source\":" + quote(path) + ",\"command\":" + quote(cmd) + "}"
+        } else { rows += path + "    " + cmd + "\n" }
+    }
+    rows
+}
+
+fn discoverChecks(base String, args [String]) i32 {
+    const machine = len(args) == 3 && args[2] == "--json"
+    if !machine && len(args) != 2 return 2
+    const tree = execute("/usr/bin/git", ["ls-tree", "-r", text.Copy(base)], 15000)
+    if tree.code != 0 return 1
+    var rows = ""
+    var count u64 = 0
+    for line in split.Lines(tree.body) {
+        if !text.StartsWith(line, "100644 blob ") continue
+        const pair = text.Cut(line, "\t") else { continue }
+        const path = text.Copy(pair.After)
+        if !validName(path) || discoveryKind(path) != "build" continue
+        count += 1
+        if count > 128 return 1
+        const group = checkHints(base, path, machine)
+        if group == "" continue
+        if machine && rows != "" { rows += "," }
+        rows += group
+        if text.ByteLen(rows) > 262144 return 1
+    }
+    if machine {
+        print("{\"base\":" + quote(base) + ",\"suggestions\":[" + rows + "]}")
+    } else {
+        print("Suggestions only. Review targets and sandbox dependencies before editing policy.")
+        print(rows)
+    }
+    0
+}

@@ -35,17 +35,27 @@ fn workerScope(path String, base String, &seen String) String {
     if dir != path || !text.StartsWith(dir, "/") || safe(dir, 8192) != dir return ""
     const s = replayDir(dir + "/mission", false) else { return "" }
     if s.base != base || s.phase == "planned" || !s.hasPlan return ""
+    if terminalPhase(s.phase) && s.phase != "merged" return ""
     if read(dir + "/policy/repository") != read("policy/repository") return ""
     const files = text.Trim(read(dir + "/policy/files"))
     if files == "" || exists(dir + "/mission/stop") || exists(dir + "/mission/pause") return ""
+    if !workerPaths(files, &seen) return ""
+    text.Copy(s.chain)
+}
+
+fn workerPaths(files String, &seen String) bool {
     for row in split.Lines(files) {
         const name = fileKey(row)
-        if !inScope(name, text.StartsWith(row, "-")) return ""
-        const key = text.Lower(name) + "\n"
-        if text.Contains(seen, "\n" + key) return ""
-        seen += key
+        if !inScope(name, text.StartsWith(row, "-")) return false
+        const key = text.Lower(name)
+        for old in split.Lines(seen) {
+            if old == "" continue
+            if old == key || text.StartsWith(old, key + "/") ||
+                text.StartsWith(key, old + "/") return false
+        }
+        seen += key + "\n"
     }
-    text.Copy(s.chain)
+    true
 }
 
 fn workerHeads(args [String], base String) String {
@@ -127,7 +137,7 @@ fn parallel(args [String]) i32 {
     if workers < 1 || workers > 4 return 2
     if detachInput() != 1 || lockWorkspace() != 1 return 3
     if !projectMode() || exists("mission") || exists("policy/transfer") return 1
-    if resolveFirst() || spliceMode() return 1
+    if resolveFirst() || spliceMode() || exists("policy/changes") return 1
     const base = current()
     const policy = fingerprint()
     if base == "" || policy == "" || exists("policy/prior-diff") return 1

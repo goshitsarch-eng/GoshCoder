@@ -77,6 +77,20 @@ else echo 'TASK implement and test all changes'; fi"""
             self.assertEqual(json.loads(self.cli('status','--json',cwd=p))['phase'],'authorized')
         self.assertFalse((self.policy/'transfer').exists())
 
+    def test_existing_draft_and_ancestor_path_collisions_rejected(self):
+        self.setup_group()
+        existing = self.policy/'changes'
+        existing.write_text('preserve draft')
+        self.cli('parallel','2',*self.children,code=1)
+        self.assertEqual(existing.read_text(),'preserve draft')
+        existing.unlink()
+        # Both paths are authorized individually but cannot coexist in one tree.
+        nested = self.root/'subproject'
+        self.prepare(nested,['fees.py/schema'], 'true', 'exit 1')
+        (self.policy/'files').write_text('fees.py\nfees.py/schema')
+        self.cli('parallel','2',self.children[0],nested,code=6)
+        self.assertEqual(json.loads(self.cli('status','--json',cwd=nested))['phase'],'authorized')
+
     def test_unauthorized_or_excess_concurrency(self):
         self.setup_group(authorize=False)
         for workers in ('0','5','-1'):

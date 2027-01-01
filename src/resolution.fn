@@ -21,7 +21,7 @@ fn validResolutionPolicy() bool {
 fn structuredDecision() bool { resolveFirst() || exists("policy/decisions") }
 
 fn awaitingObjection(s state) bool {
-    s.investigate || resolveFirst() && s.completedTasks == 0 && s.opinionAt == 0
+    s.investigate || resolveFirst() && s.opinionAt == 0
 }
 
 fn resolutionPlan() String {

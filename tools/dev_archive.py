@@ -17,6 +17,8 @@ FILES = ('goshcoder', 'LICENSE', 'NOTICE', 'FOUNDATION-LICENSE', 'INSTALL.md',
          'docs/screenshots/project-draft.png', 'docs/screenshots/archive-transcript.png',
          'docs/screenshots/amend.png', 'docs/screenshots/progress.png',
          'docs/screenshots/diff.png', 'docs/screenshots/live-overview.png',
+         'docs/screenshots/advanced.png', 'docs/screenshots/decision.png',
+         'docs/screenshots/extension.png',
          'docs/screenshots/editor.png', 'data/catalog.json', 'data/catalog_extra.json',
          'data/catalog_overrides.json', 'data/catalog_retired.json', 'data/catalog_sources.md')
 

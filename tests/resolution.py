@@ -124,6 +124,24 @@ else echo '{OBJECT}'; fi''')
         self.assertEqual(self.snapshot()['requests'],6)
         self.assertEqual(self.cli('history').count(' opinion-recorded'),1)
 
+    def test_amendment_after_checkpoint_requires_fresh_decision(self):
+        lead = f"""if grep -q 'Actual Git diff' "$1"; then echo APPROVE
+elif grep -q 'OBJECTION OR FAILURE' "$1"; then {projects.emit(ANSWER)}
+else echo 'TASK repair addition'; echo 'TASK add examples'; fi"""
+        coder = f"""if grep -q 'Start your answer with OBJECT' "$1"; then echo '{OBJECT}'
+else {projects.emit(self.files)}; fi"""
+        self.init(coder=coder,lead=lead)
+        (self.policy/'resolve-first').touch()
+        self.start()
+        for _ in range(4):
+            self.cli('step')
+        self.assertEqual(self.snapshot()['phase'],'milestone')
+        self.cli('amend','Include an example with a zero input.')
+        for cmd in ('step','authorize','step'):
+            self.cli(cmd)
+        self.assertEqual(self.snapshot()['phase'],'disputed')
+        self.assertEqual(self.cli('history').count('coder-objection'),2)
+
     def test_policy_and_allowance_guards(self):
         self.prepare()
         marker = self.policy/'resolve-first'

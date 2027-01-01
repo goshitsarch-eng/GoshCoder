@@ -26,8 +26,12 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `history`, `events [--json]`, `logs` | Show the journal or its event summary. JSON events print one object per line and exit. |
 | `events --follow [--after N] [--mission ID]` | Follow published events until the mission reaches a terminal state. |
 | `diff`, `verify`, `review` | Show the candidate diff, latest check or verdict. Verify is an inspection command. |
-| `usage`, `settle EVENT MICROUSD`, `extend-requests COUNT` | Inspect reservations, record a terminal receipt or explicitly add requests. |
+| `usage [--json]`, `settle EVENT MICROUSD`, `extend-requests COUNT [--at CHAIN]` | Inspect reservations, record a terminal receipt or explicitly add requests. |
 | `profile economy\|balanced\|quality\|sustained\|custom` | Choose [review intervals and correction limits](../CONFIGURATION.md#choose-how-often-the-lead-reviews-work) before setup. |
+| `discover checks [--json]` | Suggest build and test commands from committed manifests in scope. Never executes them or changes policy. |
+| `parallel N DIR1 DIR2 ...` | Run [independent projects](../ARCHITECTURE.md#working-on-independent-assignments) and prepare a combined draft. |
+| `criteria [--json]` | Compare [named acceptance checks](../CONFIGURATION.md#check-individual-requirements) with the original baseline. |
+| `worktree DIR`, `integrate BRANCH` | After export, open a new detached worktree or explicitly fast-forward the selected, idle local branch. |
 | `merge`, `export` | Integrate an approved checkpoint locally or create a branch in the original repository. |
 | `reconcile WORKSPACE` | [Prepare an updated draft](../CONFIGURATION.md#when-the-source-advances) after the original branch moves. Requires a new absolute directory. |
 | `recover`, `archive` | Reconcile one unpublished event or archive a terminal record. |

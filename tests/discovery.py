@@ -64,6 +64,27 @@ class Discovery(unittest.TestCase):
         self.cli('mission', self.work, 'feature', 'Apply the rule', CHECK, LEAD, CODER,
                  FILE, cwd=self.repo)
 
+    def test_detect_checks_without_executing_or_changing_policy(self):
+        (self.repo/'Makefile').write_text('test:\n\ttouch SIDE_EFFECT\ncheck:=value\n')
+        (self.repo/'src/package.json').write_text(json.dumps({
+            'scripts': {'test': 'echo anything; touch SIDE_EFFECT', 'lint': 'lint',
+                        'build': 17, 'other': 'echo ignored'}
+        }))
+        self.git('add','Makefile','src/package.json')
+        self.git('-c','user.email=user@example.invalid','-c','user.name=test',
+                 'commit','-qm','build commands')
+        other = self.repo.parent/'new project'
+        self.cli('mission',other,'feature','Apply the rule',CHECK,LEAD,CODER,FILE,cwd=self.repo)
+        data = json.loads(self.cli('discover','checks','--json',cwd=other))
+        self.assertEqual([r['command'] for r in data['suggestions']],
+                         ['make test','cd src/ && npm run test','cd src/ && npm run lint',
+                          'cd src/ && python3 -m pytest'])
+        self.assertNotIn('SIDE_EFFECT',self.cli('discover','checks',cwd=other))
+        self.assertFalse((self.repo/'SIDE_EFFECT').exists())
+        self.assertEqual((other/'policy/verify').read_text(),CHECK)
+        self.assertFalse((other/'mission').exists())
+        self.assertNotIn('make test',self.cli('discover','checks'))
+
     def git(self, *args, cwd=None):
         return subprocess.check_output(['git', *args], cwd=cwd or self.repo, text=True).strip()
 
