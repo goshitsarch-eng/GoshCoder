@@ -57,7 +57,7 @@ def exercise(options, server, root):
         return out
 
     def git(*args):
-        return sp.check_output(['git','-c','core.autocrlf=false',*args],cwd=project).strip()
+        return sp.check_output(['git','-c','core.autocrlf=false','-c','maintenance.auto=false',*args],cwd=project).strip()
 
     git('init','-q','-b','trunk')
     (project/'settings.json').write_bytes(b'{"retries":0}\n')

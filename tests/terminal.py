@@ -556,7 +556,8 @@ class Terminal(unittest.TestCase):
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(text)
         sp.check_call(['git', 'add', 'AGENTS.md', skill], cwd=checkout)
-        sp.check_call(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+        sp.check_call(['git', '-c', 'maintenance.auto=false', '-c', 'user.name=Test',
+                       '-c', 'user.email=test@example.invalid',
                        'commit', '-qm', 'Guidance'], cwd=checkout)
         (checkout/skill).write_text('Uncommitted note\n')
         (checkout/'policy').mkdir()
