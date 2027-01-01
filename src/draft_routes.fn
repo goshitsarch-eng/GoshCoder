@@ -43,6 +43,7 @@ fn protocolLabel(n u64) String {
     if n < agentStart return text.Copy(names[usize.From(n)])
     const policy = clientPolicy(adapterAt(n))
     const name = text.Cut(policy, "/") else { return "Installed client" }
+    if name.After == "copilot" return clientName(name.After)
     "Client " + clientName(name.After)
 }
 

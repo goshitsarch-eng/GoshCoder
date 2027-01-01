@@ -165,6 +165,19 @@ class Terminal(unittest.TestCase):
         self.see(b'Step 9/9',b'\x1b')
         self.quit()
 
+    def test_short_wizard_paging(self):
+        self.resize(12, 42)
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'backup.', b'9\x1b[F')
+        self.see(b'Team', b'\x1b[H')
+        self.see(b'@vertex-local', b'1\r\x1b[6~')
+        self.see(b'> Ollama', b'\x1b[5~')
+        self.see(b'@anthropic-local', b'jjj')
+        self.see(b'@azure-local', b'\x1b[F')
+        self.see(b'Step 1/9', b'\x1b')
+        self.quit()
+
     def test_short_sidebar(self):
         self.cli('setup')
         self.resize(24,103)
@@ -391,6 +404,11 @@ class Terminal(unittest.TestCase):
         self.assertFalse((self.policy/'advisor').exists())
         self.assertFalse((self.policy/'arbitrator').exists())
         self.assertEqual(json.loads(self.cli_json('status'))['requests'], 0)
+        self.start()
+        overview = self.see(b'q quit')
+        self.assertIn(b'HTTPS', overview)
+        self.assertNotIn(b'LOCAL ONLY', overview)
+        self.quit()
 
     def cli_json(self, action):
         return sp.check_output([APP, action, '--json'], cwd=self.root, timeout=8)
@@ -487,6 +505,9 @@ class Terminal(unittest.TestCase):
         self.assertTrue((self.policy/'structured').exists())
         team = self.cli_json('team')
         self.assertNotIn(os.fsencode(self.root.parent), team)
+        self.start()
+        self.assertIn(b'CLIENT', self.see(b'q quit'))
+        self.quit()
         self.assertEqual(json.loads(team)['roles']['arbitrator']['route']['endpoint'],
                          'http://127.0.0.1:18155/v1')
 

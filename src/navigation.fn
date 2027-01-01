@@ -222,6 +222,13 @@ fn editField(&ui screen) void {
 fn pickKey(&ui screen, key u64) void {
     if key == 27 { ui.mode = "wizard" return }
     const count = pickerCount(ui.form)
+    const rows = ui.height - 7
+    if key == pageDown {
+        ui.provider = if ui.provider + rows < count { ui.provider + rows } else { count - 1 }
+    }
+    if key == pageUp {
+        ui.provider = if ui.provider > rows { ui.provider - rows } else { 0 }
+    }
     if key == upKey || key == 107 { ui.provider = previous(ui.provider, count) }
     if key == downKey || key == 106 { ui.provider = (ui.provider + 1) % count }
     if key == 108 || key == homeButton { ui.provider = 0 }
@@ -273,7 +280,7 @@ fn commitField(&ui screen) bool {
 fn editorKey(&ui screen, key u64) void {
     const prompt = objectiveEditor(ui)
     if key == 27 {
-        if ui.stepNo == 3 && ui.field == 2 { ui.field = 0 }
+        if ui.stepNo == 4 || ui.stepNo == 3 && ui.field == 2 { ui.field = 0 }
         if prompt && !ui.lossy {
             ui.prompts.held = true
             ui.prompts.scratch = text.Copy(ui.input)
@@ -303,6 +310,7 @@ fn editorKey(&ui screen, key u64) void {
             return
         }
         ui.mode = "wizard"
+        if ui.stepNo == 4 { ui.field = 0 }
         ui.notice = "Draft updated"
         return
     }
@@ -401,6 +409,11 @@ fn setRoute(&ui screen, value String) bool {
 
 fn wizardInput(&ui screen, key u64) void {
     if ui.teamOrigin != 9 { wizardKey(&ui, key) return }
+    if key == pageUp || key == pageDown || key == homeButton || key == endButton {
+        discard scrollKey(&ui, key)
+        return
+    }
+    ui.follow = false
     if (ui.stepNo != 3 || ui.field == 1) && key == 106 { ui.offset += 1 return }
     if (ui.stepNo != 3 || ui.offset > 0) && key == 107 {
         if ui.offset > 0 { ui.offset -= 1 }

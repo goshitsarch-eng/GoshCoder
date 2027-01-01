@@ -6,7 +6,7 @@ On Linux, start `goshcoder wizard` in a Git checkout or use `/setup` in the dash
 
 On macOS the wizard requires `/usr/bin/sandbox-exec`. Project verification is experimental and uses read-only snapshots. Importing a workspace leaves verification disabled. Read the [macOS limitations and consent instructions](../INSTALL.md) before enabling checks. Finish configuring the wizard first. Adding the consent file makes the advanced policy read-only in the wizard.
 
-Use Tab and Shift+Tab to change steps, or jump with a number. Press Enter to edit and Enter again to apply a field. **Two models are the recommended default.** Tab skips the two optional roles at steps 3 and 8. You can press **a** in the wizard to see both in Advanced team.
+Use Tab and Shift+Tab to change steps, or jump with a number. Page Up and Page Down move one screen. Home and End jump to the first and last rows, including in the provider picker. Press Enter to edit and Enter again to apply a field. **Two models are the recommended default.** Tab skips the two optional roles at steps 3 and 8. You can press **a** in the wizard to see both in Advanced team.
 
 1. **Engineering Lead**. Choose a [connection](#choose-a-connection). For a local server, enter its model ID and port separated by a space, such as `qwen-coder-3 18152` for a local OpenAI Chat server advertising that alias.
 2. **Coder**. Choose a different model, such as `qwen-coder-1.5 18151`. Ctrl+G requests strict JSON from a compatible local OpenAI Chat server or Codex. Use only trusted, unmetered local endpoints.
@@ -85,6 +85,8 @@ Press `/` to search commands. Select one with the arrow keys and Enter. Read any
 | q | Exit the dashboard |
 
 Set `NO_COLOR=1` to suppress colors. Use a terminal of at least 42 columns by 12 rows. Some combined characters and emoji can occupy different cells in different terminals. Use CLI panels for copyable text.
+
+The dashboard marks direct connections with HTTPS and installed client routes with CLIENT. A mixed team shows HTTPS + CLI. Inspect Config to see which roles receive project data.
 
 Overview and Plan show assignment progress and any reason work is on hold. The remaining count includes the current assignment. A verified assignment remains provisional until integration. After an amendment, Plan labels the earlier plan separately until the Lead publishes its replacement.
 

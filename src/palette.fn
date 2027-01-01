@@ -170,7 +170,14 @@ fn helpText() String {
         "/extend-requests    Increase cap\n" +
         "/export  /archive\n\n" +
         "Use /start, /step, /authorize and /run.\n" +
-        "The dashboard follows the mission journal.\n\nEsc to return."
+        "The dashboard follows the mission journal.\n\n" +
+        "CHECKOUT WIZARD\n" +
+        "a Advanced team    Ctrl+R require objection\n" +
+        "l Local   h HTTPS   i Installed clients\n" +
+        "Ctrl+E Read-only paths    Ctrl+T Group paths\n" +
+        "Ctrl+B Spending    Ctrl+L HTTPS limits\n" +
+        "Ctrl+P Profile     Ctrl+G Strict Coder JSON\n" +
+        "PgUp/PgDn Scroll   Home/End First/last\n\nEsc to return."
 }
 
 fn panelText(ui screen, s state) String {
@@ -182,7 +189,8 @@ fn panelText(ui screen, s state) String {
         return "GET STARTED\n\nOpen /setup to create a private workspace.\n\n" +
             "SOURCE CHECKOUT\n" + ui.form.source + "\nHEAD   " + safe(ui.form.base, 12) +
             "\n\nOnly committed files are copied. Your working tree stays unchanged." +
-            "\nChoose two local models, writable paths, an objective and a verification command." +
+            "\nChoose a Lead and Coder using local APIs, HTTPS or installed clients." +
+            "\nSet paths, an objective, spending limits and a verification command." +
             "\nSave the draft, then open the dashboard in the new workspace."
     }
     if s.id == "" {
@@ -241,6 +249,23 @@ fn clampScroll(&ui screen, count u64, rows u64) void {
     if ui.offset > last { ui.offset = last }
 }
 
+// Keep the transport visible before planning. A private workspace can
+// still send source files and verification evidence to a provider.
+fn transportBadge(d draft) String {
+    if d.source != "" return "  CHECKOUT"
+    var client = false
+    var https = false
+    for role in ["lead", "coder", "advisor", "arbitrator", "specialist"] {
+        const tag = billingGroup(role)
+        if installedAdapter(tag) { client = true }
+        if directAdapter(tag) { https = true }
+    }
+    if https && client return "  HTTPS + CLI"
+    if https return "  HTTPS"
+    if client return "  CLIENT"
+    "  LOCAL ONLY"
+}
+
 fn mainPanel(&ui screen, c String, s state, width u64) String {
     const side u64 = if ui.side && width >= 102 && ui.height >= 19 && s.id != "" { 33 } else { 0 }
     const left = width - side
@@ -251,8 +276,10 @@ fn mainPanel(&ui screen, c String, s state, width u64) String {
     const status = if ui.form.source != "" { "  New project  /  HEAD" } else {
         f"  ${phase}   |   ${s.attempts}/${requestLimit(s)} requests   |   main" + liveRole(s)
     }
-    var frame = brand(c) + paint(c, faint) + cell("   /   ENGINEERING", width - 24) +
-        paint(c, aqua) + "  LOCAL ONLY"
+    const badge = transportBadge(ui.form)
+    const labelSize = width - 12 - text.ByteLen(badge)
+    var frame = brand(c) + paint(c, faint) + cell("   /   ENGINEERING", labelSize) +
+        paint(c, aqua) + badge
     frame += pos(c, 2) + paint(c, aqua) + cell(status, width)
     const heading = if ui.mode == "menu" { "COMMANDS" }
     else if ui.mode == "help" { "SHORTCUTS" }

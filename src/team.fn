@@ -149,8 +149,8 @@ fn wizardRow(ui screen, c String, i u64, value String, width u64) String {
         const bg = if i == ui.provider { focusBg } else { baseBg }
         const marker = if i == ui.provider { " > " } else { "   " }
         const fg = if i == ui.provider { aqua } else { light }
-        return paint(c, bg) + paint(c, fg) + cell(marker + protocolLabel(i), 26) +
-            paint(c, faint) + cell(adapterAt(i), width - 26)
+        return paint(c, bg) + paint(c, fg) + cell(marker + protocolLabel(i), 25) +
+            paint(c, faint) + cell(adapterAt(i), width - 25)
     }
     const selected = ui.stepNo != 8 && i == ui.field
     const header = value != "" && text.Upper(value) == value
@@ -170,6 +170,7 @@ fn wizardBody(&ui screen, c String, left u64, width u64) String {
     const lines = split.Lines(content)
     const rows = ui.height - 7
     var frame = ""
+    if ui.follow && ui.mode == "wizard" { ui.offset = u64.From(len(lines)) }
     clampScroll(&ui, u64.From(len(lines)), rows)
     var skip = ui.offset
     if ui.mode == "picker" && ui.provider >= rows { skip = ui.provider + 1 - rows }
