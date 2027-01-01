@@ -2,6 +2,7 @@ package gosh.coder
 import std.fs
 import std.json
 import std.process
+import std.parse
 import std.split
 import std.text
 import std.time
@@ -115,7 +116,16 @@ fn projectDiff(s state) String {
 
 // Commands are explicit operator policy. Run from a disposable snapshot with
 // no controller directory, Git credentials, network or host home mounted.
-fn sandboxProject(root String) outcome {
+fn checkSeconds() u64 {
+    if !exists("policy/check-timeout") return 120
+    const n = parse.U64(text.Trim(read("policy/check-timeout"))) else { return 0 }
+    if n < 1 || n > 3600 return 0
+    n
+}
+
+fn sandboxProject(root String, program String) outcome {
+    const seconds = checkSeconds()
+    if seconds == 0 || text.Trim(program) == "" return failed()
     captureOutput("/usr/bin/bwrap", [
             "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
             "--new-session", "--cap-drop", "ALL", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
@@ -123,8 +133,9 @@ fn sandboxProject(root String) outcome {
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
             "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
             "--bind", text.Copy(root), "/project", "--chdir", "/project", "--",
-            "/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", read("policy/verify")
-        ], 120000, true)
+            "/usr/bin/timeout", "-k", "2", f"${seconds}",
+            "/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", text.Copy(program)
+        ], seconds * 1000 + 4000, true)
 }
 
 // Checkout filters can change bytes. Reject such a snapshot before executing
@@ -143,26 +154,66 @@ fn exactFiles(tree String, dir String) bool {
     true
 }
 
-fn snapshotTest(tree String) outcome {
+fn snapshotTest(tree String, program String) outcome {
     const cwd = process.WorkingDirectory() else { return failed() }
     const dir = fs.CreateTempDirectory(cwd + "/mission", "snapshot") else { return failed() }
     const ready = checkedGit(["read-tree", text.Copy(tree)]) &&
         checkedGit(["--work-tree=" + dir, "checkout-index", "--all", "--prefix=" + dir + "/"])
-    const result = if ready && exactFiles(tree, dir) { sandboxProject(dir) }
+    const result = if ready && exactFiles(tree, dir) { sandboxProject(dir, program) }
     else { failed() }
     fs.RemoveTree(dir, 200000, 128) else { return failed() }
     result
 }
 
-fn projectReport(tree String, seq u64) outcome {
+fn checkLabel(code i32) String {
+    if exists("mission/stop") return "cancelled"
+    match code {
+        0: "passed"
+        124 | 137: "timeout"
+        126 | 127: "unavailable"
+        _: if code < 0 { "inconclusive" } else { "failed" }
+    }
+}
+
+// Every gate gets a separate checkout. Keep full reports apart, bind the
+// verdict to their digests and expose the tail of each to the next role.
+fn runGate(tree String, seq u64, gate String) outcome {
+    const program = read("policy/" + gate)
     const start = time.Now().Unix()
-    const result = snapshotTest(tree)
+    const result = snapshotTest(tree, program)
     const finish = time.Now().Unix()
-    const report = f"tree=${tree} start=${start} end=${finish} exit=${result.code}" +
-        " cwd=/project sandbox=" + sandboxName() + " command=" + digest(read("policy/verify")) +
-        "\n" + result.body
+    const header = f"tree=${tree} start=${start} end=${finish} exit=${result.code}" +
+        " cwd=/project sandbox=" + sandboxName() + " gate=" + gate +
+        " result=" + checkLabel(result.code) + " command=" + digest(program)
+    const report = header + "\n" + result.body
+    if !write(f"mission/${gate}-${seq}", report) return failed()
+    const summary = header + " report=" + digest(report) + "\n" + excerpt(result.body)
+    outcome { code = result.code body = text.Copy(summary) }
+}
+
+fn projectReport(tree String, seq u64, finalGate bool) outcome {
+    const check = runGate(tree, seq, "verify")
+    if check.body == "" return failed()
+    var report = text.Copy(check.body)
+    var code = check.code
+    if finalGate && exists("policy/final") && !exists("mission/stop") {
+        const last = runGate(tree, seq, "final")
+        if last.body == "" return failed()
+        report += "\n" + last.body
+        if code == 0 { code = last.code }
+    }
     if !write(f"mission/report-${seq}", report) return failed()
-    outcome { code = result.code body = text.Copy(report) }
+    outcome { code = code body = text.Copy(report) }
+}
+
+fn gatePlan() String {
+    var commands = read("policy/verify")
+    for name in ["final", "confirm"] {
+        if exists("policy/" + name) {
+            commands += "\nGate " + name + ":\n" + read("policy/" + name)
+        }
+    }
+    commands
 }
 
 // For compatible local servers, constrain generation as well as validating
@@ -170,6 +221,12 @@ fn projectReport(tree String, seq u64) outcome {
 fn structuredRequest(role String, adapter String, raw String) String {
     if role != "coder" || adapter != "@openai-local" || !projectMode() return text.Copy(raw)
     if !exists("policy/structured") return text.Copy(raw)
+    const prefix = text.Slice(raw, 0, text.ByteLen(raw) - 1) else { return "" }
+    prefix + ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{" +
+        "\"name\":\"proposal\",\"strict\":true,\"schema\":" + proposalSchema() + "}}}"
+}
+
+fn proposalSchema() String {
     var props = ""
     var required = ""
     for row in split.Lines(fileList()) {
@@ -179,9 +236,6 @@ fn structuredRequest(role String, adapter String, raw String) String {
         props += key + ":{\"type\":" + kind + "}"
         required += key
     }
-    const prefix = text.Slice(raw, 0, text.ByteLen(raw) - 1) else { return "" }
-    prefix + ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{" +
-        "\"name\":\"proposal\",\"strict\":true,\"schema\":{\"type\":\"object\"," +
-        "\"properties\":{" + props + "},\"required\":[" + required +
-        "],\"additionalProperties\":false}}}}"
+    "{\"type\":\"object\",\"properties\":{" + props + "},\"required\":[" + required +
+        "],\"additionalProperties\":false}"
 }

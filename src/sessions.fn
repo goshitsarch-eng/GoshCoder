@@ -1,0 +1,129 @@
+package gosh.coder
+import std.fs
+import std.parse
+import std.split
+import std.text
+
+fn sessionKey(id String) bool {
+    text.ByteLen(id) == 43 && validSegment("m" + id) && !text.Contains(id, ".")
+}
+
+fn actualDir(path String) bool {
+    const kind = fs.Kind(path) else { return false }
+    match kind { Directory: true _: false }
+}
+
+fn archivedState(id String) Option<state> {
+    if !sessionKey(id) || !actualDir("archive") || !actualDir("archive/" + id) return .None
+    const s = replayDir("archive/" + id, false) else { return .None }
+    if !terminalPhase(s.phase) || s.id != id return .None
+    .Some(s)
+}
+
+fn listSessions() i32 {
+    if !exists("archive") return 0
+    if !actualDir("archive") return 4
+    const reader = fs.OpenDir("archive") else { return 4 }
+    var handle = reader
+    while true {
+        const entry = handle.Next() else { return 4 }
+        const id = entry else { break }
+        if !sessionKey(id) continue
+        const s = archivedState(id) else {
+            print(id + "  invalid journal")
+            continue
+        }
+        print(f"${s.id}  ${s.phase}  ${s.base}  ${s.attempts} requests")
+    }
+    0
+}
+
+// Restoring a terminal record never authorizes another dispatch or moves a ref.
+fn restoreSession(id String) i32 {
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    if exists("mission") { print("Archive the current terminal mission first.") return 1 }
+    const s = archivedState(id) else { return 4 }
+    if fingerprint() != s.policy { print("Policy differs. Use session for inspection.") return 6 }
+    if s.phase == "merged" {
+        if current() != s.object { print("Target moved. Use session for inspection.") return 6 }
+    } else if current() != s.base { return 6 }
+    fs.Rename("archive/" + id, "mission") else { return 1 }
+    showStatus(s)
+    0
+}
+
+fn archivedPanel(args [String]) i32 {
+    if len(args) < 2 || len(args) > 4 return 2
+    const s = archivedState(args[1]) else { return 4 }
+    const dir = "archive/" + s.id
+    if len(args) == 2 return summaryFor(dir, s)
+    if args[2] == "transcript" && len(args) == 4 {
+        const n = parse.U64(args[3]) else { return 2 }
+        if n < 1 || n > s.seq || !exists(f"${dir}/input-${n}") return 2
+        print(safe(read(f"${dir}/input-${n}"), 1048576))
+        print("Reply")
+        print(safe(read(f"${dir}/output-${n}"), 1048576))
+        return 0
+    }
+    if len(args) != 3 return 2
+    const file = match args[2] {
+        "plan": "plan"
+        "verify": "test"
+        "review": "review"
+        "baseline": "baseline"
+        "source": "source"
+        _: { return 2 }
+    }
+    const path = dir + "/" + file
+    if !exists(path) return 1
+    for line in split.Lines(read(path)) { print(safe(line, 1048576)) }
+    0
+}
+
+fn assignmentSummary(dir String, s state) String {
+    var items = ""
+    var n u64 = 0
+    const done = completionCount(s)
+    for line in split.Lines(read(dir + "/plan")) {
+        if !text.StartsWith(line, "TASK ") break
+        n += 1
+        const progress = if n <= done {
+            if s.phase == "merged" { "integrated" } else { "provisional" }
+        } else if terminalPhase(s.phase) { "unfinished" }
+        else if n == done + 1 && s.phase != "planned" { "current" }
+        else { "pending" }
+        if items != "" { items += "," }
+        items += f"{\"number\":${n}," + "\"state\":" + quote(progress) +
+            ",\"assignment\":" + quote(line) + "}"
+    }
+    "[" + items + "]"
+}
+
+// This report is a projection. It cannot be imported as a decision or grant.
+fn summaryFor(dir String, s state) i32 {
+    const record = split.Fields(read(f"${dir}/events/${s.seq}"))
+    if len(record) < 7 return 4
+    var decisions = ""
+    for i in 1..s.seq + 1 {
+        const row = split.Fields(read(f"${dir}/events/${i}"))
+        if len(row) < 7 return 4
+        if row[1] != "arbitrating" && row[1] != "reviewing" continue
+        if decisions != "" { decisions += "," }
+        decisions += f"${i}"
+    }
+    const info = "{\"mission\":" + quote(s.id) + ",\"phase\":" + quote(s.phase) +
+        ",\"base\":" + quote(s.base) + ",\"checkpointTree\":" + quote(s.anchor) +
+        ",\"candidateTree\":" + quote(s.tree) + ",\"policy\":" + quote(s.policy) +
+        ",\"detail\":" + quote(record[6]) + ",\"decisions\":[" + decisions + "]" +
+        f",\"events\":${s.seq},\"requests\":${s.attempts},\"extraRequests\":${s.extra}" +
+        ",\"tasks\":" + assignmentSummary(dir, s) + ",\"plan\":" + quote(read(dir + "/plan")) +
+        ",\"verification\":" + quote(s.verificationHash) + ",\"approval\":" +
+        quote(s.approvalHash) + "}"
+    print(info)
+    0
+}
+
+fn missionReport() i32 {
+    const s = replay(false) else { return 4 }
+    summaryFor("mission", s)
+}

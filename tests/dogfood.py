@@ -101,8 +101,7 @@ def answer(model, prompt, count):
     require(PLAN in prompt, 'lost accepted task')
     if model == 'coder':
         # Derive proposals from what the controller actually sent to the worker.
-        original = json.loads(prompt.split('Current files (null means absent)\n', 1)[1].splitlines()[0])
-        source = original[TOOL]
+        source = json.loads(prompt.split(f'EXISTING "{TOOL}"\n', 1)[1].splitlines()[0])
         require(ORIGINAL in source, 'update the exercise for changes to the packager')
         correction = prompt.partition('\nCorrection\n')[2]
         body = '    return ' + ORIGINAL

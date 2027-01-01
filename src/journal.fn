@@ -11,6 +11,7 @@ struct state {
     anchor String = ""
     completedTasks u64 = 0
     unavailable u64 = 0
+    confirmed bool = false
     extra u64 = 0
     failures u64 = 0
     started u64 = 0
@@ -38,7 +39,7 @@ fn allowed(before String, after String) bool {
     }
     if after == "blocked" {
         return before == "planning" || before == "coding" || before == "reviewing" ||
-            before == "testing"
+            before == "testing" || before == "confirming" || before == "arbitrating"
     }
     match before {
         "empty": after == "setup"
@@ -53,8 +54,9 @@ fn allowed(before String, after String) bool {
         "testing": after == "milestone" || after == "verified" || after == "disputed" ||
             after == "revision"
         "verified" | "review-pending": after == "reviewing"
-        "reviewing": after == "review-pending" || after == "approved" || after == "revision" ||
-            after == "disputed"
+        "confirming": after == "verified" || after == "revision" || after == "disputed"
+        "reviewing": after == "confirming" || after == "review-pending" || after == "approved" ||
+            after == "revision" || after == "disputed"
         "disputed": after == "arbitrating"
         "arbitrating": after == "revision"
         "approved": after == "saving"
@@ -90,12 +92,16 @@ fn record(s state, phase String, object String, detail String) bool {
 }
 
 fn replay(history bool) Option<state> {
-    const head = split.Fields(read("mission/head"))
+    replayDir("mission", history)
+}
+
+fn replayDir(dir String, history bool) Option<state> {
+    const head = split.Fields(read(dir + "/head"))
     if len(head) != 2 return .None
     const count = parse.U64(head[0]) else { return .None }
     if count < 1 || count > 10000 return .None
-    if exists(f"mission/events/${count + 1}") return .None
-    const s = fold(count, history) else { return .None }
+    if exists(f"${dir}/events/${count + 1}") return .None
+    const s = foldDir(dir, count, history) else { return .None }
     if s.chain != head[1] return .None
     .Some(s)
 }
@@ -117,16 +123,20 @@ fn reconcile() bool {
 }
 
 fn fold(count u64, history bool) Option<state> {
+    foldDir("mission", count, history)
+}
+
+fn foldDir(dir String, count u64, history bool) Option<state> {
     var s = initial()
     for i in 0..count {
-        const entry = read(f"mission/events/${i + 1}")
+        const entry = read(f"${dir}/events/${i + 1}")
         const pair = split.Lines(entry)
         if len(pair) != 2 || digest(pair[0]) != pair[1] return .None
         const fields = split.Fields(pair[0])
         if len(fields) < 7 || fields[0] != s.chain || !allowed(s.phase, fields[1]) return .None
         if i > 0 && (fields[2] != s.base || fields[3] != s.policy) return .None
-        if fields[1] == "setup" && digest(read("mission/original")) != fields[4] return .None
-        if fields[1] == "planned" && digest(read("mission/plan")) != fields[4] return .None
+        if fields[1] == "setup" && digest(read(dir + "/original")) != fields[4] return .None
+        if fields[1] == "planned" && digest(read(dir + "/plan")) != fields[4] return .None
         if fields[1] == "authorized" && fields[4] != s.object return .None
         rememberEvidence(&s, fields[1], fields[4])
         if history { print(pair[0]) }
@@ -195,9 +205,12 @@ fn archive() bool {
 }
 
 fn rememberEvidence(&s state, phase String, object String) void {
+    if phase == "generated" { s.confirmed = false }
+    if phase == "confirming" { s.confirmed = true }
     if phase == "verified" { s.verificationHash = text.Copy(object) }
     if phase == "approved" { s.approvalHash = text.Copy(object) }
-    if phase == "revision" || phase == "cancelled" || phase == "diverged" {
+    if phase == "confirming" || phase == "blocked" || phase == "revision" ||
+        phase == "cancelled" || phase == "diverged" {
         s.verificationHash = ""
         s.approvalHash = ""
     }

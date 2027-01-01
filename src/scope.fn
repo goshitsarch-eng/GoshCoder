@@ -26,21 +26,7 @@ fn contextSummary() String {
 // Resolve each read against the recorded commit, never the worker's proposal.
 fn contextFor(base String) Option<String> {
     if !exists("policy/context") return .Some("")
-    const files = split.Lines(contextNames())
-    if len(files) == 0 || len(files) > 16 return .None
-    var seen = "\n"
-    var result = ""
-    for path in files {
-        if projectMode() && inScope(path, false) return .None
-        if !validName(path) || path == scope() || path == secondary() return .None
-        if text.Contains(seen, "\n" + path + "\n") return .None
-        seen += path + "\n"
-        const source = original(base, path) else { return .None }
-        result += "\nREFERENCE " + quote(path) + "\n" + quote(source) + "\n"
-        if text.ByteLen(result) > 262144 return .None
-    }
-    if result == "" return .None
-    .Some(result)
+    referenceBundle(base, contextNames())
 }
 
 // Recheck the actual Git tree immediately before saving or integrating it.

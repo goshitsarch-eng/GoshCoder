@@ -44,6 +44,7 @@ Expect a merged mission and the value `42`. Run `"$app" tui` to browse the evide
 
 Follow the [first project mission](CONFIGURATION.md) to choose two models, pin files, check a baseline, authorize implementation and export a reviewed branch. **Planning already runs your check and sends project context to the Lead.** Inspect the policy before the first step.
 
+- [Search committed code and attach project guidance](docs/discovery.md)
 - [Choose providers and control spending](PROVIDERS.md)
 - [Use the terminal, inspect evidence and recover work](docs/guide.md)
 - [Look up commands, exit codes and limits](docs/reference.md)

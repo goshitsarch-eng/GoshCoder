@@ -43,7 +43,7 @@ Read the generated files in `policy/` before setup. They specify the objective, 
 | `advisor`, `arbitrator` | Optional additional routes. Absent files reuse the Lead. |
 | `requests`, `caps`, `tokens`, `finance`, `models` | Request limits, transport controls, financial reservations and model pins. |
 
-Add read-only dependencies before setup, for example `printf 'check.py\n' >> policy/context`. Only include content the models may receive. A verifier can read the entire committed snapshot. Its output also goes to models.
+Add read-only dependencies before setup, for example `goshcoder discover attach check.py`. Only include content the models may receive. A verifier can read the entire committed snapshot. Its output also goes to models.
 
 ```sh
 goshcoder setup

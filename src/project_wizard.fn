@@ -136,7 +136,7 @@ fn setupDetails() String {
     const intro = "Objective\n" + read("policy/objective") + "\n\nWritable scope\n" +
         assignmentScope() + contextSummary()
     if !projectMode() return intro
-    intro + "\n\nVerification\n" + read("policy/verify") + "\n\nLead   " + identity("lead") +
+    intro + "\n\nVerification\n" + gatePlan() + "\n\nLead   " + identity("lead") +
         "\nCoder  " + identity("coder") + "\nReview " + identity("advisor") +
         "\n\nPlanning sends selected source and baseline output to the Lead."
 }

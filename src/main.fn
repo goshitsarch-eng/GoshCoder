@@ -7,6 +7,7 @@ fn step(s state) bool {
         "authorized" | "revision" | "milestone": code(s)
         "generated": testSource(s)
         "verified" | "review-pending": review(s)
+        "confirming": confirmProject(s)
         "disputed": arbitrate(s)
         "arbitrating": record(s, "revision", "-", "interrupted")
         "approved": checkpoint(s)
@@ -85,6 +86,7 @@ fn control(cmd String) i32 {
 
 fn main(args [String]) i32 {
     if (len(args) == 3 || len(args) == 4) && args[0] == "import" return migrate(args)
+    if len(args) > 0 && args[0] == "discover" return discover(args)
     if len(args) > 0 && args[0] == "mission" return createMission(args)
     if len(args) == 0 {
         const interactive = dashboard(false)

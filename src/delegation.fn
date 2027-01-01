@@ -6,7 +6,7 @@ import std.random
 
 fn projectPlan(s state) bool {
     const refs = contextFor(s.base) else { return false }
-    const baseline = projectReport(s.base, s.seq + 1)
+    const baseline = projectReport(s.base, s.seq + 1, true)
     if baseline.code < 0 || !write("mission/baseline", baseline.body) {
         print("Cannot run baseline. Check bubblewrap, command and repository.")
         return false
@@ -15,7 +15,7 @@ fn projectPlan(s state) bool {
     const brief = "Original objective\n" + read("policy/objective") +
         "\nWritable files (- permits removal)\n" + fileList() +
         "\nOriginal files\n" + read("mission/original") + refs +
-        "\nRequired check\n" + read("policy/verify") + "\nBaseline\n" + excerpt(baseline.body) +
+        "\nRequired check\n" + gatePlan() + "\nBaseline\n" + excerpt(baseline.body) +
         "\nGive a concise implementation plan. Use one line starting TASK per assignment. " +
         "Group changes that must pass the check together as ONE task. " +
         "Every task depends on the previous one. Include acceptance criteria."
@@ -33,10 +33,12 @@ fn projectPlan(s state) bool {
     if tasks == "" || exists("policy/single-task") {
         tasks = "TASK Complete the full objective in one change.\n"
     }
-    if len(split.Lines(text.Trim(tasks))) > 256 return false
+    if len(split.Lines(text.Trim(tasks))) > 256 {
+        return recordNext("planning", "blocked", "-", "too-many-assignments")
+    }
     const planText = tasks + "\nOBJECTIVE\n" + read("policy/objective") + "\nLEAD\n" +
         result.body + "\nSCOPE (- permits removal)\n" + fileList() + contextSummary() +
-        "\nLocal snapshot " + s.base + ". No publication.\nVERIFY\n" + read("policy/verify") +
+        "\nLocal snapshot " + s.base + ". No publication.\nVERIFY\n" + gatePlan() +
         f"\nBaseline exit ${baseline.code}. Every assignment must pass." +
         f"\nRequest limit ${limit()}. Seconds " + read("policy/deadline") + financePlan()
     if !write("mission/plan", planText) return false
@@ -57,7 +59,8 @@ fn correction(s state, reason String, detail String) bool {
     const key = digest(read("mission/source") + digest(signal))
     const marker = f"mission/seen-${s.completedTasks}-" + key
     if s.failures >= 6 { return recordNext(s.phase, "blocked", key, "revision-limit") }
-    if exists(marker) || text.StartsWith(reason, "OBJECT ") || s.failures == 2 {
+    if exists(marker) || text.StartsWith(reason, "OBJECT ") || s.failures == 2 ||
+        text.StartsWith(reason, "ESCALATE ") {
         if exists(marker + ".resolved") {
             return recordNext(s.phase, "blocked", key, "no-progress")
         }
@@ -133,14 +136,15 @@ fn testProject(s state, source String) bool {
     const actual = manifest(s.tree) else { return false }
     if source != actual || !scopedChange(s.base, s.tree) return false
     const pending = replay(false) else { return false }
-    const result = projectReport(s.tree, s.seq + 1)
+    const last = taskAt(s.completedTasks + 1) == ""
+    const result = projectReport(s.tree, s.seq + 1, last)
     if result.body == "" || !write("mission/test", result.body) return false
     if result.code != 0 {
         const message = "Required check failed. Compare the original baseline:\n" +
             excerpt(read("mission/baseline")) + "\nLatest failure:\n" + excerpt(result.body)
         return correction(pending, message, f"verification-exit-${result.code}")
     }
-    if taskAt(s.completedTasks + 1) != "" {
+    if !last {
         const ref = "refs/gosh/tasks/" + s.id + f"/${s.completedTasks + 1}"
         if git(["rev-parse", "--verify", text.Copy(ref)]) != s.tree {
             if !checkedGit(["update-ref", "--no-deref", text.Copy(ref), text.Copy(s.tree), ""]) {

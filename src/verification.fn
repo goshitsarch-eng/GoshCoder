@@ -48,7 +48,7 @@ fn reviewBrief() String {
         if !text.StartsWith(line, "TASK ") { break }
         prompt += line + "\n"
     }
-    prompt + "SCOPE\n" + fileList() + "\nREQUIRED CHECK\n" + read("policy/verify")
+    prompt + "SCOPE\n" + fileList() + "\nREQUIRED CHECK\n" + gatePlan()
 }
 
 fn review(s state) bool {
@@ -61,7 +61,8 @@ fn review(s state) bool {
     const extra = if projectMode() {
         "\nActual Git diff\n" + projectDiff(s) +
             "\nCheck the entire original objective and every task. APPROVE alone if complete. " +
-            "Otherwise list specific blocking corrections."
+            "Otherwise reply REVISE with specific corrections, ESCALATE with the conflict, " +
+            "or UNABLE if assessment is impossible." + confirmationHint(s)
     } else { "" }
     const result = dispatch("advisor", context + extra, s.seq + 1)
     if evidence(source) != s.object || source != read("mission/source") return false
@@ -69,6 +70,27 @@ fn review(s state) bool {
         return retryRole("reviewing", "review-pending", result.code)
     }
     if !write("mission/review", result.body) return false
+    applyReview(s, source, result)
+}
+
+fn applyReview(s state, source String, result outcome) bool {
+    if projectMode() && result.code == 0 {
+        const decision = text.Trim(result.body)
+        if decision == "VERIFY" {
+            if !exists("policy/confirm") || s.confirmed {
+                return recordNext("reviewing", "blocked", s.object, "repeat-or-unconfigured-check")
+            }
+            if !write("mission/before-confirm", read("mission/test")) return false
+            return recordNext("reviewing", "confirming", s.object, "additional-check")
+        }
+        if decision == "UNABLE" || text.StartsWith(decision, "UNABLE ") {
+            return recordNext("reviewing", "blocked", s.object, "review-inconclusive")
+        }
+        if text.StartsWith(decision, "ESCALATE ") {
+            const pending = replay(false) else { return false }
+            return correction(pending, decision, "review-escalation")
+        }
+    }
     if result.code != 0 || text.Trim(result.body) != "APPROVE" {
         if projectMode() {
             const pending = replay(false) else { return false }
@@ -81,4 +103,26 @@ fn review(s state) bool {
         return recordNext("reviewing", "revision", "-", "review-rejected")
     }
     recordNext("reviewing", "approved", approval(source), "advisor")
+}
+
+fn confirmationHint(s state) String {
+    if s.confirmed || !exists("policy/confirm") return ""
+    " Reply VERIFY alone to run the approved confirm gate once."
+}
+
+fn confirmProject(s state) bool {
+    const source = read("mission/source")
+    const prior = read("mission/before-confirm")
+    if !projectMode() || !exists("policy/confirm") || prior == "" return false
+    if digest(digest(source) + digest(prior)) != s.object return false
+    const manifestText = manifest(s.tree) else { return false }
+    if manifestText != source return false
+    const result = runGate(s.tree, s.seq, "confirm")
+    if result.body == "" return false
+    const report = prior + "\n" + result.body
+    if !write("mission/test", report) return false
+    if result.code != 0 {
+        return correction(s, "Requested check failed:\n" + result.body, "confirmation-failed")
+    }
+    recordNext("confirming", "verified", evidence(source), "confirmation-passed")
 }

@@ -1,6 +1,7 @@
 package gosh.coder
 import std.text
 import std.split
+import std.json
 
 // An absent route shares the Lead connection. An explicit invalid one never falls back.
 fn physicalRole(role String) String {
@@ -51,12 +52,38 @@ fn arbitrate(s state) bool {
     const prompt = read("mission/plan") + refs + "\nBASE\n" + read("mission/original") +
         "\nPROPOSAL\n" + source + "\nTEST\n" + excerpt(read("mission/test")) +
         "\nFINDINGS\n" + read("mission/review") + "\nOBJECTION OR FAILURE\n" +
-        read("mission/feedback") + "\nGive a correction, rationale and acceptance criteria."
+        read("mission/feedback") + decisionInstructions()
     const result = dispatch("arbitrator", prompt, s.seq + 1)
     if result.code != 0 || text.Trim(result.body) == "" {
         return recordNext("arbitrating", "revision", "-", "arbitrator-unavailable")
     }
+    if exists("policy/decisions") && !validDecision(result.body) {
+        return recordNext("arbitrating", "blocked", digest(result.body), "invalid-decision")
+    }
     const feedback = read("mission/feedback") + "\nSECOND OPINION\n" + result.body
     if !write("mission/feedback", feedback) return false
     recordNext("arbitrating", "revision", digest(feedback), "opinion-recorded")
+}
+
+fn decisionInstructions() String {
+    if !exists("policy/decisions") {
+        return "\nGive a correction, rationale and acceptance criteria."
+    }
+    "\nReturn a JSON object only. Set decision to confirm, alternative, modify or investigate. " +
+        "Include nonempty strings for reasoning, action, acceptance and uncertainty. " +
+        "Give concrete corrective directions. Do not approve a candidate."
+}
+
+fn validDecision(raw String) bool {
+    if text.ByteLen(raw) > 16384 return false
+    const item = json.Parse(raw) else { return false }
+    var fields = match item { Object(data): data _: { return false } }
+    for key in ["decision", "reasoning", "action", "acceptance", "uncertainty"] {
+        const field = fields.Take(key) else { return false }
+        const value = match field { Text(body): text.Trim(body) _: { return false } }
+        if value == "" return false
+        if key == "decision" && value != "confirm" && value != "alternative" &&
+            value != "modify" && value != "investigate" return false
+    }
+    fields.Len() == 0
 }

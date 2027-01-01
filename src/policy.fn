@@ -35,10 +35,28 @@ fn extraPolicy(seed String) String {
         data = digest(data + digest(fileList()) + digest(read("policy/repository")) +
             digest(read("policy/ref")) + digest(read("policy/deadline")))
     }
+    additionalGates(data)
+}
+
+fn additionalGates(before String) String {
+    var data = text.Copy(before)
+    if exists("policy/decisions") { data = digest(data + "decisions") }
+    for name in ["final", "confirm", "check-timeout"] {
+        if !exists("policy/" + name) continue
+        const value = read("policy/" + name)
+        if !projectMode() || text.Trim(value) == "" || text.ByteLen(value) > 65536 return ""
+        data = digest(data + name + digest(value))
+    }
+    if checkSeconds() == 0 return ""
     if exists("policy/local-timeout") {
         if localSeconds() == 0 return ""
         data = digest(data + "local-timeout" + digest(read("policy/local-timeout")))
     }
+    providerPolicy(data)
+}
+
+fn providerPolicy(before String) String {
+    var data = text.Copy(before)
     if exists("policy/structured") { data = digest(data + "structured") }
     if exists("policy/codex") { data = digest(data + digest(read("policy/codex"))) }
     if exists("policy/finance") {

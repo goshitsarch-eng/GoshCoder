@@ -13,6 +13,9 @@ test: build
 	sh tests/probes/check.sh
 	python3 tests/integration.py
 	python3 tests/projects.py
+	python3 tests/decisions.py
+	python3 tests/discovery.py
+	python3 tests/sessions.py
 ifeq ($(shell uname -s),Linux)
 	python3 tests/resilience.py
 endif
