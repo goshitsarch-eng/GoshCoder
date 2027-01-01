@@ -40,6 +40,7 @@ ifeq ($(shell uname -s),Linux)
 	python3 tests/regional.py
 	python3 tests/worktrees.py
 	python3 tests/parallel.py
+	python3 tests/criteria.py
 endif
 	python3 tests/terminal.py
 	python3 tests/finance.py

@@ -60,6 +60,9 @@ Read the generated files in `policy/` before setup. They specify the objective, 
 | `revisions`, `arbitrations` | Optional integer correction limit per assignment (0–100) and dispute call limit per mission (0–1000). |
 | `review-every` | Number of assignments between reviews (1–256). Use 0 for final review only. |
 | `decisions` | Require structured technical guidance when resolving a dispute. |
+| `resolve-first` | Require a Coder objection and structured decision before edits. See [conflict handling](VERIFICATION.md#resolving-conflicting-instructions-before-edits). |
+| `criteria` | Additional named requirements checked separately on the baseline and final tree. |
+| `inference` | Optional per-role HTTP request bytes, output tokens and timeout. A trailing `stream` opts into Chat Completions streaming for that role. See [provider controls](PROVIDERS.md). |
 | `local-timeout`, `stream`, `standby` | Local call deadline, Chat Completions streaming and replica selection. See [provider controls](PROVIDERS.md). |
 | `single-task` | Presence groups the Lead’s plan into one assignment. Use this when only a combined change can pass the check. Corrections and review still run. |
 | `structured` | Presence requests strict JSON Schema output from a compatible local Chat Completions Coder. The initial reply must include every scoped file. A [focused repair](PROVIDERS.md) can narrow one subsequent reply at a time. Omit it for other servers. |
@@ -153,3 +156,17 @@ Inspect the new workspace's `policy/transfer`, `policy/changes`, objective, chec
 If the edits affect separate paths, the controller reapplies the remaining changes without a Coder call. Competing edits to a path go to the Coder with the earlier diff and current files. A mission with `policy/resolve-first` sends all remaining edits through agreement and implementation, even on separate paths. An amended objective also requires implementation. Every result needs fresh verification and review before integration. Use `export` from the new workspace. If paths are no longer suitable or the source moves again before setup, return to the old workspace and start from the current revision.
 
 ![A deterministic project mission showing additions and an authorized removal](docs/screenshots/diff.png)
+
+## Check individual requirements
+
+In a new project workspace, optionally give each acceptance requirement its own check. Each line of `policy/criteria` has three tab-separated fields. Supply a unique short identifier, a description and an approved shell command. For example, in a project containing these tests and manual, run the following before setup.
+
+```sh
+printf '%s\t%s\t%s\n' \
+  calculations 'Tax tests pass' 'python3 -B check.py' \
+  manual 'The manual covers rounding' 'grep -i rounding README.md' >policy/criteria
+```
+
+Use up to 12 rows, 32 KiB total and 48 bytes per identifier. The normal verification command still runs on each assignment. Each extra command gets an independent clean snapshot during planning and on every proposed final tree. Changes made by one command disappear before the next. A nonzero exit blocks acceptance even if every other check passed.
+
+Run `goshcoder criteria` or `goshcoder criteria --json` to compare baseline and latest outcomes. Pending items have no recorded result at that test event. Check `verificationCurrent` before relying on a successful result. Full captured logs are saved as `mission/criterion-ID-EVENT` and included in the JSON Lines report. Keep the original logs intact for review and integration.
