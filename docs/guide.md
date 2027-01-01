@@ -30,6 +30,7 @@ Press **a** in the wizard. Tab switches between Reviewer and Arbitrator. Enter o
 | --- | --- | --- |
 | Two models | Lead in a fresh context | Lead |
 | Three models with a separate Reviewer | Reviewer | Lead |
+| Three models with a separate Arbitrator | Lead in a fresh context | Arbitrator |
 | Four models | Reviewer | Arbitrator |
 
 The Coder cannot review its own implementation. Changing provider or port while keeping the same model ID does not create a different model. A separately configured Arbitrator must differ from every other participant. All teams use the same controller checks.
