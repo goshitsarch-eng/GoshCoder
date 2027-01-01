@@ -21,12 +21,13 @@ fn addChange(&result transfer, s state, repo String, next String, name String) b
     const before = text.Trim(start.body)
     const final = text.Trim(end.body)
     if before == final return true
-    const now = execute("/usr/bin/git", ["-C", text.Copy(repo), "ls-tree", text.Copy(next),
-            "--", text.Copy(name)], 15000)
+    const now = localRepository(["-C", text.Copy(repo), "ls-tree", text.Copy(next),
+            "--", text.Copy(name)])
     if now.code != 0 return false
     const incoming = text.Trim(now.body)
     if final == incoming return true
-    if before != incoming { result.conflicts += name + "\n" }
+    // Projects requiring pre-edit agreement must review even independent changes.
+    if before != incoming || exists("policy/resolve-first") { result.conflicts += name + "\n" }
     if result.changed > 0 { result.changes += "," }
     result.changed += 1
     result.changes += quote(name) + ":"
@@ -56,7 +57,7 @@ fn transferPolicy(dest String, goal String) bool {
         "final", "confirm", "check-timeout", "repository", "ref", "requests", "deadline",
         "finance", "tokens", "models", "caps", "decisions", "local-timeout", "standby",
         "structured", "single-task", "context", "library", "attachments", "stream",
-        "revisions", "arbitrations", "review-every", "profile",
+        "revisions", "arbitrations", "review-every", "profile", "resolve-first",
         "codex", "claude", "apple-project"] {
         const path = "policy/" + name
         if !exists(path) continue
@@ -81,16 +82,8 @@ fn copyProgram(name String, dest String) bool {
 }
 
 fn freshDestination(dest String, old String, repo String) bool {
-    if !text.StartsWith(dest, "/") || exists(dest) return false
-    const parts = split.Split(dest, "/")
-    if len(parts) < 3 return false
-    const leaf = text.Copy(parts[len(parts) - 1])
-    if leaf == "" || leaf == "." || leaf == ".." return false
-    const n = text.ByteLen(dest) - text.ByteLen(leaf) - 1
-    const parent = text.Slice(dest, 0, n) else { return false }
-    const actual = fs.Canonicalize(parent) else { return false }
-    const path = actual + "/" + leaf
-    if text.StartsWith(path, old + "/") || text.StartsWith(path, repo + "/") return false
+    if !outsideWorktrees(repo, dest) return false
+    if old != "" && (dest == old || text.StartsWith(dest, old + "/")) return false
     fs.CreateDirectory(dest) else { return false }
     true
 }
@@ -109,7 +102,7 @@ fn prepareTransfer(dest String, s state, repo String, next String, pending trans
     if conflicts != "" {
         const diff = projectDiff(s)
         if diff == "" || !write(policy + "/prior-diff", diff) return false
-        print("Competing edits. Fresh implementation and review required.\n" + conflicts)
+        print("Fresh implementation and review required for these paths.\n" + conflicts)
     }
     if s.policy != fingerprint() || sourceRef(repo, read("policy/ref")) != next return false
     process.ChangeWorkingDirectory(dest) else { return false }
@@ -169,7 +162,7 @@ fn transferBrief(s state) String {
         return prior + "\nReapply this exact change, run every required check and review again."
     }
     "\nReconcile prior edits with the current source. Preserve upstream changes." +
-        "\nResolve overlapping paths listed after the revision IDs." + prior +
+        "\nReview the paths listed after the revision IDs." + prior +
         "\nOld diff\n" + read("policy/prior-diff")
 }
 
