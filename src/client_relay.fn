@@ -14,6 +14,7 @@ task openCodePost($input own net.TcpReader, $route String, $model String) String
     const deadline = net.DeadlineAfter(time.Seconds(3)) else { return "" }
     var size u64 = 0
     var done = false
+    var matches = false
     for i in 0..64 {
         const pending = spawn net.ReadLineLimitedUntil($pipe, 4096, deadline)
         const line = $pending.wait()
@@ -23,7 +24,7 @@ task openCodePost($input own net.TcpReader, $route String, $model String) String
         const raw = some else { return "" }
         const header = text.Trim(raw)
         if i == 0 {
-            if header != "POST " + route + "/chat/completions HTTP/1.1" return ""
+            matches = header == "POST " + route + "/chat/completions HTTP/1.1"
             continue
         }
         if header == "" { done = true break }
@@ -41,6 +42,7 @@ task openCodePost($input own net.TcpReader, $route String, $model String) String
     const net.ReadOutcome { Reader Value } = payload
     discard Reader
     const body = Value else { return "" }
+    if !matches return ""
     const value = json.Parse(body) else { return "" }
     var fields = match value { Object(data): data _: { return "" } }
     if clientText(&fields, "model") != model return ""
@@ -99,14 +101,21 @@ task forwardPost($output own net.TcpWriter, $body String, port u64, $finished St
     ok
 }
 
-task denyRepeat($listener own net.TcpListener) bool {
+task denyRepeat($listener own net.TcpListener, $route String, $model String) bool {
     const retry = spawn net.Accept($listener)
     const second = $retry.wait()
     const net.AcceptOutcome { Listener Value } = second
     discard Listener
     const again = Value else { return true }
+    // Closing with unread bytes can reset a retry before the client sees 400.
+    // Reuse the same read limits. Never open another upstream connection.
+    const halves = again.Split() else { return false }
+    const net.StreamPair { Reader Writer } = halves
+    const drain = spawn openCodePost($Reader, $route, $model)
+    const repeated = $drain.wait()
+    discard repeated
     const until = net.DeadlineAfter(time.Seconds(1)) else { return false }
-    const reply = spawn net.WriteConnectionAllUntil($again,
+    const reply = spawn net.WriteAllUntil($Writer,
         "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", until)
     const rejected = $reply.wait()
     discard rejected
@@ -126,13 +135,13 @@ task openCodeRelay(
     const connection = Value else { return false }
     const halves = connection.Split() else { return false }
     const net.StreamPair { Reader Writer } = halves
-    const request = spawn openCodePost($Reader, $route, $model)
+    const request = spawn openCodePost($Reader, text.Copy(route), text.Copy(model))
     const body = $request.wait()
     if body == "" || exists("mission/stop") || exists(end) return false
     const send = spawn forwardPost($Writer, $body, port, $end)
     const ok = $send.wait()
     if !ok return false
-    const reject = spawn denyRepeat($Listener)
+    const reject = spawn denyRepeat($Listener, $route, $model)
     const single = $reject.wait()
     single
 }

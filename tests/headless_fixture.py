@@ -231,10 +231,20 @@ def loopback(model, prompt, mode):
         return
     if mode == 'relay_model':
         body['model'] = 'other'
-    for attempt in range(2 if mode == 'relay_repeat' else 1):
+    for attempt in range(2 if mode in ('relay_repeat', 'relay_split') else 1):
         # The controller must cancel before the fixture gives up on a stalled server.
         conn = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=45)
         try:
+            if attempt and mode == 'relay_split':
+                # The response must survive a separate write of the POST body.
+                payload = json.dumps(body).encode()
+                conn.putrequest('POST', endpoint.path + '/chat/completions')
+                conn.putheader('Content-Length', str(len(payload)))
+                conn.endheaders()
+                time.sleep(0.15)
+                conn.send(payload)
+                assert conn.getresponse().status == 400
+                continue
             conn.request(
                 'POST',
                 endpoint.path + ('/wrong' if mode == 'relay_path' else '/chat/completions'),
@@ -248,7 +258,7 @@ def loopback(model, prompt, mode):
                 assert response.status == 200
                 assert b'[DONE]' in response.read()
         except (ConnectionResetError, http.client.RemoteDisconnected):
-            if mode not in ('relay_model', 'relay_path') and not attempt:
+            if mode == 'relay_split' or (mode not in ('relay_model', 'relay_path') and not attempt):
                 raise
         finally:
             conn.close()

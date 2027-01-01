@@ -395,7 +395,7 @@ def cases():
             yield name, 'usage'
     for mode in ['escape', 'large', 'stderr']:
         yield 'devin', mode
-    for mode in ['relay_missing', 'relay_model', 'relay_path', 'relay_repeat']:
+    for mode in ['relay_missing', 'relay_model', 'relay_path', 'relay_repeat', 'relay_split']:
         yield 'opencode', mode
     yield 'vibe', 'missing'
     yield 'grok', 'empty'
