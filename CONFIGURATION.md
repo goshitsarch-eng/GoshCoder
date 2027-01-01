@@ -61,6 +61,7 @@ Read the generated files in `policy/` before setup. They specify the objective, 
 | `review-every` | Number of assignments between reviews (1–256). Use 0 for final review only. |
 | `decisions` | Require structured technical guidance when resolving a dispute. |
 | `resolve-first` | Require a Coder objection and structured decision before edits. See [conflict handling](VERIFICATION.md#resolving-conflicting-instructions-before-edits). |
+| `splice` | Make one exact replacement in a single existing file. Preserves surrounding source. |
 | `criteria` | Additional named requirements checked separately on the baseline and final tree. |
 | `inference` | Optional per-role HTTP request bytes, output tokens and timeout. A trailing `stream` opts into Chat Completions streaming for that role. See [provider controls](PROVIDERS.md). |
 | `local-timeout`, `stream`, `standby` | Local call deadline, Chat Completions streaming and replica selection. See [provider controls](PROVIDERS.md). |
@@ -170,3 +171,9 @@ printf '%s\t%s\t%s\n' \
 Use up to 12 rows, 32 KiB total and 48 bytes per identifier. The normal verification command still runs on each assignment. Each extra command gets an independent clean snapshot during planning and on every proposed final tree. Changes made by one command disappear before the next. A nonzero exit blocks acceptance even if every other check passed.
 
 Run `goshcoder criteria` or `goshcoder criteria --json` to compare baseline and latest outcomes. Pending items have no recorded result at that test event. Check `verificationCurrent` before relying on a successful result. Full captured logs are saved as `mission/criterion-ID-EVENT` and included in the JSON Lines report. Keep the original logs intact for review and integration.
+
+## Keep surrounding source intact
+
+For a small fix in one existing nonempty text file, create an empty `policy/splice` before setup. Give the Coder the path as the sole writable file, without a removal prefix. It must return a JSON object containing exactly two strings, `find` and `replace`. For example, `{"find":"a - b","replace":"a + b"}` changes one expression. The model chooses both strings.
+
+The controller requires one exact occurrence in the last verified version. Whitespace-only, missing, repeated and overlapping matches fail. Each repair starts from the same verified source, so a rejected change cannot leak into the next one. The controller verifies and reviews the full resulting tree. Use attachments in place of an on-demand library in this mode. Reconciliation against a moved source requires a new implementation and approval.
