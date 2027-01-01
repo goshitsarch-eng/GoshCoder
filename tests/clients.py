@@ -135,6 +135,17 @@ esac
         info = self.rows('probe', code=1)['codex']
         self.assertEqual(info['compatibility'], 'probe-failed')
 
+    def test_prerelease_build_and_invalid_suffix(self):
+        for suffix in ('alpha.2', 'beta.1', 'rc.4'):
+            self.fixture(version='codex-cli 0.172.0-' + suffix)
+            info = self.rows('probe')['codex']
+            self.assertEqual(info['version'], '0.172.0-' + suffix)
+            self.assertEqual(info['compatibility'], 'flags-advertised')
+        for suffix in ('never-forward', 'alpha.no', 'rc.1.2', 'beta.', 'rc.+1'):
+            self.fixture(version='codex-cli 0.172.0-' + suffix)
+            info = self.rows('probe', code=1)['codex']
+            self.assertEqual(info['version'], '')
+
     def test_unknown_version_not_echoed(self):
         self.fixture(version='never-forward')
         info = self.rows('probe', code=1)['codex']

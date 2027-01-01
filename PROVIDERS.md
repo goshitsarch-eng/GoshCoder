@@ -179,7 +179,8 @@ installation that others cannot modify.
 
 - `invalid-pin` means the executable or digest could not be verified.
 - `probe-failed` means inspection failed or the version did not match
-  `codex-cli MAJOR.MINOR.PATCH`.
+  `codex-cli MAJOR.MINOR.PATCH`. Numbered prereleases such as
+  `0.172.0-alpha.2`, `-beta.1` or `-rc.1` are also recognized.
 - `unsupported-version` means the advertised options lack a required flag.
 - `flags-advertised` means the help lists the base options. Schema support
   is reported separately. Check for `structured: advertised` before

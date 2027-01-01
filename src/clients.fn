@@ -93,7 +93,15 @@ fn inspectCommand(path String, dir String, args [String]) String {
 fn codexVersion(raw String) String {
     const parts = split.Fields(raw)
     if len(parts) != 2 || parts[0] != "codex-cli" || text.ByteLen(parts[1]) > 32 return ""
-    const numbers = split.Split(parts[1], ".")
+    var base = text.Copy(parts[1])
+    if const suffix = text.Cut(parts[1], "-") {
+        const label = text.Cut(suffix.After, ".") else { return "" }
+        if label.Before != "alpha" && label.Before != "beta" && label.Before != "rc" return ""
+        const index = parse.U64(label.After) else { return "" }
+        if label.After != f"${index}" return ""
+        base = text.Copy(suffix.Before)
+    }
+    const numbers = split.Split(base, ".")
     if len(numbers) != 3 return ""
     for part in numbers {
         const value = parse.U64(part) else { return "" }
