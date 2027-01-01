@@ -13,6 +13,24 @@ endif()
 if(NOT CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|x86_64|AMD64)$")
   message(FATAL_ERROR "A native ARM64 or x86-64 host is required")
 endif()
+if(WIN32 AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
+  find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+  set(app "${CMAKE_CURRENT_BINARY_DIR}/windows/goshcoder.exe")
+  add_custom_target(foundation_cli ALL
+    COMMAND "${Python3_EXECUTABLE}" tools/windows_build.py --package --out "${CMAKE_CURRENT_BINARY_DIR}"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${app}" "${CMAKE_CURRENT_BINARY_DIR}/goshcoder.exe"
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+    BYPRODUCTS "${app}" "${CMAKE_CURRENT_BINARY_DIR}/goshcoder.exe"
+    VERBATIM)
+  enable_testing()
+  add_test(NAME foundation_version COMMAND "${app}" --version)
+  set_tests_properties(foundation_version PROPERTIES PASS_REGULAR_EXPRESSION "GoshCoder ${version}-dev")
+  add_test(NAME foundation_windows
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/windows.py" --app "${app}")
+  add_test(NAME foundation_identity COMMAND "${CMAKE_COMMAND}" -E compare_files
+           "${app}" "${CMAKE_CURRENT_BINARY_DIR}/goshcoder.exe")
+  return()
+endif()
 if(APPLE)
   set(platform macos)
 elseif(CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")

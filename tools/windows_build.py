@@ -82,9 +82,10 @@ def package(app, dest):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--package', action='store_true')
+    parser.add_argument('--out', type=Path, default=ROOT/'build')
     parser.add_argument('--cc', default=os.getenv('MINGW_CC', 'gcc' if os.name == 'nt'
                                                  else 'x86_64-w64-mingw32-gcc-posix'))
     args = parser.parse_args()
-    app = ROOT/'build/windows/goshcoder.exe'
+    app = args.out.resolve()/'windows/goshcoder.exe'
     build(args.cc, app)
-    print(package(app, ROOT/'build/packages') if args.package else app)
+    print(package(app, args.out.resolve()/'packages') if args.package else app)
