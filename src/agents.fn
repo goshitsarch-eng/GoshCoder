@@ -25,7 +25,7 @@ fn dispatch(role String, input String, seq u64) outcome {
     } else if text.Trim(program) == "@native" {
         nativeCall(physicalRole(role), path)
     } else if text.StartsWith(text.Trim(program), "@codex ") {
-        installedCall(role, input, program)
+        installedCall(role, input, program, seq)
     } else if text.StartsWith(text.Trim(program), "@") {
         modelCall(role, program, input, seq)
     } else { isolatedShell(path, program, seq) }
