@@ -36,6 +36,12 @@ Read the generated files in `policy/` before setup. They specify the objective, 
 | `file` | First path without the removal marker. Keep it consistent with `files`. |
 | `context` | Optional read-only paths from the original revision, one per line. Root AGENTS.md is included when eligible. |
 | `verify` | Operator-supplied Bash program executed at the repository root in an isolated snapshot. Use explicit failure checks. |
+| `library` | Up to 32 exact original paths for [Coder lookups](docs/discovery.md). Requires an unconstrained reply format. |
+| `final` | Second mandatory Bash check on the original snapshot and the last candidate of the plan. |
+| `confirm` | Optional extra Bash check the reviewer can request once per candidate. |
+| `check-timeout` | Per-check deadline in seconds, 1–3600. Default 120. |
+| `decisions` | Require structured technical guidance when resolving a dispute. |
+| `local-timeout`, `stream`, `standby` | Local call deadline, Chat Completions streaming and replica selection. See [provider controls](PROVIDERS.md). |
 | `single-task` | Presence groups the Lead’s plan into one assignment. Use this when only a combined change can pass the check. Corrections and review still run. |
 | `structured` | Presence requests strict JSON Schema output from a compatible local Chat Completions Coder. It requests all scoped files in each reply. Omit it for other servers. |
 | `deadline` | Elapsed seconds allowed at controller boundaries. A running child can finish after the deadline. |
@@ -62,6 +68,24 @@ goshcoder review
 ```
 
 A working proposal must pass the check and receive an exact approval. The controller can issue corrections without your intervention. A failed baseline is evidence of an existing problem. It never exempts the final candidate from passing.
+
+## Change the objective
+
+Stop at a controller boundary. If a worker is running, request `goshcoder pause` first and wait until it stops. In phases `planned`, `authorized`, `milestone`, `revision`, `verified` or `review-pending`, add a requirement like this.
+
+```sh
+goshcoder amend 'Include an example for zero width.'
+goshcoder step
+goshcoder plan
+```
+
+If you paused, use `goshcoder resume` in place of `step`. A stop at the new authorization boundary returns 7. Review the revised plan and use `authorize` and `run` again. The original objective and prior amendments stay visible. Completed provisional tasks and charges remain. An unaccepted candidate can be replaced. Changing the goal never grants new commands, paths, roles or spending authority.
+
+## Review a decision
+
+Each check uses a fresh snapshot. `goshcoder verify` displays the summary and the tail of each check. Complete captured output is under `mission/verify-EVENT`, `mission/final-EVENT` or `mission/confirm-EVENT`. Preserve these files. A reviewer can send `VERIFY` to request the configured confirmation check, `REVISE` with corrections, `ESCALATE` with a conflict or `UNABLE` to block acceptance. Only `APPROVE` alone can approve a verified candidate.
+
+When `policy/decisions` exists, the decision maker must return a JSON object with exactly five nonempty string fields. The field `decision` takes `confirm`, `alternative`, `modify` or `investigate`. The other fields are `reasoning`, `action`, `acceptance` and `uncertainty`. A technical opinion can direct a correction. It cannot approve a merge.
 
 ## Export the result
 

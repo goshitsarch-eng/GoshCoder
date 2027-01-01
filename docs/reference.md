@@ -8,7 +8,13 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `mission WORKSPACE REF OBJECTIVE CHECK LEAD CODER PATH...` | Create a private bare snapshot and policy. See [project setup](../CONFIGURATION.md). |
 | `team`, `providers`, `models` | Show the configured routes and role reuse. |
 | `catalog DATA_DIRECTORY PROVIDER MODEL` | Look up bundled metadata. Availability depends on the service. |
-| `wizard`, `tui` | Edit simple settings or open the dashboard. |
+| `wizard`, `tui` | Create a private project from committed HEAD, edit simple settings or open the dashboard. |
+| `discover [--json]`, `discover search TEXT [PATH]`, `discover show PATH` | Inspect project files without calling a model. |
+| `discover attach PATH...`, `discover clear` | Choose [read-only context](discovery.md) before setup. |
+| `amend OBJECTIVE` | Add a requirement to a project, then replan and authorize again. Accepts text, `@FILE` or `-`. |
+| `report`, `sessions`, `session ID` | Read a JSON mission report, list archives or read an archived report. |
+| `session ID PANEL` | Inspect `plan`, `verify`, `review`, `baseline`, `source` or `transcript EVENT`. |
+| `restore ID` | Move a finished archive back into an empty mission slot. Requires matching policy and target. |
 | `setup`, `step`, `plan`, `authorize` | Initialize the record, advance one operation, show the plan or approve it. |
 | `run`, `resume`, `pause`, `cancel` | Drive the controller, clear pause and continue, request pause or request cancellation. |
 | `status [--json]`, `overview`, `config` | Read a snapshot, mission summary or bound policy. |
@@ -40,4 +46,4 @@ Zero indicates success for the requested operation. A successful step can still 
 
 Project mode accepts up to 128 exact writable paths and 16 read-only references. Each writable or reference set has a 256 KiB serialized bound. Use regular non-executable UTF-8 text, with up to 32 path components and 1,024 path bytes. Each component allows ASCII letters, digits, periods, underscores and hyphens. Leading periods or hyphens, trailing periods, spaces and traversal are rejected. Verification refuses changed checkout bytes on scoped files.
 
-One command captures up to 1 MiB. Keep reports and requests smaller to allow for metadata. The verifier has a 120-second child deadline. The plan supports 256 ordered tasks. Each proposed snapshot must pass the same full check. Group interdependent work that cannot pass separately. The final review covers the original objective and combined diff. There is no automatic conflict resolution, upstream push, arbitrary repository search by the model, extension server or provider failover.
+One command captures up to 1 MiB. Keep reports and requests smaller to allow for metadata. Verification defaults to 120 seconds per command. Set `policy/check-timeout` to 1–3600 seconds before setup. The plan supports 256 ordered tasks. Each proposed snapshot must pass the same full check. Group interdependent work that cannot pass separately. The final review covers the original objective and combined diff. The Coder may query only an explicit [file list](discovery.md#let-the-coder-request-a-small-excerpt). Operators can preselect a [local replica](../PROVIDERS.md#retry-on-a-local-replica). There is no automatic conflict resolution, upstream push, extension server or automatic change of provider.

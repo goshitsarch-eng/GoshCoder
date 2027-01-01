@@ -18,6 +18,8 @@ Use Tab and Shift+Tab to change steps, or jump with a number. Press Enter to edi
 
 Open the printed workspace and run `goshcoder tui`. Review the generated policy, including read-only context, before starting. An eligible root `AGENTS.md` is included automatically. Before setup, use the wizard to change local roles, objective or request cap. Source, path permissions and verification are fixed in the wizard after import. Active missions and advanced policies, including financial controls, are read-only there.
 
+![Reviewing a two-model workspace before import](screenshots/project-draft.png)
+
 ## Navigate the terminal
 
 Press `/` to search commands. Select one with the arrow keys and Enter. Read any confirmation and press Ctrl+Y to approve it, or Escape to return. Confirmation is bound to the displayed mission. Use `/start` for setup, `/step` for planning, then inspect the plan before `/authorize` and `/run`.
@@ -90,3 +92,7 @@ In the private workspace dashboard press **a**. Use Up or Down to select a saved
 Tab cycles through views. Use j and k or Page Up and Page Down to scroll. You can inspect an archive while another mission is active. For older records without a saved objective, GoshCoder shows the current objective only if the policy matches. Otherwise check the archived plan.
 
 To restore a finished record, press **Shift+R**, verify the full mission ID and commit, then press **Ctrl+Y** separately. Restore requires an empty mission slot, a valid journal, the original policy and the expected local target. It moves the selected record back to `mission/`. The mission remains finished. No model runs and no Git branch moves.
+
+A merged record also needs its accepted source, check and verdict. Keep the complete archive intact.
+
+![Reading the original input to a scripted reviewer in an archived mission](screenshots/archive-transcript.png)

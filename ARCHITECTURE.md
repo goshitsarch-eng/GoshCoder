@@ -20,3 +20,9 @@ Project tasks are serial. The simple paired-file policy can run two workers in a
 ## Assurance
 
 The compiler enforces ownership and distinguishes candidate, verified and reviewed values. Trusted package code can construct those values. The controller must validate provenance and current evidence. The runtime reports process results. The OS enforces filesystem and network isolation for sandboxed children. Provider identity, response truth and service charges still depend on external systems. See [security boundaries](SECURITY-REVIEW.md).
+
+## Context and review
+
+Project review starts with the objective, amendments, assignment lines, approved checks, relevant files, combined diff and controller evidence. It excludes the free-form planning conversation. The Lead normally performs review on a fresh call. This separation provides another assessment by the same model. A separate reviewer is optional.
+
+For each passing project candidate, replay locates its testing and optional confirmation events. The controller reconstructs the accepted summaries from complete gate logs before review, checkpoint, integration and export. Amendments invalidate the candidate verdict and require new authorization. Archived JSON reports are read-only summaries. Their hashes record earlier decisions. Use `status --json` for current validity.

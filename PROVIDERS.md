@@ -66,6 +66,12 @@ The gateway supplies regional routing and any vendor-specific headers.
 Azure, Vertex and Bedrock require such a gateway. A local provider
 assertion cannot prove the identity of a remote service.
 
+## Retry on a local replica
+
+For a project with `policy/models`, you may list a second loopback port for the same pinned model on a role's existing adapter. Put one role and port per line in `policy/standby` before setup. For example, `coder 18153` routes eligible retries to port 18153. Use a different port from the primary, between 1024 and 65535. Allowed roles are `lead`, `coder` and a separately configured `advisor`. Shared review uses the Lead route.
+
+A retry after a transient connection or transfer failure, HTTP 408, 429, 500, 502, 503 or 504 can use this port. Each attempt reserves another request. Access denial, malformed results and model mismatches never authorize a route change. Keep account and cost terms identical on both ports.
+
 ## Stream local Chat Completions
 
 Create an empty `policy/stream` file before setup to enable server-sent

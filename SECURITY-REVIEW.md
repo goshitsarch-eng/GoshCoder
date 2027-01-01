@@ -19,3 +19,7 @@ Simple role scripts and native adapters have a narrower sandbox. Their approved 
 ## Interruptions
 
 Cancellation is cooperative. A process may continue until its deadline. Shutdown cannot undo a completed Git update or a remote request. A killed process can leave a temporary directory or an unpublished record. Preserve the entire repository and follow the [recovery guide](docs/guide.md). Do not alter events to obtain an approval.
+
+Read-only references and optional library lookups expose selected source to providers. Treat file contents, project instructions and model messages as untrusted data. A line selection limits direct prompt content. It cannot redact output from checks that read the whole project. New requirements and approval never extend the configured file list or grant a model the right to select a shell command.
+
+Local streaming validates the response as it arrives. The controller only acts on a complete reply. A configured replica receives the same prompt and needs the same trust as the primary. A failed or interrupted request may still incur charges.
