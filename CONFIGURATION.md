@@ -92,6 +92,12 @@ goshcoder review
 
 A working proposal must pass the check and receive an exact approval. The controller can issue corrections without your intervention. A failed baseline is evidence of an existing problem. It never exempts the final candidate from passing.
 
+## Resume an interrupted project
+
+Run `goshcoder resume` from the same private workspace. When a required project check was interrupted, the controller checks the same candidate again under a new event number. It keeps the prior logs and uses no implementation request for this retry. After two retries on the same candidate a further interruption stops the mission.
+
+An interrupted structured arbitration retains the original disputed inputs. The controller reserves a new request before retrying an unpublished decision. After publication the decision and matching model response must still agree with the journal before the Coder can use them.
+
 ## Change the objective
 
 Stop at a controller boundary. If a worker is running, request `goshcoder pause` first and wait until it stops. In phases `planned`, `authorized`, `milestone`, `revision`, `verified` or `review-pending`, add a requirement like this.

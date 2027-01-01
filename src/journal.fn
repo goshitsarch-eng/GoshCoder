@@ -14,6 +14,8 @@ struct state {
     baselineAt u64 = 0
     baselineHash String = ""
     testedAt u64 = 0
+    rechecks u64 = 0
+    pendingDecision bool = false
     confirmedAt u64 = 0
     confirmed bool = false
     carryPlan bool = false
@@ -79,7 +81,7 @@ fn allowed(before String, after String) bool {
         "assisting": after == "generated" || after == "revision"
         "generated": after == "testing"
         "testing": after == "milestone" || after == "verified" || after == "disputed" ||
-            after == "revision"
+            after == "revision" || after == "generated"
         "verified" | "review-pending": after == "reviewing"
         "confirming": after == "verified" || after == "revision" || after == "disputed"
         "reviewing": after == "milestone" || after == "confirming" || after == "review-pending" ||
@@ -246,7 +248,7 @@ fn progress(&s state, fields [String], hash String) bool {
 
 fn reviewTransition(&s state, fields [String]) bool {
     const next = text.Copy(fields[1])
-    if !rememberFindings(&s, fields) return false
+    if !rememberFindings(&s, fields) || !rememberRecovery(&s, fields) return false
     if next == "amended" { s.opinionAt = 0 s.opinionHash = "" s.investigate = false }
     if next == "revision" && (fields[6] == "opinion-recorded" ||
         fields[6] == "research-requested") {

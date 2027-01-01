@@ -15,7 +15,8 @@ fn step(s state) bool {
         "approved": checkpoint(s)
         "reviewing": if projectMode() { retryRole("reviewing", "review-pending", -1) }
         else { record(s, "revision", "-", "interrupted") }
-        "coding" | "assisting" | "testing": record(s, "revision", "-", "interrupted")
+        "testing": retryCheck(s)
+        "coding" | "assisting": record(s, "revision", "-", "interrupted")
         "planning": if projectMode() { retryRole("planning", "plan-pending", -1) }
         else { record(s, "blocked", "-", "interrupted") }
         "saving": saveRef(s)

@@ -51,7 +51,7 @@ fn retrySeal() String {
 
 fn retryCurrent(s state) bool {
     if !priorEvidence(s) return false
-    if s.investigate && opinion(s) == "" return false
+    if (s.investigate || s.pendingDecision && projectMode()) && opinion(s) == "" return false
     if s.phase != "revision" || !projectMode() return true
     if s.retryEvidence != "" return s.retryEvidence == retrySeal()
     if s.retryReason == "opinion-recorded" return digest(read("mission/feedback")) == s.object
@@ -103,7 +103,7 @@ fn arbitrate(s state) bool {
     if !write(f"mission/decision-${s.seq + 1}", feedback) return false
     // Keep the disputed evidence intact while a decision is pending. A crash
     // before publishing the event can safely re-enter the same dispute.
-    if !resolveFirst() && !write("mission/feedback", feedback) return false
+    if !projectMode() && !write("mission/feedback", feedback) return false
     const reason = if research { "research-requested" } else { "opinion-recorded" }
     recordNext("arbitrating", "revision", digest(feedback), reason)
 }

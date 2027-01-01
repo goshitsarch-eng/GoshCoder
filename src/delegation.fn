@@ -119,7 +119,7 @@ fn delegateTask(s state, refs String) bool {
         "\n" + projectInstruction() + libraryInstruction(s) + libraryFeedback(s)
     const previous = if s.phase == "revision" {
         "\nRejected proposal\n" + read("mission/source") + "\nCorrection\n" +
-            read("mission/feedback")
+            correctionNotes(s)
     } else { "" }
     const goal = if exists("policy/structured") {
         "\nImplement now: " + goalText(s)

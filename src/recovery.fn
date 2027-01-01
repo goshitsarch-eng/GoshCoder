@@ -1,0 +1,40 @@
+package gosh.coder
+import std.text
+
+// Before publication, the disputed inputs must stay unchanged. After
+// publication the decision event selects the immutable feedback for this
+// revision, including any transport retries or context lookups.
+fn correctionNotes(s state) String {
+    if s.pendingDecision return opinion(s)
+    read("mission/feedback")
+}
+
+fn rememberRecovery(&s state, fields [String]) bool {
+    const next = text.Copy(fields[1])
+    if next == "generated" {
+        if s.phase == "testing" {
+            if fields[6] != "retry-check" || len(fields) != 7 || fields[4] != s.object ||
+                s.tree == "" || s.rechecks >= 2 return false
+            s.rechecks += 1
+        } else { s.rechecks = 0 }
+    }
+    if next == "generated" || next == "amended" || next == "milestone" || next == "disputed" {
+        s.pendingDecision = false
+    }
+    if next == "revision" {
+        const reason = text.Copy(fields[6])
+        if reason == "library" || reason == "interrupted" ||
+            text.StartsWith(reason, "retry-provider-") return true
+        s.pendingDecision = reason == "opinion-recorded" || reason == "research-requested"
+    }
+    true
+}
+
+// An interrupted command gives no verdict about its input. Verify the same
+// candidate with a new event ID, preserving the prior logs and reservation.
+fn retryCheck(s state) bool {
+    if !projectMode() return record(s, "revision", "-", "interrupted")
+    if digest(read("mission/source")) != s.object || s.tree == "" return false
+    if s.rechecks >= 2 return record(s, "blocked", s.object, "interrupted-check-limit")
+    record(s, "generated", s.object, "retry-check")
+}

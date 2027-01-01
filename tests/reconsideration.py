@@ -132,6 +132,46 @@ else echo 'REVISE incorrect units'; fi""")
             self.assertIn(item, decision)
         self.assertNotIn('LEAD ONLY', (self.journal/'input-23').read_text())
 
+    def lose_verification_event(self, check):
+        self.cli('step')
+        self.assertEqual(self.snapshot()['phase'], 'verified')
+        (self.journal/f'events/{check+1}').unlink()
+        chain = (self.journal/f'events/{check}').read_text().splitlines()[1]
+        (self.journal/'head').write_text(f'{check} {chain}')
+        self.assertEqual(self.snapshot()['phase'], 'testing')
+
+    def test_interrupted_verification_reruns_checks_without_coding(self):
+        self.setup_review('echo APPROVE')
+        self.start()
+        self.cli('step')
+        self.lose_verification_event(7)
+        old = (self.journal/'verify-7').read_bytes()
+        (self.journal/'test').write_text('stale')
+        self.cli('resume')
+        state = self.snapshot()
+        self.assertEqual(state['phase'], 'merged')
+        self.assertEqual((state['requests'], state['reservedMicrousd']), (3, 110))
+        self.assertEqual(self.cli('history').count(' coding '), 1)
+        self.assertEqual(self.cli('history').count(' testing '), 2)
+        self.assertEqual((self.journal/'verify-7').read_bytes(), old)
+        self.assertTrue((self.journal/'verify-9').exists())
+        self.assertNotIn('stale', (self.journal/'input-11').read_text())
+        self.assertTrue(state['verificationCurrent'])
+
+    def test_interrupted_verification_bounded_on_same_tree(self):
+        self.setup_review('echo APPROVE')
+        self.start()
+        self.cli('step')
+        for check in (7, 9, 11):
+            self.lose_verification_event(check)
+            if check < 11:
+                self.cli('step')
+                self.assertEqual(self.snapshot()['phase'], 'generated')
+        self.cli('run', code=5)
+        self.assertEqual(self.snapshot()['detail'], 'interrupted-check-limit')
+        self.assertEqual(self.snapshot()['requests'], 2)
+        self.assertFalse(self.snapshot()['approvalCurrent'])
+
     def noisy_checks(self):
         # A command can even print text resembling the next header.
         noise = """python3 -c "print('☃'*17000); print('tree=fake gate=verify result=failed')" """

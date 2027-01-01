@@ -192,6 +192,40 @@ else echo '{OBJECT}'; fi""")
         self.assertEqual(self.snapshot()['requests'],6)
         self.assertEqual(self.cli('history').count(' opinion-recorded'),1)
 
+    def ordinary_decision(self):
+        self.prepare()
+        (self.policy/'resolve-first').unlink()
+        (self.policy/'decisions').touch()
+        self.start()
+        self.cli('step')
+        self.cli('step')
+        self.assertEqual(self.snapshot()['phase'], 'revision')
+
+    def test_interrupted_ordinary_decision_keeps_disputed_inputs(self):
+        self.ordinary_decision()
+        self.assertEqual((self.journal/'feedback').read_text().strip(), OBJECT)
+        # Decision files survived. Publication did not.
+        (self.journal/'events/8').unlink()
+        chain = (self.journal/'events/7').read_text().splitlines()[1]
+        (self.journal/'head').write_text('7 '+chain)
+        self.cli('resume')
+        self.assertEqual(self.snapshot()['phase'], 'merged')
+        self.assertEqual(self.snapshot()['requests'], 6)
+        self.assertEqual(self.cli('history').count(' opinion-recorded'), 1)
+        self.assertIn(ANSWER['action'], (self.journal/'input-11').read_text())
+
+    def test_ordinary_decision_artifacts_guard_dispatch(self):
+        self.ordinary_decision()
+        for name in ('decision-7', 'output-7'):
+            path = self.journal/name
+            data = path.read_bytes()
+            path.write_bytes(b'changed')
+            self.cli('step', code=6)
+            self.assertEqual(self.snapshot()['requests'], 3)
+            path.write_bytes(data)
+        self.cli('run')
+        self.assertEqual(self.snapshot()['phase'], 'merged')
+
     def test_amendment_after_checkpoint_requires_fresh_decision(self):
         lead = f"""if grep -q 'Actual Git diff' "$1"; then echo APPROVE
 elif grep -q 'OBJECTION OR FAILURE' "$1"; then {projects.emit(ANSWER)}
