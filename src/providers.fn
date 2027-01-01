@@ -51,6 +51,7 @@ fn messageText($value json.Value, ollama bool, strict bool) String {
 
 fn decode(provider String, response String) String {
     if provider == "@azure" return azureReply(response)
+    if regional(provider) return regionalReply(provider, response)
     const wire = protocol(provider)
     if extended(wire) return wireReply(wire, response)
     const root = json.Parse(response) else { return "" }
@@ -133,6 +134,7 @@ fn modelCall(role String, config String, input String, seq u64, focus String) ou
 fn modelResult(role String, parts [String], raw String, seq u64) outcome {
     const wire = protocol(parts[0])
     const remote = directAdapter(parts[0])
+    if regional(parts[0]) return regionalResult(parts[0], parts[1], raw, seq)
     if parts[0] == "@azure" return azureResult(parts[1], raw, seq)
     if remote {
         if !remoteModel(parts[0], parts[1], raw) return failed()

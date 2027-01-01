@@ -158,7 +158,8 @@ fn financeReport(s state) String {
 fn providerId(role String) String {
     for line in split.Lines(read("policy/models")) {
         const parts = split.Fields(line)
-        if (len(parts) == 4 || validAzurePin(parts)) && parts[0] == physicalRole(role) {
+        if len(parts) < 4 || parts[0] != physicalRole(role) continue
+        if len(parts) == 4 || validAzurePin(parts) || regionalPin(parts) {
             return text.Copy(parts[3])
         }
     }

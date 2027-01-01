@@ -7,6 +7,7 @@ import std.text
 // Strict policy is optional for existing local endpoints. It pins both the
 // transport and the model. A model name alone never grants an alternative route.
 fn validPinShape(parts [String]) bool {
+    if len(parts) > 1 && regional(parts[1]) return regionalPin(parts)
     if len(parts) > 1 && parts[1] == "@azure" return validAzurePin(parts)
     len(parts) == 3 || len(parts) == 4
 }

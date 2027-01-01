@@ -63,8 +63,8 @@ per-call deadline in seconds (1–600) before setup for slower local models.
 | `@mistral-local` | `/v1/conversations` | Yes |
 
 The gateway supplies regional routing and any vendor-specific headers.
-Vertex and Bedrock require a gateway. Azure also supports a direct
-connection as described below. A local provider assertion cannot prove
+Vertex, Bedrock and Azure also support direct
+connections as described below. A local provider assertion cannot prove
 the identity of a remote service.
 
 ## Retry on a local replica
@@ -107,6 +107,8 @@ have not been verified. Set an account-side spending limit first.
 | Adapter | Exact origin | Header file uses |
 | --- | --- | --- |
 | `@responses`, `@chat` | `https://api.openai.com` | Bearer authorization |
+| `@vertex` | `https://REGION-aiplatform.googleapis.com` | Google bearer authorization |
+| `@bedrock` | `https://bedrock-runtime.REGION.amazonaws.com` | Bedrock bearer authorization |
 | `@azure` | `https://RESOURCE.openai.azure.com` | `api-key` or Bearer authorization |
 | `@anthropic` | `https://api.anthropic.com` | `x-api-key` |
 | `@gemini` | `https://generativelanguage.googleapis.com` | `x-goog-api-key` |
@@ -137,7 +139,8 @@ coder @openai-local builder
 4. Use a trusted credential manager to supply a regular file containing the
    required HTTP header outside the project and mission workspace. Use a
    canonical absolute path without symlinks, mode 400 or 600. Set
-   `GOSHCODER_LEAD_RESPONSES_HEADERS` to that path. For other routes except Azure use
+   `GOSHCODER_LEAD_RESPONSES_HEADERS` to that path. For providers other than Azure,
+   Vertex and Bedrock use
    `GOSHCODER_ROLE_ADAPTER_HEADERS`, with uppercase role and adapter names
    and no `@`. Inherited roles use the Lead's variable. Only curl needs
    the header contents. Keep that file private and unchanged during a mission.
@@ -195,6 +198,72 @@ the [Azure OpenAI REST specification](https://learn.microsoft.com/en-us/rest/api
 and [Microsoft Entra authentication](https://learn.microsoft.com/en-us/azure/foundry/foundry-models/how-to/configure-entra-id)
 from Context7 library `/websites/learn_microsoft_en-us`. Offline tests use
 a simulated service in a network-isolated Linux environment.
+
+### Use regional Vertex AI and Amazon Bedrock
+
+These routes connect to public regional inference services. This two-model
+example uses **placeholder** model IDs, a Google Cloud project ID and a pair
+of regions. Pick models and regions authorized for your own accounts before
+running setup. Check model availability and data residency requirements with
+each provider. The adapter never selects a region automatically.
+
+| File | Example content |
+| --- | --- |
+| `policy/lead` | `@vertex model-1 https://us-central1-aiplatform.googleapis.com` |
+| `policy/coder` | `@bedrock vendor.model-v1:0 https://bedrock-runtime.us-east-1.amazonaws.com` |
+| `policy/models` first line | `lead @vertex model-1 us-central1-aiplatform.googleapis.com team-west` |
+| `policy/models` second line | `coder @bedrock vendor.model-v1:0 bedrock-runtime.us-east-1.amazonaws.com` |
+| `policy/tokens` | `262144 4096` |
+
+Configure positive Lead and Coder reservations in `policy/finance`. Optional
+ceilings can target `@vertex`, `@bedrock`, `provider.HOST` or `model.MODEL`.
+Do not send account keys in policy. Supply each of these variables as a
+**path** to a separate private file with one `Authorization: Bearer` header.
+
+| Example variable | File contains the header for |
+| --- | --- |
+| `GOSHCODER_LEAD_VERTEX_US_CENTRAL1_TEAM_WEST_HEADERS` | A Google OAuth access token for the selected project |
+| `GOSHCODER_CODER_BEDROCK_US_EAST_1_HEADERS` | An Amazon Bedrock API key for the selected account and region |
+
+Use uppercase role, service, region and (for Vertex) project. Replace each
+hyphen with an underscore. The shared Reviewer uses the Lead's variable.
+Renew bearer credentials externally. No SDK profile, metadata service,
+SigV4 signing or generic credential fallback is used.
+
+**Vertex AI** calls `generateContent` under
+`/v1/projects/PROJECT/locations/REGION/publishers/google/models/MODEL`.
+Use a 6–30 character Google project ID. The returned `modelVersion` must
+match the request exactly. Aliases that resolve to a different ID fail.
+Only a single model text part with a successful `STOP` can become a result.
+Candidate and thinking tokens both count towards output usage.
+
+**Amazon Bedrock** calls `/model/MODEL/converse`. Supply a regional base
+model ID of the form `vendor.name` or `vendor.name:0`. Each name component
+allows lowercase ASCII letters, digits and internal hyphens. ARNs and
+cross-region inference profiles are excluded. The authenticated HTTPS
+origin and request path select the model. Converse normally omits the
+model ID in its response, so there is no independent model confirmation.
+A conflicting returned ID fails validation. Only a single assistant text
+block with `end_turn` is accepted.
+
+Both adapters require consistent provider token reports. Tool requests,
+truncated text, unexpected cache charges on Bedrock and incomplete results
+cannot approve work. The controller keeps the reservation and available
+token evidence on rejected turns. Region names must match the reviewed
+regional endpoint lists in `src/regional.fn`. Global and custom endpoints are
+excluded. Offline tests replace curl inside a private Linux network namespace
+and run both Lead/Coder combinations. They cannot verify account access,
+real model availability, pricing or vendor-side routing.
+
+Protocol checks used Context7 libraries
+`/websites/cloud_google_vertex-ai_generative-ai_reference_rest_v1beta1`
+and `/websites/aws_amazon_bedrock`, followed by the official
+[Vertex v1 API](https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/projects.locations.publishers.models/generateContent),
+[usage metadata](https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/GenerateContentResponse),
+[Vertex locations](https://cloud.google.com/vertex-ai/generative-ai/docs/learn/locations),
+[Converse API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html),
+[Bedrock API keys](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys-use.html)
+and [Bedrock endpoints](https://docs.aws.amazon.com/general/latest/gr/bedrock.html).
 
 ## Inspect installed clients
 

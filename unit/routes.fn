@@ -26,8 +26,8 @@ test "reasoning items cannot approve or introduce tools" {
 }
 
 test "paid requests carry the configured output ceiling" {
-    const routes = ["@responses", "@azure", "@chat", "@gemini", "@anthropic", "@mistral",
-        "@openrouter"]
+    const routes = ["@responses", "@azure", "@chat", "@gemini", "@vertex", "@bedrock",
+        "@anthropic", "@mistral", "@openrouter"]
     for adapter in routes {
         const wire = protocol(adapter)
         const raw = wireBody(wire, "test", "guide", "test")
@@ -47,7 +47,7 @@ test "paid requests carry the configured output ceiling" {
 
 test "direct Azure requires a canonical public endpoint and a completed assistant turn" {
     const host = "https://team-west.openai.azure.com"
-    expect(directUrl("@azure", host, "release") == host + "/openai/v1/responses")
+    expect(directUrl("@azure", host, "release", "") == host + "/openai/v1/responses")
     for label in ["", "a", "to.dot", "xn--test", "-test", "test-", "abc/def", "ABC"] {
         expect(!approvedOrigin("@azure", "https://" + label + ".openai.azure.com"))
     }
@@ -62,4 +62,28 @@ test "direct Azure requires a canonical public endpoint and a completed assistan
     expect(decode("@azure", text.Replace(body, "assistant", "user")) == "")
     expect(decode("@azure", text.Replace(body, "message", "function_call")) == "")
     expect(decode("@azure", text.Replace(body, "output_text", "refusal")) == "")
+}
+
+test "regional routes build exact public service paths" {
+    const vertex = "https://us-central1-aiplatform.googleapis.com"
+    const bedrock = "https://bedrock-runtime.us-east-1.amazonaws.com"
+    expect(regionalUrl("@vertex", vertex, "model-1", "team-west") == vertex +
+        "/v1/projects/team-west/locations/us-central1/publishers/google/models/model-1" +
+        ":generateContent")
+    expect(regionalUrl("@bedrock", bedrock, "vendor.model-v1:0", "") == bedrock +
+        "/model/vendor.model-v1:0/converse")
+    expect(!approvedOrigin("@bedrock", vertex))
+    expect(!approvedOrigin("@vertex", bedrock))
+    expect(!approvedOrigin("@bedrock", "https://bedrock-runtime.s3-us-west-2.amazonaws.com"))
+    expect(!approvedOrigin("@vertex", "https://global-aiplatform.googleapis.com"))
+    for suffix in ["/", ".", ":443", "@example.org", ".example.org", "?a", "#a"] {
+        expect(!approvedOrigin("@vertex", vertex + suffix))
+        expect(!approvedOrigin("@bedrock", bedrock + suffix))
+    }
+    for name in ["us.vendor.model-v1:0", "vendor.name:", "arn:aws", "a.b/c", "a.b%2Fc"] {
+        expect(!bedrockModel(name))
+    }
+    for project in ["", "a-short-", "../../bad", "123456", "Bad-Upper", "a_bcd12"] {
+        expect(!validVertexProject(project))
+    }
 }
