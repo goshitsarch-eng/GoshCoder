@@ -1,0 +1,113 @@
+package gosh.coder
+import std.fs
+import std.process
+import std.split
+import std.text
+
+// Operate on a source checkout without the controller's GIT_INDEX_FILE.
+// Never consult inherited credentials, prompt for login, run checkout hooks
+// or let a fetch contact a non-file transport.
+fn localRepository(args [String]) outcome {
+    const options = process.Options {
+        WorkingDirectory = .None
+        InheritEnvironment = false
+        OutputLimit = 1048576
+    }
+    const opened = process.Open("/usr/bin/git", $options) else { return failed() }
+    var cmd = opened
+    if !gitOptions(&cmd, "/usr/bin/git") return failed()
+    for arg in ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false",
+        "-c", "submodule.recurse=false", "-c", "maintenance.auto=false"] {
+        cmd.AddArgument(arg) else { return failed() }
+    }
+    for arg in args { cmd.AddArgument(arg) else { return failed() } }
+    for entry in ["PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_ALLOW_PROTOCOL=file", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0",
+        "GIT_OPTIONAL_LOCKS=0"] {
+        cmd.AddEnvironment(entry) else { return failed() }
+    }
+    cmd.SetTimeout(30000) else { return failed() }
+    const result = cmd.Capture() else { return failed() }
+    const body = result.StdoutText() else { return failed() }
+    outcome { code = result.ExitCode body = text.Copy(body) }
+}
+
+fn sourceLine(args [String]) String {
+    const result = localRepository(args)
+    if result.code != 0 || !text.EndsWith(result.body, "\n") return ""
+    const line = text.Slice(result.body, 0, text.ByteLen(result.body) - 1) else { return "" }
+    if line == "" || text.ByteLen(line) > 4096 || safe(line, 8192) != line return ""
+    line
+}
+
+// Reconfirm the path is still the original checkout root. A missing linked
+// worktree must not silently fall back to another repository above it.
+fn sourceRoot(root String) bool {
+    const resolved = fs.Canonicalize(root) else { return false }
+    if resolved != root || !text.StartsWith(root, "/") return false
+    sourceLine(["-C", text.Copy(root), "rev-parse", "--show-toplevel"]) == root
+}
+
+fn outsideWorktrees(repo String, dest String) bool {
+    if !workspacePath(repo, dest) || safe(dest, 8192) != dest return false
+    const data = localRepository(["-C", text.Copy(repo), "worktree", "list", "--porcelain"])
+    if data.code != 0 || data.body == "" return false
+    var present = false
+    for row in split.Lines(data.body) {
+        if !text.StartsWith(row, "worktree ") continue
+        const dir = text.Slice(row, 9, text.ByteLen(row)) else { return false }
+        if !text.StartsWith(dir, "/") || dest == dir || text.StartsWith(dest, dir + "/") {
+            return false
+        }
+        if dir == repo { present = true }
+    }
+    present
+}
+
+// Require a direct, exported ref pointing at the approved object. No export
+// or branch update is implicit in requesting a review worktree.
+fn exportedResult(repo String, s state) bool {
+    if !sessionKey(s.id) || !sourceRoot(repo) return false
+    const name = "refs/heads/goshcoder/" + s.id
+    if !exportDestination(repo, name, false) return false
+    sourceLine(["-C", text.Copy(repo), "show-ref", "--verify", "--hash", name]) == s.object
+}
+
+// Let Git register its own detached worktree. Materialize files through the
+// private repository, which has no checkout filters from the source config.
+// Never use --force, overwrite user files or remove a partially populated path.
+fn populateWorktree(repo String, dest String, s state) bool {
+    const link = localRepository(["-C", text.Copy(repo), "worktree", "add",
+            "--quiet", "--detach", "--no-checkout", text.Copy(dest), text.Copy(s.object)])
+    if link.code != 0 || !sourceRoot(dest) || sourceRef(dest, "HEAD") != s.object return false
+    const index = localRepository(["-C", text.Copy(dest), "read-tree", text.Copy(s.object)])
+    if index.code != 0 || !checkedGit(["read-tree", text.Copy(s.object)]) return false
+    if !checkedGit(["--work-tree=" + dest, "checkout-index", "--all",
+            "--prefix=" + dest + "/"]) return false
+    exactFiles(s.tree, dest)
+}
+
+fn reviewWorktree(dest String) i32 {
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    const s = replay(false) else { return 4 }
+    if !projectMode() || s.phase != "merged" || current() != s.object return 1
+    const source = read("mission/source")
+    if !matchesCheckpoint(s, s.object, source, approval(source)) return 6
+    const repo = read("policy/repository")
+    if !exportedResult(repo, s) {
+        print("Review needs the verified export branch. Check the source and run export first.")
+        return 6
+    }
+    const old = process.WorkingDirectory() else { return 1 }
+    if !freshDestination(dest, old, repo) {
+        print("Choose a new absolute directory outside the workspace and all source worktrees.")
+        return 1
+    }
+    if !populateWorktree(repo, dest, s) {
+        print("Worktree incomplete. Inspect the destination and git worktree list before retrying.")
+        return 1
+    }
+    print("Detached review worktree " + safe(dest, 4096))
+    print("Verified commit " + s.object)
+    0
+}

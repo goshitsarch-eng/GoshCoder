@@ -18,9 +18,16 @@ fn objectiveArg(arg String) String {
 }
 
 fn sourceRef(root String, ref String) String {
-    if ref != "HEAD" && !validName(ref) return ""
+    if !sourceRoot(root) || ref == "" || text.ByteLen(ref) > 1024 return ""
+    if text.StartsWith(ref, "-") || safe(ref, 2048) != ref return ""
     const key = if ref == "HEAD" { "HEAD" } else { "refs/heads/" + ref }
-    git(["-C", text.Copy(root), "rev-parse", "--verify", key + "^{commit}"])
+    if ref != "HEAD" && localRepository(["check-ref-format", text.Copy(key)]).code != 0 {
+        return ""
+    }
+    const oid = sourceLine(["-C", text.Copy(root), "show-ref", "--verify", "--hash", key])
+    if text.ByteLen(oid) != 40 && text.ByteLen(oid) != 64 return ""
+    if sourceLine(["-C", text.Copy(root), "cat-file", "-t", text.Copy(oid)]) != "commit" return ""
+    oid
 }
 
 fn missionPolicy(args [String], objective String, repo String, paths String) bool {
@@ -46,7 +53,7 @@ fn originalGuide() bool {
 // Import only committed data. Never borrow the source index, Git config or hooks.
 fn createMission(args [String]) i32 {
     if len(args) < 8 || len(args) > 135 || !projectHost() return 2
-    const root = git(["rev-parse", "--show-toplevel"])
+    const root = sourceLine(["rev-parse", "--show-toplevel"])
     if root == "" || exists(args[1]) || !text.StartsWith(args[1], "/") return 2
     const objective = objectiveArg(args[3])
     if objective == "" || text.ByteLen(objective) > 65536 return 2
@@ -58,7 +65,10 @@ fn createMission(args [String]) i32 {
         paths += args[i] + "\n"
     }
     if detachInput() != 1 || lockWorkspace() != 1 return 3
-    fs.CreateDirectory(args[1]) else { return 1 }
+    if !freshDestination(args[1], "", root) {
+        print("Choose a new absolute directory outside all source worktrees.")
+        return 1
+    }
     process.ChangeWorkingDirectory(args[1]) else { return 1 }
     if !importBase(root, base) || !missionPolicy(args, objective, root, paths) return 1
     print("Private workspace " + safe(args[1], 4096))
@@ -68,9 +78,14 @@ fn createMission(args [String]) i32 {
 }
 
 fn importBase(root String, base String) bool {
-    if !checkedGit(["init", "--bare", "-q", "--initial-branch=main", "."]) return false
-    if !checkedGit(["fetch", "-q", "--no-tags", "--no-write-fetch-head",
-            "--no-auto-maintenance", text.Copy(root), base + ":" + target]) return false
+    const format = sourceLine(["-C", text.Copy(root), "rev-parse", "--show-object-format"])
+    if format != "sha1" && format != "sha256" return false
+    if !checkedGit(["init", "--bare", "-q", "--initial-branch=main",
+            "--object-format=" + format, "."]) return false
+    const fetch = localRepository(["fetch", "-q", "--no-tags", "--no-write-fetch-head",
+            "--no-auto-maintenance", "--no-recurse-submodules", text.Copy(root),
+            base + ":" + target])
+    if fetch.code != 0 return false
     current() == base
 }
 
@@ -89,11 +104,14 @@ fn exportBranch() i32 {
     }
     if !sessionKey(s.id) return 6
     const branch = "refs/heads/goshcoder/" + s.id
-    const existing = git(["-C", text.Copy(repo), "rev-parse", "--verify", text.Copy(branch)])
+    const existing = sourceLine(["-C", text.Copy(repo), "show-ref", "--verify", "--hash",
+            text.Copy(branch)])
     if existing != "" && existing != s.object return 6
     if existing == "" {
-        if !checkedGit(["-C", text.Copy(repo), "fetch", "--no-tags", "--no-write-fetch-head",
-                "--no-auto-maintenance", text.Copy(root), text.Copy(s.object)]) return 1
+        const fetch = localRepository(["-C", text.Copy(repo), "fetch", "--no-tags",
+                "--no-write-fetch-head", "--no-auto-maintenance", "--no-recurse-submodules",
+                text.Copy(root), text.Copy(s.object)])
+        if fetch.code != 0 return 1
     }
     if sourceRef(repo, ref) != s.base return 6
     const key = if ref == "HEAD" { "HEAD" } else { "refs/heads/" + ref }

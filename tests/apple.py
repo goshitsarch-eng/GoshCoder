@@ -74,8 +74,9 @@ fn main() i32 {
 class AppleMission(unittest.TestCase):
     def test_consent_and_read_only_checkout(self):
         with tempfile.TemporaryDirectory() as folder:
-            repo = Path(folder).resolve()
-            work = repo/'private'
+            repo = Path(folder).resolve()/'repo'
+            repo.mkdir()
+            work = repo.parent/'private'
             (repo/'answer.txt').write_text('1')
             for args in [['init', '-qb', 'main'], ['add', 'answer.txt'],
                          ['-c', 'user.name=Test', '-c', 'user.email=t@example.invalid',
