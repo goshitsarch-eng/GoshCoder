@@ -6,7 +6,7 @@ import std.random
 
 fn projectPlan(s state) bool {
     const refs = contextFor(s.base) else { return false }
-    const baseline = projectReport(s.base, s.seq + 1, true)
+    const baseline = projectReport(s.base, s.seq + 1, true, 0)
     if baseline.code < 0 || !write("mission/baseline", baseline.body) {
         print("Cannot run baseline. Check bubblewrap, command and repository.")
         return false
@@ -140,7 +140,7 @@ fn testProject(s state, source String) bool {
     if source != actual || !scopedChange(s.base, s.tree) return false
     const pending = replay(false) else { return false }
     const last = taskAt(s, s.completedTasks + 1) == ""
-    const result = projectReport(s.tree, s.seq + 1, last)
+    const result = projectReport(s.tree, s.seq + 1, last, s.baselineAt)
     if result.body == "" || !write("mission/test", result.body) return false
     if result.code != 0 {
         const message = "Required check failed. Compare the original baseline:\n" +

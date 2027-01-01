@@ -81,6 +81,12 @@ goshcoder plan
 
 If you paused, use `goshcoder resume` in place of `step`. A stop at the new authorization boundary returns 7. Review the revised plan and use `authorize` and `run` again. The original objective and prior amendments stay visible. Completed provisional tasks and charges remain. An unaccepted candidate can be replaced. Changing the goal never grants new commands, paths, roles or spending authority.
 
+## Compare checks with the original
+
+Read the `comparison` field in `goshcoder verify`. Each required check compares its own exit code and exact captured output with the corresponding baseline. A failure after a pass is new. An identical failure is marked `same-failure`. A different exit or different output is marked `changed-failure`. This can include timestamps or other incidental differences. A pass after failure is marked `passed-after-failure`. A confirmation is an additional check without a baseline.
+
+To distinguish failures within one command, print a stable line such as `GOSH_FAIL invoices.rounding` per failed case. The controller also recognizes lines starting with `FAIL: `, `ERROR: ` and `FAILED `. The diagnostic counts `priorIds` and `newIds` use exact lines, up to 64 unique entries of at most 256 bytes per run. These are clues for assessing regressions. Every mandatory check must still exit zero.
+
 ## Review a decision
 
 Each check uses a fresh snapshot. `goshcoder verify` displays the summary and the tail of each check. Complete captured output is under `mission/verify-EVENT`, `mission/final-EVENT` or `mission/confirm-EVENT`. Preserve these files. A reviewer can send `VERIFY` to request the configured confirmation check, `REVISE` with corrections, `ESCALATE` with a conflict or `UNABLE` to block acceptance. Only `APPROVE` alone can approve a verified candidate.

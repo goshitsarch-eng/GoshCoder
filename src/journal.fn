@@ -11,6 +11,7 @@ struct state {
     anchor String = ""
     completedTasks u64 = 0
     unavailable u64 = 0
+    baselineAt u64 = 0
     testedAt u64 = 0
     confirmedAt u64 = 0
     confirmed bool = false
@@ -231,6 +232,7 @@ fn archive() bool {
 
 fn rememberEvidence(&s state, phase String, object String) void {
     if phase == "generated" { s.confirmed = false }
+    if phase == "planning" { s.baselineAt = s.seq + 1 }
     if phase == "testing" { s.testedAt = s.seq + 1 }
     if phase == "confirming" {
         s.confirmed = true

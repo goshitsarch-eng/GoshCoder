@@ -1,0 +1,69 @@
+package gosh.coder
+import std.split
+import std.text
+
+// Diagnostic IDs are evidence for triage. They never waive an exit code.
+fn failureNames(output String) String {
+    var keys = "\n"
+    var count u64 = 0
+    for line in split.Lines(output) {
+        if text.ByteLen(line) > 256 continue
+        if !text.StartsWith(line, "GOSH_FAIL ") && !text.StartsWith(line, "FAIL: ") &&
+            !text.StartsWith(line, "ERROR: ") && !text.StartsWith(line, "FAILED ") continue
+        if text.Contains(keys, "\n" + line + "\n") continue
+        keys += line + "\n"
+        count += 1
+        if count == 64 break
+    }
+    keys
+}
+
+fn failureCounts(before String, after String) String {
+    const old = failureNames(before)
+    const fresh = failureNames(after)
+    var same u64 = 0
+    var added u64 = 0
+    for name in split.Lines(fresh) {
+        if name == "" continue
+        if text.Contains(old, "\n" + name + "\n") { same += 1 }
+        else { added += 1 }
+    }
+    if same + added == 0 return ""
+    f" priorIds=${same} newIds=${added}"
+}
+
+fn gateDelta(gate String, origin u64, result outcome) String {
+    if gate == "confirm" return "additional"
+    if origin == 0 return "baseline"
+    const prior = read(f"mission/${gate}-${origin}")
+    const pair = text.Cut(prior, "\n") else { return "unknown" }
+    if text.Contains(pair.Before, " exit=0 ") {
+        if result.code == 0 return "still-passing"
+        return "new-failure" + failureCounts("", result.body)
+    }
+    if result.code == 0 return "passed-after-failure"
+    const sameCode = text.Contains(pair.Before, f" exit=${result.code} ")
+    const label = if sameCode && pair.After == result.body { "same-failure" }
+    else { "changed-failure" }
+    label + failureCounts(pair.After, result.body)
+}
+
+// Flag possible weakening, including removal of an entire test file. A
+// reviewer still needs to check equivalence and intentional replacements.
+fn reviewRisk(diff String) String {
+    var sensitive = false
+    for row in split.Lines(diff) {
+        if !text.StartsWith(row, "-") continue
+        const line = text.Lower(row)
+        if text.StartsWith(line, "--- a/") {
+            sensitive = text.Contains(line, "test") || text.Contains(line, "spec") ||
+                text.Contains(line, "check") || text.Contains(line, "lint")
+            continue
+        }
+        if sensitive || text.Contains(line, "assert") || text.Contains(line, "expect(") ||
+            text.Contains(line, "require(") {
+            return "\nPossible removal of checks. Verify equivalent coverage before approval."
+        }
+    }
+    ""
+}

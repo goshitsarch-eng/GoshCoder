@@ -84,11 +84,13 @@ fn review(s state) bool {
     const source = read("mission/source")
     if evidence(source) != s.object || !retainedReports(s) return false
     const refs = contextFor(s.base) else { return false }
+    const diff = if projectMode() { projectDiff(s) } else { "" }
+    if projectMode() && diff == "" return false
     if !reserve(s, "reviewing") return false
     const context = reviewBrief(s) + refs + "\nBEFORE\n" + read("mission/original") +
         "\nAFTER\n" + source + "\nEVIDENCE\n" + excerpt(read("mission/test"))
     const extra = if projectMode() {
-        "\nActual Git diff\n" + projectDiff(s) +
+        "\nActual Git diff\n" + diff + reviewRisk(diff) +
             "\nCheck the entire original objective and every task. APPROVE alone if complete. " +
             "Otherwise reply REVISE with specific corrections, ESCALATE with the conflict, " +
             "or UNABLE if assessment is impossible." + confirmationHint(s)
@@ -147,7 +149,7 @@ fn confirmProject(s state) bool {
     if digest(digest(source) + digest(prior)) != s.object return false
     const manifestText = manifest(s.tree) else { return false }
     if manifestText != source return false
-    const result = runGate(s.tree, s.seq, "confirm")
+    const result = runGate(s.tree, s.seq, "confirm", 0)
     if result.body == "" return false
     const report = prior + "\n" + result.body
     if !write("mission/test", report) return false

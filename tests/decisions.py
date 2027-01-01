@@ -89,6 +89,38 @@ else echo 'Working note: deliberately hidden'; echo 'TASK Fix and test the calcu
         for part in ('Actual Git diff', 'exit=0', 'Use whole cents', projects.OBJECTIVE):
             self.assertIn(part, reviewer)
 
+    def test_failure_sets_and_regression(self):
+        self.init(check="""echo 'GOSH_FAIL current'
+test ! -f test_total.py || echo 'FAIL: regression'
+exit 1""")
+        (self.policy/'final').write_text('test ! -f test_total.py')
+        self.start()
+        self.cli('step')
+        self.cli('step')
+        summary = (self.journal/'test').read_text()
+        self.assertIn('comparison=changed-failure priorIds=1 newIds=1', summary)
+        self.assertIn('comparison=new-failure', summary)
+        self.assertEqual(self.snapshot()['phase'], 'revision')
+
+    def test_repeated_failure_is_still_blocking(self):
+        self.init(check="echo 'ERROR: unable to price'; exit 1")
+        self.start()
+        self.cli('step')
+        self.cli('step')
+        self.assertIn('comparison=same-failure priorIds=1 newIds=0',
+                      (self.journal/'test').read_text())
+        self.assertFalse(self.snapshot()['verificationCurrent'])
+
+    def test_weakened_assertion_flagged_for_review(self):
+        (self.repo/'test_total.py').write_text('assert 1 == 1\n')
+        self.git('add', 'test_total.py')
+        self.commit('baseline assertion')
+        self.init()
+        self.start()
+        self.cli('run')
+        self.assertIn('Possible removal of checks', (self.journal/'input-9').read_text())
+        self.assertIn('comparison=passed-after-failure', (self.journal/'test').read_text())
+
     def test_separate_final_check_needs_correction(self):
         weak = {**self.files, 'docs/prices.md': 'Incomplete'}
         self.init(coder=f"""if grep -q 'Latest failure' "$1"; then {projects.emit(self.files)}
