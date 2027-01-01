@@ -78,12 +78,12 @@ fn selectedReferences(machine bool) String {
     var body = ""
     for path in split.Lines(contextNames()) {
         if path == "" continue
-        if !validReference(path) continue
+        if !validReference(referencePath(path)) continue
         if machine {
             if body != "" { body += "," }
             body += quote(path)
         } else {
-            body += "  " + path + "\n"
+            body += "  " + safe(path, 16400) + "\n"
         }
     }
     body
@@ -117,7 +117,7 @@ fn inventory(base String, machine bool) i32 {
     print("Committed snapshot  " + base)
     print("Applicable instructions, project skills and build files\n" + rows)
     print("Selected read-only references for model requests\n" + selectedReferences(false))
-    print("Inspect with discover show PATH. Before setup, use discover attach PATH... or clear.")
+    print("Inspect with discover show PATH. Before setup, use instructions, attach or clear.")
     0
 }
 
@@ -168,6 +168,10 @@ fn selectReferences(args [String], base String) i32 {
         print("References are locked after setup. Create another workspace to change them.")
         return 1
     }
+    if args[1] == "instructions" {
+        if len(args) != 2 return 2
+        return selectInstructions(base)
+    }
     if args[1] == "clear" {
         if len(args) != 2 return 2
         if exists("policy/context") {
@@ -184,12 +188,22 @@ fn selectReferences(args [String], base String) i32 {
         if selected != "" { selected += "\n" }
         selected += args[i]
     }
+    saveReferences(base, selected)
+}
+
+fn saveReferences(base String, selected String) i32 {
     const refs = referenceBundle(base, selected) else {
         print("Check paths, duplicates, scope overlap and the 16-file / 256 KiB reference limit.")
         return 1
     }
-    if current() != base return 6
-    if !write("policy/context", selected) return 1
+    if current() != base {
+        print("Committed base changed. Inspect the new snapshot with discover before retrying.")
+        return 6
+    }
+    if contextNames() != selected && !write("policy/context", selected) {
+        print("Cannot save policy/context. Check workspace permissions and free space.")
+        return 1
+    }
     print(f"Selected ${text.ByteLen(refs)} bytes of read-only context for model requests.")
     0
 }
@@ -208,10 +222,14 @@ fn discoveryBase() String {
 }
 
 fn discover(args [String]) i32 {
-    const modifying = len(args) > 1 && (args[1] == "attach" || args[1] == "clear")
+    const modifying = len(args) > 1 && (args[1] == "attach" || args[1] == "clear" ||
+        args[1] == "instructions")
     if detachInput() != 1 || modifying && lockWorkspace() != 1 return 3
     const base = discoveryBase()
-    if base == "" { print("Open the private project workspace first.") return 1 }
+    if base == "" {
+        print("Open the private workspace. Check policy/files and policy/context for links.")
+        return 1
+    }
     if modifying return selectReferences(args, base)
     if len(args) == 1 return inventory(base, false)
     if len(args) == 2 && args[1] == "--json" return inventory(base, true)

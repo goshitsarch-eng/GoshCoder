@@ -1,0 +1,119 @@
+package gosh.coder
+import std.map
+import std.split
+import std.text
+
+// Map each possible ancestor guide to its exact spelling. Preserve manifest
+// order with each ancestor before its descendants, even for new files.
+fn guideCandidates() Option<map.Map<String, String>> {
+    if !validManifest() {
+        print("Check policy/files, the primary file and any required macOS opt-in.")
+        return .None
+    }
+    var wanted = map.NewText<String>()
+    for line in split.Lines(fileList()) {
+        var prefix = ""
+        for part in split.Split(fileKey(line), "/") {
+            const name = prefix + "AGENTS.md"
+            const index = wanted.Place(text.Lower(name), text.Copy(name))
+            if wanted[index] != name {
+                print("Ambiguous directory case in policy/files. Select exact guides with attach.")
+                return .None
+            }
+            prefix += part + "/"
+        }
+    }
+    .Some(wanted)
+}
+
+// Inventory deliberately hides links and executables. Here we must detect
+// ineligible entries instead of silently attaching an incomplete guide set.
+fn committedGuides(base String) Option<String> {
+    const wanted = guideCandidates() else { return .None }
+    const tree = execute("/usr/bin/git", ["ls-tree", "-r", "-t", text.Copy(base)], 15000)
+    if tree.code != 0 {
+        print("Cannot inspect the tree within 1 MiB. Use discover attach with exact paths.")
+        return .None
+    }
+    var found = map.NewText<bool>()
+    for line in split.Lines(tree.body) {
+        const pair = text.Cut(line, "\t") else { return .None }
+        const index = wanted.Find(text.Lower(pair.After)) else { continue }
+        const path = text.Copy(wanted[index])
+        if path != pair.After || found.Has(path) {
+            print("Ambiguous case for " + path + ". Inspect the tree and attach exact paths.")
+            return .None
+        }
+        if !validReference(path) {
+            print("Guide path exceeds reference limits. Select individual paths with attach.")
+            return .None
+        }
+        if !text.StartsWith(line, "100644 blob ") {
+            print(path + " must be a regular non-executable file. Use attach for other guides.")
+            return .None
+        }
+        discard found.Place(text.Copy(path), true)
+        if len(found) > 16 {
+            print("More than 16 applicable instructions. Select individual paths with attach.")
+            return .None
+        }
+    }
+    var guides = ""
+    for path in wanted {
+        if !found.Has(path) continue
+        if guides != "" { guides += "\n" }
+        guides += path
+    }
+    .Some(guides)
+}
+
+fn guideSelected(selected String, path String) bool {
+    for name in split.Lines(selected) {
+        if referencePath(name) == path return true
+    }
+    false
+}
+
+fn selectInstructions(base String) i32 {
+    const guides = committedGuides(base) else { return 1 }
+    var selected = contextNames()
+    if exists("policy/context") && selected == "" {
+        print("Empty or unreadable policy/context. Inspect it before using discover clear.")
+        return 1
+    }
+    const library = libraryPolicy() else {
+        print("Check policy/library for invalid paths or duplicate permissions.")
+        return 1
+    }
+    if guides == "" {
+        print("No applicable committed AGENTS.md files. Selection unchanged.")
+        return 0
+    }
+    for path in split.Lines(guides) {
+        if inScope(path, false) {
+            print(path + " is writable. Use discover attach for other guides.")
+            return 1
+        }
+        if guideSelected(library, path) {
+            print(path + " is on demand only. Review policy/library before attaching it.")
+            return 1
+        }
+        if guideSelected(selected, path) continue
+        const body = referenceText(base, path) else {
+            print("Check " + path + " for binary data, invalid UTF-8 or size above 256 KiB.")
+            return 1
+        }
+        discard body
+        if selected != "" { selected += "\n" }
+        selected += path
+        if text.ByteLen(selected) > 16400 || len(split.Lines(selected)) > 16 {
+            print("Selection exceeds the 16-reference or path limit. Attach fewer guides.")
+            return 1
+        }
+    }
+    const result = saveReferences(base, selected)
+    if result == 0 {
+        print("Selected references (existing ranges preserved):\n" + selectedReferences(false))
+    }
+    result
+}

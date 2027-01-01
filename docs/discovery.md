@@ -20,9 +20,24 @@ The inventory lists applicable `AGENTS.md` files from the root and directories c
 
 Use `goshcoder discover --json` for a record containing the commit ID in `base`, the current read-only paths in `selected` and an array of `discovered` entries with `kind` and `path`. Discovery excludes symlinks and executable files from the inventory. Git command output has a 1 MiB capture limit. For a large tree, try a scoped search.
 
+## Select applicable AGENTS.md files
+
+Inspect each guide with `goshcoder discover show PATH` first. To share the applicable guides with the team, run these commands in your private workspace before setup.
+
+```sh
+goshcoder discover instructions
+goshcoder discover --json
+```
+
+The first command adds the committed root guide and the guides in each directory leading to a writable file. It includes new files and files approved for removal. For example, when editing `src/lib/value.txt`, the controller looks for `AGENTS.md`, `src/AGENTS.md` and `src/lib/AGENTS.md`. It skips missing files and unrelated directories.
+
+Existing selections stay in place, including any line ranges. Selecting `src/AGENTS.md:1-3` first keeps the rest of that guide out of the read-only references. New guides follow writable path order, starting with the outermost directory for each path. Shared ancestors appear once. Running the command again with the same scope leaves the selection unchanged.
+
+GoshCoder validates the complete selection before saving. A case-only spelling conflict, a directory or link in place of a guide, executable or binary content, a permission conflict or an exceeded limit stops the command without adding any guides. Check the named files and use `discover attach` to select individual references if needed. The recursive tree listing includes directories and must fit within 1 MiB. The reference limits below also apply.
+
 ## Select read-only references
 
-Mission creation preselects an eligible root `AGENTS.md`. Nested guides, skills and dependencies need explicit selection. Inspect the contents of each file before attaching it.
+Mission creation preselects an eligible root `AGENTS.md`. You can also select individual guides, skills and dependencies by exact path. Inspect the contents of each file before attaching it.
 
 ```sh
 goshcoder discover attach check.py

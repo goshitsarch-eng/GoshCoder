@@ -73,6 +73,127 @@ class Discovery(unittest.TestCase):
         self.assertEqual(result.returncode, code, (args, result.stdout[-300:], result.stderr))
         return result.stdout
 
+    def refreshed_snapshot(self, *paths):
+        self.git('add', '-A', '--', *paths)
+        self.git('-c', 'maintenance.auto=false', '-c', 'user.name=Tester',
+                 '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'guide fixtures')
+        self.work = self.work.with_name(self.work.name + '-next')
+        self.context = self.work/'policy/context'
+        self.cli('mission', self.work, 'feature', 'Apply the rule', CHECK, LEAD, CODER,
+                 FILE, cwd=self.repo)
+
+    def test_instructions_preserve_ranges_and_snapshot(self):
+        (self.repo/'src/AGENTS.md').write_text('First selected rule.\nKeep second line private.')
+        self.refreshed_snapshot('src/AGENTS.md')
+        (self.repo/'src/lib/AGENTS.md').write_text('Dirty guide.')
+        self.cli('discover', 'clear')
+        self.cli('discover', 'attach', SKILL+':1-1', 'src/AGENTS.md:1-1')
+        expected = [SKILL+':1-1', 'src/AGENTS.md:1-1', 'AGENTS.md', 'src/lib/AGENTS.md']
+        message = self.cli('discover', 'instructions')
+        self.assertIn('src/AGENTS.md:1-1', message)
+        self.assertNotIn('First selected rule', message)
+        self.assertEqual(self.context.read_text().splitlines(), expected)
+        self.assertEqual(json.loads(self.cli('discover', '--json'))['selected'], expected)
+        before = self.context.stat()
+        self.cli('discover', 'instructions')
+        self.assertEqual(before.st_ino, self.context.stat().st_ino)
+        self.cli('discover', 'instructions', 'extra', code=2)
+        self.cli('setup')
+        self.cli('discover', 'instructions', code=1)
+        for action in ['step', 'authorize', 'run']:
+            self.cli(action)
+        for event in (2, 5, 9):
+            prompt = (self.work/f'mission/input-{event}').read_text()
+            for rule in ['First selected rule.', 'Keep the public API.', 'Check pricing.']:
+                self.assertIn(rule, prompt)
+            for rule in ['second line private', 'Dirty guide.', 'Separate component.']:
+                self.assertNotIn(rule, prompt)
+
+    def test_instructions_cover_new_and_removable_ancestors_once(self):
+        (self.work/'policy/files').write_text(
+            FILE+'\nsrc/lib/new/source.txt\n-src/lib2/old.txt\nnew/future.txt\n')
+        self.cli('discover', 'instructions')
+        self.assertEqual(self.context.read_text().splitlines(),
+                         ['AGENTS.md', 'src/AGENTS.md', 'src/lib/AGENTS.md', 'src/lib2/AGENTS.md'])
+
+    def test_refuse_mixed_permissions(self):
+        files = self.work/'policy/files'
+        previous = self.context.read_bytes()
+        files.write_text(FILE+'\n-src/lib/AGENTS.md\n')
+        self.assertIn('writable', self.cli('discover', 'instructions', code=1))
+        self.assertEqual(self.context.read_bytes(), previous)
+        files.write_text(FILE+'\n')
+        (self.work/'policy/library').write_text('src/lib/AGENTS.md\n')
+        self.assertIn('policy/library', self.cli('discover', 'instructions', code=1))
+        self.assertEqual(self.context.read_bytes(), previous)
+
+    def test_refuse_non_regular_binary_and_ambiguous_guides(self):
+        guide = 'src/lib/AGENTS.md'
+        path = self.repo/guide
+        for content in (b'binary\0data', b'\xff', b'q'*262145):
+            path.write_bytes(content)
+            self.refreshed_snapshot(guide)
+            self.assertIn(guide, self.cli('discover', 'instructions', code=1))
+            self.assertEqual(self.context.read_text(), 'AGENTS.md')
+        path.write_text('Run')
+        path.chmod(0o755)
+        self.refreshed_snapshot(guide)
+        self.assertIn(guide, self.cli('discover', 'instructions', code=1))
+        self.assertEqual(self.context.read_text(), 'AGENTS.md')
+        path.unlink()
+        path.symlink_to('../../.hidden')
+        self.refreshed_snapshot(guide)
+        self.assertIn(guide, self.cli('discover', 'instructions', code=1))
+        self.assertEqual(self.context.read_text(), 'AGENTS.md')
+        path.unlink()
+        path.write_text('One')
+        (self.repo/'src/lib/agents.md').write_text('Two')
+        self.refreshed_snapshot('src/lib')
+        self.assertIn('Ambiguous', self.cli('discover', 'instructions', code=1))
+        self.assertEqual(self.context.read_text(), 'AGENTS.md')
+
+    def test_invalid_prior_selection_is_not_rewritten(self):
+        for before in (b'AGENTS.md\nAGENTS.md', b'src/AGENTS.md:2-1', b'missing'):
+            self.context.write_bytes(before)
+            self.assertIn('Check paths', self.cli('discover', 'instructions', code=1))
+            self.assertEqual(self.context.read_bytes(), before)
+
+    def test_directory_cannot_be_a_guide(self):
+        guide = self.repo/'src/lib/AGENTS.md'
+        guide.unlink()
+        guide.mkdir()
+        (guide/'child').write_text('Never attach directory contents.')
+        self.refreshed_snapshot('src/lib/AGENTS.md')
+        message = self.cli('discover', 'instructions', code=1)
+        self.assertIn('src/lib/AGENTS.md', message)
+        self.assertEqual(self.context.read_text(), 'AGENTS.md')
+
+    def test_atomic_combined_reference_limits(self):
+        names = [f'docs/{i}.md' for i in range(14)]
+        for path in names:
+            (self.repo/path).write_text('Other references')
+        self.refreshed_snapshot(*names)
+        self.cli('discover', 'attach', *names)
+        previous = self.context.read_bytes()
+        self.assertIn('16', self.cli('discover', 'instructions', code=1))
+        self.assertEqual(self.context.read_bytes(), previous)
+        self.cli('discover', 'clear')
+        self.cli('discover', 'attach', *names[:-1])
+        self.cli('discover', 'instructions')
+        self.assertEqual(len(self.context.read_text().splitlines()), 16)
+        (self.repo/'src/lib/AGENTS.md').write_text('"'*131072)
+        self.refreshed_snapshot('src/lib/AGENTS.md')
+        self.assertIn('256 KiB', self.cli('discover', 'instructions', code=1))
+        self.assertEqual(self.context.read_text(), 'AGENTS.md')
+
+    def test_no_instructions_no_implicit_context(self):
+        names = ['AGENTS.md', 'src/AGENTS.md', 'src/lib/AGENTS.md']
+        for name in names:
+            (self.repo/name).unlink()
+        self.refreshed_snapshot(*names)
+        self.assertIn('No applicable', self.cli('discover', 'instructions'))
+        self.assertFalse(self.context.exists())
+
     def test_selected_range_only(self):
         self.cli('discover', 'attach', FILE+':1-1', code=1)
         for bounds in ('0-1', '1-9', '2-1', '1-1:2-2'):
@@ -154,12 +275,14 @@ class Discovery(unittest.TestCase):
         try:
             fcntl.flock(handle, fcntl.LOCK_EX)
             self.cli('discover', 'clear', code=3)
+            self.cli('discover', 'instructions', code=3)
         finally:
             os.close(handle)
         self.context.unlink()
         self.context.symlink_to(self.repo/'docs/rules.md')
         self.cli('discover', 'clear', code=1)
         self.cli('discover', 'attach', SKILL, code=1)
+        self.cli('discover', 'instructions', code=1)
         self.assertTrue(self.context.is_symlink())
         self.cli('discover', cwd=self.repo, code=1)
 
