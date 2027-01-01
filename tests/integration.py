@@ -6,6 +6,8 @@ import subprocess as sp
 import time
 import unittest
 
+from clean_children import collect_after_crash
+
 APP = Path('goshcoder').resolve()
 
 
@@ -520,6 +522,7 @@ fi""",
                 server.shutdown()
                 thread.join()
 
+    @collect_after_crash()
     def interrupt(self,event):
         with sp.Popen([APP,'run'],cwd=self.root,stdout=sp.DEVNULL) as controller:
             try:

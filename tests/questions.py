@@ -5,6 +5,8 @@ import subprocess as sp
 import threading
 import unittest
 
+from clean_children import collect_after_crash
+
 import projects
 
 
@@ -148,6 +150,7 @@ class Questions(unittest.TestCase):
         self.assertEqual(len(self.turns()), 1)
         self.assertEqual(self.snapshot()['requests'], 2)
 
+    @collect_after_crash()
     def test_interrupted_call_does_not_repeat(self):
         arrived, release = threading.Event(), threading.Event()
 

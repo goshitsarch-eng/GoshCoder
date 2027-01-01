@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import threading
 import unittest
+
+from clean_children import collect_after_crash
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
 import projects
@@ -152,6 +154,7 @@ class Autonomy(unittest.TestCase):
         self.assertFalse(self.snapshot()['approvalCurrent'])
         self.assertEqual(self.snapshot()['head'], self.base)
 
+    @collect_after_crash()
     def test_interrupt_correct_escalate_review_and_export(self):
         self.start()
         with tempfile.TemporaryFile() as log:
