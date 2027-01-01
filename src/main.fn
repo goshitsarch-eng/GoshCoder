@@ -3,7 +3,7 @@ import std.text
 
 fn step(s state) bool {
     match s.phase {
-        "setup" | "plan-pending": plan(s)
+        "setup" | "amended" | "plan-pending": plan(s)
         "authorized" | "revision" | "milestone": code(s)
         "generated": testSource(s)
         "verified" | "review-pending": review(s)
@@ -70,7 +70,7 @@ fn control(cmd String) i32 {
         const stop = preflight(s, cmd)
         if stop >= 0 return stop
         if cmd == "authorize" {
-            if s.phase != "planned" || digest(read("mission/plan")) != s.object return 1
+            if s.phase != "planned" || digest(activePlan(s)) != s.object return 1
             if record(s, "authorized", s.object, "operator-local-main") return 0
             return 1
         }
@@ -85,6 +85,7 @@ fn control(cmd String) i32 {
 }
 
 fn main(args [String]) i32 {
+    if len(args) == 2 && args[0] == "amend" return amendObjective(args[1])
     if (len(args) == 3 || len(args) == 4) && args[0] == "import" return migrate(args)
     if len(args) > 0 && args[0] == "discover" return discover(args)
     if len(args) > 0 && args[0] == "mission" return createMission(args)

@@ -1,0 +1,78 @@
+package gosh.coder
+import std.text
+import std.split
+
+// The operator may refine the goal, never grant new file access, commands,
+// routes or spending authority by changing its wording.
+fn amendObjective(arg String) i32 {
+    const note = objectiveArg(arg)
+    if note == "" || text.ByteLen(note) > 16384 return 2
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    const s = replay(false) else { return 4 }
+    if !projectMode() || !canAmend(s.phase) return 1
+    if s.policy != fingerprint() || expired(s) || exists("mission/stop") return 6
+    const updated = s.terms + f"\nOperator amendment at event ${s.seq + 1}\n" + note
+    if text.ByteLen(updated) > 65536 return 2
+    if !write(f"mission/terms-${s.seq + 1}", updated) return 4
+    if !record(s, "amended", digest(updated), "new-plan-required") return 4
+    print("Run step to replan, inspect plan and authorize it before continuing.")
+    0
+}
+
+fn canAmend(phase String) bool {
+    match phase {
+        "planned" | "authorized" | "milestone" | "revision" | "verified" | "review-pending": true
+        _: false
+    }
+}
+
+fn goalText(s state) String {
+    read("policy/objective") + s.terms
+}
+
+fn activePlan(s state) String {
+    read("mission/" + s.planFile)
+}
+
+fn savedTasks(s state) String {
+    if s.completedTasks == 0 return ""
+    var count u64 = 0
+    var prefix = ""
+    for line in split.Lines(activePlan(s)) {
+        if count >= s.completedTasks break
+        if !text.StartsWith(line, "TASK ") break
+        prefix += line + "\n"
+        count += 1
+    }
+    prefix
+}
+
+fn replanContext(s state) String {
+    if s.terms == "" return ""
+    const snapshot = manifest(s.anchor) else { return "" }
+    "\nProvisional work retained\n" + savedTasks(s) + "\nVerified starting point\n" +
+        snapshot + "\nPlan only unfinished work. Check the full objective."
+}
+
+fn planName(s state) String {
+    if s.lastAmendment == 0 return "plan"
+    f"plan-${s.lastAmendment}"
+}
+
+fn loadTerms(&s state, dir String, fields [String], number u64) bool {
+    if fields[1] == "amended" {
+        const updated = read(f"${dir}/terms-${number}")
+        if updated == "" || digest(updated) != fields[4] return false
+        if !text.StartsWith(updated, s.terms) return false
+        s.terms = text.Copy(updated)
+        s.lastAmendment = number
+        s.failures = 0
+        s.unavailable = 0
+    }
+    if fields[1] == "planned" {
+        const name = planName(s)
+        if digest(read(dir + "/" + name)) != fields[4] return false
+        s.planFile = text.Copy(name)
+    }
+    true
+}

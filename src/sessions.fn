@@ -67,7 +67,7 @@ fn archivedPanel(args [String]) i32 {
     }
     if len(args) != 3 return 2
     const file = match args[2] {
-        "plan": "plan"
+        "plan": text.Copy(s.planFile)
         "verify": "test"
         "review": "review"
         "baseline": "baseline"
@@ -84,7 +84,7 @@ fn assignmentSummary(dir String, s state) String {
     var items = ""
     var n u64 = 0
     const done = completionCount(s)
-    for line in split.Lines(read(dir + "/plan")) {
+    for line in split.Lines(read(dir + "/" + s.planFile)) {
         if !text.StartsWith(line, "TASK ") break
         n += 1
         const progress = if n <= done {
@@ -116,7 +116,9 @@ fn summaryFor(dir String, s state) i32 {
         ",\"candidateTree\":" + quote(s.tree) + ",\"policy\":" + quote(s.policy) +
         ",\"detail\":" + quote(record[6]) + ",\"decisions\":[" + decisions + "]" +
         f",\"events\":${s.seq},\"requests\":${s.attempts},\"extraRequests\":${s.extra}" +
-        ",\"tasks\":" + assignmentSummary(dir, s) + ",\"plan\":" + quote(read(dir + "/plan")) +
+        ",\"tasks\":" + assignmentSummary(dir, s) +
+        ",\"plan\":" + quote(read(dir + "/" + s.planFile)) +
+        ",\"amendments\":" + quote(s.terms) +
         ",\"verification\":" + quote(s.verificationHash) + ",\"approval\":" +
         quote(s.approvalHash) + "}"
     print(info)

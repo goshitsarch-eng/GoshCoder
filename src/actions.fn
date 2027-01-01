@@ -81,7 +81,7 @@ fn actionText(ui screen, s state) String {
     if cmd == "setup" return heading + setupDetails()
     if cmd == "authorize" {
         if s.phase != "planned" return "A planned mission is required. Press Esc to return."
-        return heading + "Includes local integration into main.\n\n" + read("mission/plan")
+        return heading + "Includes local integration into main.\n\n" + activePlan(s)
     }
     if cmd == "pause" return heading + "Keep this mission resumable. Continue with /resume."
     if cmd == "cancel" return heading + "The current child may run until its deadline."

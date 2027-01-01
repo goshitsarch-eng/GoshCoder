@@ -49,7 +49,7 @@ fn arbitrate(s state) bool {
     if s.phase != "disputed" || dispute(source) != s.object return false
     const refs = contextFor(s.base) else { return false }
     if !reserve(s, "arbitrating") return false
-    const prompt = read("mission/plan") + refs + "\nBASE\n" + read("mission/original") +
+    const prompt = activePlan(s) + refs + "\nBASE\n" + read("mission/original") +
         "\nPROPOSAL\n" + source + "\nTEST\n" + excerpt(read("mission/test")) +
         "\nFINDINGS\n" + read("mission/review") + "\nOBJECTION OR FAILURE\n" +
         read("mission/feedback") + decisionInstructions()

@@ -16,6 +16,58 @@ class Decisions(unittest.TestCase):
     snapshot = projects.Project.snapshot
     start = projects.Project.start
 
+    def test_amend_is_additive_and_requires_fresh_authorization(self):
+        self.init()
+        self.start()
+        self.cli('step')
+        self.cli('step')
+        old = self.snapshot()
+        self.assertTrue(old['verificationCurrent'])
+        first = (self.journal/'plan').read_bytes()
+        self.cli('amend', '-', stdin="Include a worked example for four cents.")
+        amended = self.snapshot()
+        self.assertEqual(amended['phase'], 'amended')
+        self.assertFalse(amended['verificationCurrent'])
+        self.assertEqual(amended['requests'], old['requests'])
+        self.cli('run', code=7)
+        brief = self.cli('plan')
+        self.assertIn(projects.OBJECTIVE, brief)
+        self.assertIn("worked example", brief)
+        self.assertEqual((self.journal/'plan').read_bytes(), first)
+        self.cli('authorize')
+        self.cli('run')
+        current = self.snapshot()
+        self.assertEqual(current['requests'], 5)
+        self.assertEqual(current['phase'], 'merged')
+        report = json.loads(self.cli('report'))
+        self.assertIn('worked example', report['amendments'])
+        self.assertIn('worked example', (self.journal / f"input-{report['decisions'][-1]}").read_text())
+        self.cli('amend', 'Too late', code=1)
+        self.cli('archive')
+        self.assertEqual(report, json.loads(self.cli('session', current['mission'])))
+        self.cli('restore', current['mission'])
+        (self.journal/f"terms-{amended['event']}").write_text('not the approved change')
+        self.cli('status', '--json', code=4)
+
+    def test_replan_preserves_milestone(self):
+        self.init(lead="""if grep -q 'Actual Git diff' "$1"; then echo APPROVE
+elif grep -q 'Provisional work retained' "$1"; then echo 'TASK document the retained example'
+else echo 'TASK implement addition'; echo 'TASK write docs'; fi""")
+        self.start()
+        self.cli('step')
+        self.cli('step')
+        first = json.loads(self.cli('report'))
+        self.assertEqual(first['tasks'][0]['state'], 'provisional')
+        self.cli('amend', 'Change the explanation.')
+        self.cli('step')
+        plan = json.loads(self.cli('report'))
+        self.assertEqual(plan['tasks'][0], first['tasks'][0])
+        self.assertIn('retained example', plan['tasks'][1]['assignment'])
+        self.assertEqual(first['checkpointTree'], plan['checkpointTree'])
+        self.cli('authorize')
+        self.cli('run')
+        self.assertEqual(self.snapshot()['completedAssignments'], 2)
+
     def test_fresh_review_and_create_prompt(self):
         self.init(lead="""if grep -q 'Actual Git diff' "$1"; then echo APPROVE
 else echo 'Working note: deliberately hidden'; echo 'TASK Fix and test the calculation'; fi""")

@@ -30,7 +30,7 @@ fn timeline(s state) String {
 
 fn section(s state, name String) String {
     match name {
-        "plan": read("mission/plan")
+        "plan": activePlan(s)
         "verify": {
             const label = reportLabel(verificationCurrent(s), "verification")
             label + "\nLast report\n" + read("mission/test")
@@ -61,7 +61,7 @@ fn section(s state, name String) String {
             f"State       ${s.phase}\nEvent       ${s.seq}\n" +
             f"Requests    ${s.attempts} / ${requestLimit(s)}     Cost unknown\n" +
             nextAction(s) + "\nTarget      main (local only)\nFile        " + assignmentScope() +
-            "\n\n" + read("policy/objective") + "\n\n" + timeline(s)
+            "\n\n" + goalText(s) + "\n\n" + timeline(s)
     }
 }
 

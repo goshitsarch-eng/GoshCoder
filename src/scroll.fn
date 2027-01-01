@@ -47,7 +47,7 @@ fn browseHistory(&ui screen, older bool) void {
 }
 
 fn assignmentProgress(s state) String {
-    const tasks = split.Lines(read("mission/plan"))
+    const tasks = split.Lines(activePlan(s))
     var total u64 = 0
     for line in tasks {
         if !text.StartsWith(line, "TASK ") break

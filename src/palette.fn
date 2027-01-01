@@ -318,7 +318,7 @@ fn eventRows(s state, first u64) String {
 fn overviewText(s state) String {
     const first u64 = if s.seq > 5 { s.seq - 4 } else { 1 }
     const tally = if projectMode() { assignmentProgress(s) } else { "" }
-    "ASSIGNMENT" + tally + "\n" + text.Trim(read("policy/objective")) + "\n\n" +
+    "ASSIGNMENT" + tally + "\n" + text.Trim(goalText(s)) + "\n\n" +
         fieldLabel("Scope", assignmentScope()) + "\n" +
         fieldLabel("Base commit", safe(s.base, 12)) + "\n" +
         fieldLabel("Mission", safe(s.id, 12)) + "\n\nNEXT STEP\n" +

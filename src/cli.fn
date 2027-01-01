@@ -10,6 +10,7 @@ fn help() i32 {
     print("  Context   discover [--json | search TEXT [PATH] | show PATH | attach PATH... | clear]")
     print("  Routes    doctor  team  providers  models")
     print("  Start     wizard  setup  step  plan  config  authorize")
+    print("  Amend     amend OBJECTIVE   Then replan and authorize again")
     print("  Control   run  step  pause  resume  cancel  recover  merge  export  archive")
     print("  Inspect   tui  overview  status [--json]  history  events")
     print("            diff  verify  review  usage  activity  transcript EVENT")

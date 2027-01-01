@@ -13,6 +13,9 @@ struct state {
     unavailable u64 = 0
     confirmed bool = false
     extra u64 = 0
+    terms String = ""
+    lastAmendment u64 = 0
+    planFile String = "plan"
     failures u64 = 0
     started u64 = 0
     seq u64
@@ -32,9 +35,11 @@ fn initial() state {
 }
 
 fn allowed(before String, after String) bool {
+    if after == "amended" return canAmend(before)
     if after == "cancelled" return before != "merged" && before != "cancelled" && before != "empty"
     if after == "allowance" {
         return before == "authorized" || before == "verified" || before == "revision" ||
+            before == "amended" || before == "plan-pending" ||
             before == "milestone" || before == "disputed" || before == "review-pending"
     }
     if after == "blocked" {
@@ -43,7 +48,7 @@ fn allowed(before String, after String) bool {
     }
     match before {
         "empty": after == "setup"
-        "setup" | "plan-pending": after == "planning"
+        "setup" | "amended" | "plan-pending": after == "planning"
         "planning": after == "planned" || after == "plan-pending"
         "planned": after == "authorized"
         "authorized" | "revision" | "milestone": after == "coding"
@@ -136,7 +141,7 @@ fn foldDir(dir String, count u64, history bool) Option<state> {
         if len(fields) < 7 || fields[0] != s.chain || !allowed(s.phase, fields[1]) return .None
         if i > 0 && (fields[2] != s.base || fields[3] != s.policy) return .None
         if fields[1] == "setup" && digest(read(dir + "/original")) != fields[4] return .None
-        if fields[1] == "planned" && digest(read(dir + "/plan")) != fields[4] return .None
+        if !loadTerms(&s, dir, fields, i + 1) return .None
         if fields[1] == "authorized" && fields[4] != s.object return .None
         rememberEvidence(&s, fields[1], fields[4])
         if history { print(pair[0]) }
@@ -209,7 +214,8 @@ fn rememberEvidence(&s state, phase String, object String) void {
     if phase == "confirming" { s.confirmed = true }
     if phase == "verified" { s.verificationHash = text.Copy(object) }
     if phase == "approved" { s.approvalHash = text.Copy(object) }
-    if phase == "confirming" || phase == "blocked" || phase == "revision" ||
+    if phase == "amended" || phase == "confirming" || phase == "blocked" ||
+        phase == "revision" ||
         phase == "cancelled" || phase == "diverged" {
         s.verificationHash = ""
         s.approvalHash = ""
