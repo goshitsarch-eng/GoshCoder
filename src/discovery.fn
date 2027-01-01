@@ -38,13 +38,14 @@ fn referenceBundle(base String, names String) Option<String> {
     if len(files) == 0 || len(files) > 16 return .None
     var seen = "\n"
     var result = ""
-    for path in files {
+    for name in files {
+        const path = referencePath(name)
         if projectMode() && inScope(path, false) return .None
         if path == scope() || path == secondary() return .None
-        if text.Contains(seen, "\n" + path + "\n") return .None
-        seen += path + "\n"
-        const source = referenceText(base, path) else { return .None }
-        result += "\nREFERENCE " + quote(path) + "\n" + quote(source) + "\n"
+        if text.Contains(seen, "\n" + name + "\n") return .None
+        seen += name + "\n"
+        const source = referenceExcerpt(base, name) else { return .None }
+        result += "\nREFERENCE " + quote(name) + "\n" + quote(source) + "\n"
         if text.ByteLen(result) > 262144 return .None
     }
     if result == "" return .None
@@ -154,7 +155,7 @@ fn searchCommit(args [String], base String) i32 {
 }
 
 fn inspectReference(path String, base String) i32 {
-    const body = referenceText(base, path) else {
+    const body = referenceExcerpt(base, path) else {
         print("Use a regular UTF-8 text file from the committed snapshot.")
         return 1
     }
@@ -179,7 +180,7 @@ fn selectReferences(args [String], base String) i32 {
     var selected = contextNames()
     if exists("policy/context") && selected == "" return 1
     for i in 2..len(args) {
-        if !validReference(args[i]) return 2
+        if !validReference(referencePath(args[i])) return 2
         if selected != "" { selected += "\n" }
         selected += args[i]
     }
@@ -217,4 +218,29 @@ fn discover(args [String]) i32 {
     if args[1] == "search" return searchCommit(args, base)
     if len(args) == 3 && args[1] == "show" return inspectReference(args[2], base)
     2
+}
+
+// Lines are one-based and inclusive. The name and range are fingerprinted
+// together. Only the selected content is included in the prompt.
+fn referencePath(name String) String {
+    const pair = text.Cut(name, ":") else { return text.Copy(name) }
+    text.Copy(pair.Before)
+}
+
+fn referenceExcerpt(base String, name String) Option<String> {
+    const source = referenceText(base, referencePath(name)) else { return .None }
+    const pair = text.Cut(name, ":") else { return .Some(source) }
+    const range = text.Cut(pair.After, "-") else { return .None }
+    const first = parse.U64(range.Before) else { return .None }
+    const last = parse.U64(range.After) else { return .None }
+    if first < 1 || last < first || last > 262144 return .None
+    const lines = split.Lines(source)
+    if last > u64.From(len(lines)) return .None
+    var body = text.NewBuilder()
+    for i in first - 1..last {
+        const ok = body.Write(lines[usize.From(i)] + "\n") else { return .None }
+        if !ok return .None
+    }
+    const contents = body.Finish() else { return .None }
+    .Some(contents)
 }

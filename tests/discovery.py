@@ -73,6 +73,18 @@ class Discovery(unittest.TestCase):
         self.assertEqual(result.returncode, code, (args, result.stdout[-300:], result.stderr))
         return result.stdout
 
+    def test_selected_range_only(self):
+        self.cli('discover', 'attach', FILE+':1-1', code=1)
+        for bounds in ('0-1', '1-9', '2-1', '1-1:2-2'):
+            self.cli('discover', 'attach', SKILL+':'+bounds, code=1)
+        self.cli('discover', 'attach', SKILL+':1-1')
+        self.assertEqual(self.cli('discover', 'show', SKILL+':1-1').strip(), 'Use forty-two.')
+        self.cli('setup')
+        self.cli('step')
+        prompt = (self.work/'mission/input-2').read_text()
+        self.assertIn('Use forty-two.', prompt)
+        self.assertNotIn('Run a local check.', prompt)
+
     def test_inventory_only_shows_applicable_guides_and_metadata(self):
         output = self.cli('discover')
         self.assertIn('src/lib/AGENTS.md', output)

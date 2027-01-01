@@ -171,6 +171,7 @@ fn setup() bool {
     fs.CreateDirectory("mission") else { return false }
     fs.CreateDirectory("mission/events") else { return false }
     if !write("mission/original", source) return false
+    if !write("mission/objective", read("policy/objective")) return false
     var s = initial()
     s.base = text.Copy(base)
     s.policy = text.Copy(policy)
