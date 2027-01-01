@@ -1,0 +1,206 @@
+package gosh.coder
+import std.env
+import std.fs
+import std.parse
+import std.path as paths
+import std.process
+import std.split
+import std.text
+
+struct clientInfo {
+    path String = ""
+    source String = "PATH"
+    available bool = false
+    compatibility String = "no-adapter"
+    version String = ""
+    structured String = "unknown"
+    readOnly String = "unknown"
+    usage String = "unknown"
+    cancellation String = "unknown"
+    continuation String = "unknown"
+}
+
+fn clientName(command String) String {
+    match command {
+        "codex": "Codex"
+        "claude": "Claude Code"
+        "muse": "Muse Code"
+        "gemini": "Gemini CLI"
+        "copilot": "GitHub Copilot CLI"
+        "agy": "Antigravity"
+        "opencode": "OpenCode"
+        "kimi": "Kimi Code CLI"
+        "vibe": "Mistral Vibe"
+        "kiro-cli": "Kiro CLI"
+        "devin": "Devin CLI"
+        "grok": "Grok Build"
+        _: ""
+    }
+}
+
+fn launcherPath(candidate String) String {
+    var current = text.Copy(candidate)
+    for i in 0..9 {
+        if text.ByteLen(current) > 4096 return ""
+        if const resolved = fs.Canonicalize(current) { return resolved }
+        const target = fs.ReadLink(current) else { return "" }
+        if text.StartsWith(target, "/") { current = text.Copy(target) }
+        else { current = paths.Parent(current) + "/" + target }
+    }
+    ""
+}
+
+// Discovery never invokes the candidate or its interpreter. A launcher
+// symlink can identify a program but cannot serve as a policy pin.
+fn locateClient(command String, dirs [String]) clientInfo {
+    var info = clientInfo {}
+    if command == "codex" { info.compatibility = "unverified" }
+    for dir in dirs {
+        if !text.StartsWith(dir, "/") || text.ByteLen(dir) > 4000 continue
+        const path = launcherPath(dir + "/" + command)
+        if path == "" continue
+        const kind = fs.Kind(path) else { continue }
+        match kind { File: {} _: { continue } }
+        if info.path == "" { info.path = text.Copy(path) }
+        const executable = fs.IsExecutable(path) else { continue }
+        if !executable continue
+        info.path = text.Copy(path)
+        info.available = true
+        break
+    }
+    info
+}
+
+fn inspectCommand(path String, dir String, args [String]) String {
+    const options = process.Options {
+        WorkingDirectory = .Some(text.Copy(dir))
+        InheritEnvironment = false
+        OutputLimit = 65536
+    }
+    const created = process.Open(path, $options) else { return "" }
+    var cmd = created
+    for arg in args { cmd.AddArgument(arg) else { return "" } }
+    for entry in ["HOME=" + dir, "CODEX_HOME=" + dir, "PATH=/usr/bin:/bin"] {
+        cmd.AddEnvironment(entry) else { return "" }
+    }
+    cmd.SetTimeout(3000) else { return "" }
+    const result = cmd.Capture() else { return "" }
+    if result.ExitCode != 0 return ""
+    const output = result.StdoutText() else { return "" }
+    text.Copy(output)
+}
+
+fn codexVersion(raw String) String {
+    const parts = split.Fields(raw)
+    if len(parts) != 2 || parts[0] != "codex-cli" || text.ByteLen(parts[1]) > 32 return ""
+    const numbers = split.Split(parts[1], ".")
+    if len(numbers) != 3 return ""
+    for part in numbers {
+        const value = parse.U64(part) else { return "" }
+        discard value
+    }
+    text.Copy(parts[1])
+}
+
+fn advertised(tokens [String], flag String) bool {
+    for word in tokens {
+        if word == flag return true
+    }
+    false
+}
+
+fn inspectFlags(&info clientInfo, dir String) void {
+    info.version = codexVersion(inspectCommand(info.path, dir, ["--version"]))
+    if info.version == "" return
+    if installedProgram() != info.path return
+    const raw = inspectCommand(info.path, dir, ["exec", "--help"])
+    if text.Trim(raw) == "" return
+    const tokens = split.Fields(text.Replace(raw, ",", " "))
+    info.compatibility = "unsupported-version"
+    info.structured = if advertised(tokens, "--output-schema") { "advertised" } else { "missing" }
+    for flag in ["--json", "--sandbox", "read-only", "--ephemeral", "--ignore-user-config",
+        "--skip-git-repo-check", "--disable", "--model", "--config"] {
+        if !advertised(tokens, flag) return
+    }
+    info.compatibility = "flags-advertised"
+    info.readOnly = "client-requested"
+    info.cancellation = "deadline-only"
+    info.continuation = "disabled"
+    info.usage = "when-reported"
+}
+
+fn pinnedInspection() clientInfo {
+    var info = clientInfo { source = "policy/codex" compatibility = "invalid-pin" }
+    const kind = fs.Kind("policy/codex") else { return info }
+    match kind { File: {} _: { return info } }
+    const config = split.Fields(read("policy/codex"))
+    if len(config) != 2 return info
+    const file = fs.Kind(config[0]) else { return info }
+    match file { File: {} _: { return info } }
+    const path = installedProgram()
+    if path == "" return info
+    info.path = text.Copy(path)
+    info.available = true
+    info.compatibility = "probe-failed"
+    const dir = fs.CreateTempDirectory("/tmp", "gosh-probe") else { return info }
+    inspectFlags(&info, dir)
+    fs.RemoveTree(dir, 1024, 16) else { info.compatibility = "cleanup-failed" return info }
+    info
+}
+
+fn clientRow(command String, c clientInfo) String {
+    const installed = if c.path == "" { "false" } else { "true" }
+    const available = if c.available { "true" } else { "false" }
+    "{\"command\":" + quote(command) + ",\"name\":" + quote(clientName(command)) +
+        ",\"installed\":" + installed + ",\"available\":" + available +
+        ",\"source\":" + quote(c.source) + ",\"path\":" + quote(c.path) +
+        ",\"compatibility\":" + quote(c.compatibility) + ",\"version\":" + quote(c.version) +
+        ",\"authentication\":\"unknown\",\"structured\":" + quote(c.structured) +
+        ",\"readOnly\":" + quote(c.readOnly) + ",\"usage\":" + quote(c.usage) +
+        ",\"cancellation\":" + quote(c.cancellation) + ",\"continuation\":" +
+        quote(c.continuation) + "}"
+}
+
+fn describeClient(command String, c clientInfo) void {
+    const state = if c.available { "executable" } else if c.path != "" { "not executable" }
+    else { "not found" }
+    print(cell(clientName(command), 20) + cell(command, 11) + cell(state, 16) + c.compatibility)
+    if c.path != "" { print("  " + safe(c.path, 256)) }
+    if c.source != "policy/codex" return
+    print("  Version " + c.version + "  Schema " + c.structured + "  Usage " + c.usage)
+    print("  Read-only " + c.readOnly + "  Cancellation " + c.cancellation +
+        "  Continuation " + c.continuation)
+}
+
+fn clientPath() String {
+    const entry = env.Get("PATH") else { return "" }
+    const value = entry else { return "" }
+    text.Copy(value)
+}
+
+fn clientReport(args [String]) i32 {
+    const probe = len(args) > 1 && args[1] == "probe"
+    const count usize = if probe { 2 } else { 1 }
+    const machine = len(args) == count + 1 && args[count] == "--json"
+    if !machine && len(args) != count return 2
+    const path = clientPath()
+    if text.ByteLen(path) > 32768 return 2
+    const dirs = split.Split(path, ":")
+    if len(dirs) > 256 return 2
+    var rows = ""
+    var code i32 = 0
+    for name in ["codex", "claude", "muse", "gemini", "copilot", "agy", "opencode", "kimi",
+        "vibe", "kiro-cli", "devin", "grok"] {
+        const info = if probe && name == "codex" { pinnedInspection() }
+        else { locateClient(name, dirs) }
+        if probe && name == "codex" && info.compatibility != "flags-advertised" { code = 1 }
+        if !machine { describeClient(name, info) continue }
+        if rows != "" { rows += "," }
+        rows += clientRow(name, info)
+    }
+    if machine { print("{\"clients\":[" + rows + "]}") return code }
+    print("Authentication unknown. Only Codex has a dispatch adapter.")
+    if !probe { print("Review policy/codex before running clients probe to check CLI flags.") }
+    else { print("Flags report advertised options only. Read-only enforcement is unverified.") }
+    code
+}

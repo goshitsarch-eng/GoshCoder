@@ -149,6 +149,47 @@ different snapshot and Gemini replies with a different `modelVersion` fail
 validation. An HTTP 401 or 403 means the service denied access. A 429 means
 the service rate-limited the request.
 
+## Inspect installed clients
+
+Run `goshcoder clients` or `goshcoder clients --json` outside or inside
+a workspace. This reads file metadata without starting any client.
+It checks absolute directories on `PATH`, following up to eight launcher symlinks,
+and skips empty, relative and overlong entries. The inventory accepts
+up to 256 entries and 32 KiB of PATH text. In JSON, `installed` means a
+regular file matched the command name. `available` means the operating
+system also reports it executable. Check the reported canonical path
+before trusting a match. A launcher can still lack dependencies.
+
+The inventory looks for Codex (`codex`), Claude Code (`claude`), Muse Code
+(`muse`), Gemini CLI (`gemini`), GitHub Copilot CLI (`copilot`), Antigravity
+(`agy`), OpenCode (`opencode`), Kimi Code CLI (`kimi`), Mistral Vibe (`vibe`),
+Kiro CLI (`kiro-cli`), Devin CLI (`devin`) and Grok Build (`grok`).
+Only Codex has a dispatch adapter in this build.
+Other entries show `no-adapter` even when installed. Authentication remains
+unknown for all clients. Neither inventory nor inspection checks sign-in.
+
+After reviewing the client **and the policy in a trusted workspace**,
+use `goshcoder clients probe` or `goshcoder clients probe --json`.
+This replaces the Codex row with an inspection of the program pinned
+in `policy/codex`, even if another executable appears first on PATH.
+The probe runs only `--version` and `exec --help`, each with a three-second
+timeout and 64 KiB capture limit. It supplies an empty temporary home
+and a system PATH. The pinned program runs as your user. Use a trusted
+installation that others cannot modify.
+
+- `invalid-pin` means the executable or digest could not be verified.
+- `probe-failed` means inspection failed or the version did not match
+  `codex-cli MAJOR.MINOR.PATCH`.
+- `unsupported-version` means the advertised options lack a required flag.
+- `flags-advertised` means the help lists the base options. Schema support
+  is reported separately. Check for `structured: advertised` before
+  enabling structured Coder requests.
+
+The probe exits with status 1 if it cannot establish base flag support.
+Help text cannot verify runtime behavior or read-only enforcement.
+The adapter requests read-only execution, uses ephemeral sessions, has a
+deadline without immediate cancellation and counts usage when reported.
+
 ## Use an installed client
 
 For Codex, use `@codex MODEL`. Supply the canonical absolute executable

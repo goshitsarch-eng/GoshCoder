@@ -1,0 +1,154 @@
+"""Filesystem inventory and simulated Codex option checks, entirely offline."""
+import hashlib
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import tempfile
+import unittest
+
+
+APP = Path('goshcoder').resolve()
+FLAGS = ('--json --sandbox [possible values: read-only, workspace-write] '
+         '--ephemeral --ignore-user-config --skip-git-repo-check '
+         '--disable --model -c, --config --output-schema')
+
+
+class Clients(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.bin = self.root/'bin'
+        self.bin.mkdir()
+        self.log = self.root/'ran'
+        self.policy = self.root/'policy'
+        self.policy.mkdir()
+        self.pin = self.policy/'codex'
+
+    def call(self, *args, code=0, path=None):
+        result = subprocess.run([APP, 'clients', *args], cwd=self.root, capture_output=True,
+                                timeout=12, text=True, env=dict(
+                                    PATH=path if path is not None else str(self.bin),
+                                    HOME=str(self.root), CODEX_HOME=str(self.root/'secret'),
+                                    FAKE_SECRET='never-forward'))
+        self.assertEqual(result.returncode, code, result)
+        self.assertNotIn('never-forward', result.stdout + result.stderr)
+        return result.stdout
+
+    def rows(self, *args, **kwargs):
+        data = json.loads(self.call(*args, '--json', **kwargs))
+        return {item['command']: item for item in data['clients']}
+
+    def fixture(self, flags=FLAGS, version='codex-cli 1.2.3'):
+        client = self.root/'trusted'
+        client.write_text(f'''#!/bin/sh
+[ -z "$FAKE_SECRET" ] && [ "$HOME" = "$CODEX_HOME" ] || exit 22
+[ "$(pwd -P)" = "$(cd "$HOME" && pwd -P)" ] || exit 23
+printf '%s\\n' "$*" >> {shlex.quote(str(self.log))}
+case "$*" in
+    --version) echo {shlex.quote(version)} ;;
+    "exec --help") echo {shlex.quote(flags)} ;;
+    *) exit 24 ;;
+esac
+''')
+        client.chmod(0o700)
+        self.pin.write_text(str(client) + ' ' + hashlib.sha256(client.read_bytes()).hexdigest())
+        return client
+
+    def test_inventory_never_executes(self):
+        client = self.fixture()
+        for name in ('codex', 'claude', 'gemini', 'copilot', 'muse', 'agy', 'opencode', 'kimi', 'vibe'):
+            (self.bin/name).symlink_to(client)
+        rows = self.rows()
+        self.assertEqual(len(rows), 12)
+        self.assertEqual(rows['codex']['compatibility'], 'unverified')
+        self.assertEqual(rows['vibe']['name'], 'Mistral Vibe')
+        self.assertEqual(rows['agy']['name'], 'Antigravity')
+        self.assertEqual(rows['muse']['name'], 'Muse Code')
+        self.assertEqual(rows['kimi']['compatibility'], 'no-adapter')
+        self.assertTrue(all(i['authentication'] == 'unknown' for i in rows.values()))
+        self.assertEqual(sum(i['available'] for i in rows.values()), 9)
+        self.assertIn('Authentication unknown', self.call())
+        self.assertFalse(self.log.exists())
+
+    def test_relative_links_and_cycles(self):
+        client = self.fixture()
+        (self.bin/'claude').symlink_to('../trusted')
+        (self.bin/'codex').symlink_to('missing')
+        (self.bin/'opencode').symlink_to('vibe')
+        (self.bin/'vibe').symlink_to('opencode')
+        rows = self.rows()
+        self.assertEqual(rows['claude']['path'], str(client))
+        self.assertFalse(rows['opencode']['installed'])
+        self.assertFalse(rows['vibe']['installed'])
+        self.assertFalse(rows['codex']['installed'])
+        self.assertFalse(self.log.exists())
+
+    def test_regular_and_executable_are_different(self):
+        (self.bin/'codex').write_text('unavailable')
+        (self.bin/'claude').mkdir()
+        (self.root/'gemini').symlink_to(self.fixture())
+        rows = self.rows(path=':.:../bin:' + str(self.bin))
+        self.assertTrue(rows['codex']['installed'])
+        self.assertFalse(rows['codex']['available'])
+        self.assertFalse(rows['claude']['installed'])
+        self.assertFalse(rows['gemini']['installed'])
+        self.assertFalse(self.log.exists())
+
+    def test_pinned_probe_ignores_path(self):
+        client = self.fixture()
+        (self.bin/'codex').write_text('#!/bin/sh\nexit 12\n')
+        (self.bin/'codex').chmod(0o700)
+        info = self.rows('probe')['codex']
+        self.assertEqual(info['path'], str(client))
+        self.assertEqual(info['source'], 'policy/codex')
+        self.assertEqual(info['compatibility'], 'flags-advertised')
+        self.assertEqual(info['version'], '1.2.3')
+        self.assertEqual(info['structured'], 'advertised')
+        self.assertEqual(info['authentication'], 'unknown')
+        self.assertEqual(info['readOnly'], 'client-requested')
+        self.assertEqual(info['cancellation'], 'deadline-only')
+        self.assertEqual(info['continuation'], 'disabled')
+        self.assertEqual(info['usage'], 'when-reported')
+        self.assertEqual(self.log.read_text().splitlines(), ['--version', 'exec --help'])
+
+    def test_missing_or_changed_pin(self):
+        self.assertEqual(self.rows('probe', code=1)['codex']['compatibility'], 'invalid-pin')
+        client = self.fixture()
+        client.write_text(client.read_text() + '\n')
+        self.assertEqual(self.rows('probe', code=1)['codex']['compatibility'], 'invalid-pin')
+        self.assertFalse(self.log.exists())
+
+    def test_no_schema(self):
+        self.fixture(FLAGS.replace('--output-schema', '--output-schema-old'))
+        self.assertEqual(self.rows('probe')['codex']['structured'], 'missing')
+
+    def test_incompatible_interface(self):
+        self.fixture(FLAGS.replace('--sandbox', '--sandbox-old'))
+        info = self.rows('probe', code=1)['codex']
+        self.assertEqual(info['compatibility'], 'unsupported-version')
+        self.assertEqual(info['readOnly'], 'unknown')
+
+    def test_oversized_help(self):
+        self.fixture(FLAGS + ' ' + 'x'*65536)
+        info = self.rows('probe', code=1)['codex']
+        self.assertEqual(info['compatibility'], 'probe-failed')
+
+    def test_unknown_version_not_echoed(self):
+        self.fixture(version='never-forward')
+        info = self.rows('probe', code=1)['codex']
+        self.assertEqual(info['compatibility'], 'probe-failed')
+        self.assertEqual(self.log.read_text(), '--version\n')
+
+    def test_limits_and_options(self):
+        self.fixture()
+        self.call('probe', '--login', code=2)
+        self.call('--json', 'probe', code=2)
+        self.call('--json', path='/bin:'*256 + '/opt', code=2)
+        self.call('--json', path='/' + 'x'*32768, code=2)
+        self.assertFalse(self.log.exists())
+
+
+if __name__ == '__main__':
+    unittest.main()
