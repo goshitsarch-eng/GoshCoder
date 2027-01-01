@@ -81,7 +81,7 @@ fn arbitrate(s state) bool {
     const refs = contextFor(s.base) else { return false }
     if !reserve(s, "arbitrating") return false
     const prompt = resolutionContext(s) + refs + "\nBASE\n" + read("mission/original") +
-        "\nPROPOSAL\n" + source + "\nTEST\n" + excerpt(read("mission/test")) +
+        "\nPROPOSAL\n" + source + "\nTEST\n" + reviewEvidence(s) +
         "\nFINDINGS\n" + read("mission/review") + "\nOBJECTION OR FAILURE\n" +
         arbitrationIssue() + decisionInstructions()
     const result = dispatch("arbitrator", prompt, s.seq + 1)

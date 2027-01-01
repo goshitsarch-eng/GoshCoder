@@ -90,7 +90,7 @@ fn repairPrompt(s state, path String, refs String, job String) String {
             if text.ByteLen(diagnostic) + text.ByteLen(row) < 1024 { diagnostic += row + "\n" }
         }
     }
-    if diagnostic == "" { diagnostic = excerpt(reason) + "\n" }
+    if diagnostic == "" { diagnostic = reviewEvidence(s) + "\n" }
     if duplicatePath(s, split.Lines(fileList())) == "" {
         const taskLine = leadTask(s, job, path)
         if taskLine == "" return ""

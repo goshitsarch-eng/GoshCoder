@@ -16,7 +16,8 @@ fn projectPlan(s state) bool {
         "\nWritable files (- permits removal)\n" + fileList() +
         "\nOriginal files\n" + read("mission/original") + refs + replanContext(s) +
         transferBrief(s) +
-        "\nRequired check\n" + gatePlan() + "\nBaseline\n" + excerpt(baseline.body) +
+        "\nRequired check\n" + gatePlan() + "\nBaseline\n" +
+        gateContext(baseline.body, s.seq + 1, 0) +
         "\nGive a concise implementation plan. Use one line starting TASK per assignment. " +
         "Group changes that must pass the check together as ONE task. " +
         "Every task depends on the previous one. Include acceptance criteria."
@@ -176,7 +177,8 @@ fn testProject(s state, source String) bool {
     if result.body == "" || !write("mission/test", result.body) return false
     if result.code != 0 {
         const message = "Required check failed. Compare the original baseline:\n" +
-            excerpt(read("mission/baseline")) + "\nLatest failure:\n" + excerpt(result.body)
+            gateContext(read("mission/baseline"), s.baselineAt, 0) + "\nLatest failure:\n" +
+            gateContext(result.body, s.seq + 1, 0)
         return correction(pending, message, f"verification-exit-${result.code}")
     }
     if !last {
@@ -209,11 +211,15 @@ fn retryRole(phase String, retry String, result i32) bool {
 
 // Keep full reports on disk. Feed only a bounded UTF-8 excerpt to a model.
 fn excerpt(input String) String {
+    outputTail(input, 32768)
+}
+
+fn outputTail(input String, limit u64) String {
     const n = text.ByteLen(input)
-    if n <= 32768 return text.Copy(input)
+    if n <= limit return text.Copy(input)
     const attempts u64 = 4
     for i in 0..attempts {
-        if const tail = text.Slice(input, n - 32768 + i, n) {
+        if const tail = text.Slice(input, n - limit + i, n) {
             return "[earlier output omitted]\n" + tail
         }
     }

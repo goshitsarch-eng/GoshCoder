@@ -70,5 +70,5 @@ fn reviewCorrection(s state, finding String) String {
         taskAt(s, s.completedTasks) + "\nCompare this finding with the rejected proposal, " +
         "its required behavior and the controller checks below. Address the defect while " +
         "preserving passing behavior. Do not repeat an unchanged proposal.\n" +
-        excerpt(read("mission/test"))
+        reviewEvidence(s)
 }

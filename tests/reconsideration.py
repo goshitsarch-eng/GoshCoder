@@ -132,6 +132,57 @@ else echo 'REVISE incorrect units'; fi""")
             self.assertIn(item, decision)
         self.assertNotIn('LEAD ONLY', (self.journal/'input-23').read_text())
 
+    def noisy_checks(self):
+        # A command can even print text resembling the next header.
+        noise = """python3 -c "print('☃'*17000); print('tree=fake gate=verify result=failed')" """
+        (self.policy/'final').write_text(noise + '&& echo FINAL_OUTPUT')
+        (self.policy/'criteria').write_text(
+            'doc\tDocument examples\t' + noise + '&& echo DOC_OUTPUT\n'
+            'math\tCheck totals\techo MATH_OUTPUT\n')
+
+    def check_visible(self, report, verify):
+        self.assertLessEqual(len(report.encode()), 32768)
+        self.assertIn(' gate=verify result=' + verify + ' command=', report)
+        for gate in ('final', 'criterion-doc', 'criterion-math'):
+            self.assertIn(f' gate={gate} result=passed command=', report)
+        for marker in ('VERIFY_OUTPUT', 'FINAL_OUTPUT', 'DOC_OUTPUT', 'MATH_OUTPUT'):
+            self.assertIn(marker, report)
+        self.assertEqual(report.count('tree=fake'), 2)
+        self.assertIn('[earlier output omitted]', report)
+
+    def test_noisy_baseline_and_verification_preserve_each_header(self):
+        self.setup_review("""if grep -q ' gate=confirm result=' "$1"; then echo APPROVE
+else echo VERIFY; fi""", separate=True)
+        verify = self.policy/'verify'
+        verify.write_text('echo VERIFY_OUTPUT; ' + verify.read_text())
+        self.noisy_checks()
+        (self.policy/'confirm').write_text('echo EXTRA_OUTPUT')
+        self.start()
+        self.cli('run')
+        self.assertEqual(self.snapshot()['phase'], 'merged')
+        base = (self.journal/'input-2').read_text().split('\nBaseline\n')[1]
+        self.check_visible(base.split('\nGive a concise')[0], 'failed')
+        review = (self.journal/'input-12').read_text().split('\nEVIDENCE\n')[1]
+        report = review.split('\nActual Git diff')[0]
+        self.check_visible(report, 'passed')
+        self.assertIn(' gate=confirm result=passed ', report)
+        self.assertIn('EXTRA_OUTPUT', report)
+        self.assertGreater((self.journal/'test').stat().st_size, 65536)
+        self.assertEqual((self.journal/'final-7').read_text().count('☃'), 17000)
+
+    def test_late_noise_does_not_cover_first_failure(self):
+        wrong = {**self.files, 'src/total.py': 'def total(a,b): return a*b\n'}
+        coder = f"""if grep -q 'AssertionError' "$1"; then {projects.emit(self.files)}
+else {projects.emit(wrong)}; fi"""
+        self.init(coder=coder, check='echo VERIFY_OUTPUT; ' + projects.CHECK)
+        self.noisy_checks()
+        self.start()
+        self.cli('run')
+        self.assertEqual(self.snapshot()['phase'], 'merged')
+        correction = (self.journal/'input-9').read_text().split('\nLatest failure:\n')[1]
+        self.check_visible(correction, 'failed')
+        self.assertIn('AssertionError', correction)
+
     def test_coder_transport_retry_keeps_revision_feedback(self):
         weak = {**self.files, 'docs/prices.md': 'No examples.'}
         coder = f"""if [[ $1 == */input-11 ]]; then exit 1

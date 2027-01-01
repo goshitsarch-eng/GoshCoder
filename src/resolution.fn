@@ -56,7 +56,7 @@ fn requestObjection(s state, refs String, files String) bool {
         "\nInvestigate this decision. Bring new evidence before editing.\n" + opinion(s)
     } else { "" }
     const prompt = reviewBrief(s) + refs + question + files + "\nBaseline\n" +
-        excerpt(read("mission/baseline")) +
+        gateContext(read("mission/baseline"), s.baselineAt, 0) +
         "\n\nUse the failing baseline input to show where the required result differs from " +
         "the existing behavior. Give actual numbers. Do not repeat the assignment. " +
         "Start your answer with OBJECT followed by a space on the same line."
@@ -106,7 +106,7 @@ fn resolvedAssignment(s state, refs String, files String, job String) String {
 
 fn resolutionContext(s state) String {
     if !structuredDecision() return activePlan(s)
-    reviewBrief(s) + "\nBASELINE\n" + excerpt(read("mission/baseline"))
+    reviewBrief(s) + "\nBASELINE\n" + gateContext(read("mission/baseline"), s.baselineAt, 0)
 }
 
 fn asksForEvidence(raw String) bool {

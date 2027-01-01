@@ -93,7 +93,7 @@ fn review(s state) bool {
     if projectMode() && diff == "" return false
     if !reserve(s, "reviewing") return false
     const context = reviewBrief(s) + refs + "\nBEFORE\n" + read("mission/original") +
-        "\nAFTER\n" + source + "\nEVIDENCE\n" + excerpt(read("mission/test"))
+        "\nAFTER\n" + source + "\nEVIDENCE\n" + reviewEvidence(s)
     const extra = if projectMode() {
         "\nActual Git diff\n" + diff + reviewRisk(diff) +
             focusReview(s) + reviewDirection(s) +

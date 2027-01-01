@@ -1,0 +1,46 @@
+package gosh.coder
+import std.array
+import std.split
+import std.text
+
+// Each gate retains its trusted header and a share of the prompt. Command
+// output can imitate those headers, so never split the combined transcript
+// on a marker. Rebuild the gate boundaries from the individual artifacts
+// and use them only when they exactly reproduce the expected evidence.
+fn gateContext(body String, seq u64, confirm u64) String {
+    if text.ByteLen(body) <= 32768 || seq == 0 || !projectMode() return excerpt(body)
+    var gates = array.New<String>()
+    gates.Push(restoredGate("mission", "verify", seq))
+    if exists(f"mission/final-${seq}") {
+        gates.Push(restoredGate("mission", "final", seq))
+    }
+    if exists("policy/criteria") {
+        for line in split.Lines(text.Trim(read("mission/criteria"))) {
+            const name = criterionName(line)
+            if name != "" && exists(f"mission/${name}-${seq}") {
+                gates.Push(restoredGate("mission", name, seq))
+            }
+        }
+    }
+    if confirm != 0 { gates.Push(restoredGate("mission", "confirm", confirm)) }
+    const count = u64.From(gates.Len())
+    const size u64 = 32768
+    const share = size / count
+    var expected = ""
+    var compact = ""
+    for gate in gates {
+        const parts = text.Cut(gate, "\n") else { return excerpt(body) }
+        const overhead = text.ByteLen(parts.Before) + 2 + text.ByteLen("[earlier output omitted]\n")
+        if overhead >= share return excerpt(body)
+        if expected != "" { expected += "\n" compact += "\n" }
+        expected += gate
+        compact += parts.Before + "\n" + outputTail(parts.After, share - overhead)
+    }
+    if expected != body return excerpt(body)
+    compact
+}
+
+fn reviewEvidence(s state) String {
+    const extra = if s.confirmed { s.confirmedAt } else { 0 }
+    gateContext(read("mission/test"), s.testedAt, extra)
+}
