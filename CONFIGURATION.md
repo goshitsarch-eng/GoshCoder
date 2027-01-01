@@ -17,7 +17,7 @@ goshcoder mission "$space" trunk \
 cd "$space"
 printf '%s\n' 'lead @openai-local qwen-coder-3' 'coder @openai-local qwen-coder-1.5' > policy/models
 printf '10\n' > policy/requests
-touch policy/structured
+touch policy/structured policy/single-task
 goshcoder team
 goshcoder doctor
 ```
@@ -36,6 +36,7 @@ Read the generated files in `policy/` before setup. They specify the objective, 
 | `file` | First path without the removal marker. Keep it consistent with `files`. |
 | `context` | Optional read-only paths from the original revision, one per line. Root AGENTS.md is included when eligible. |
 | `verify` | Operator-supplied Bash program executed at the repository root in an isolated snapshot. Use explicit failure checks. |
+| `single-task` | Presence groups the Lead’s plan into one assignment. Use this when only a combined change can pass the check. Corrections and review still run. |
 | `structured` | Presence requests strict JSON Schema output from a compatible local Chat Completions Coder. It requests all scoped files in each reply. Omit it for other servers. |
 | `deadline` | Elapsed seconds allowed at controller boundaries. A running child can finish after the deadline. |
 | `lead`, `coder` | Required role routes. |

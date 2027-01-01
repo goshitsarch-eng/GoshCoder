@@ -27,7 +27,11 @@ fn projectPlan(s state) bool {
         if text.StartsWith(line, "TASK ") { tasks += line + "\n" }
         if text.StartsWith(line, "TASK: ") { tasks += text.Replace(line, "TASK:", "TASK") + "\n" }
     }
-    if tasks == "" { tasks = "TASK Complete the full objective in one change.\n" }
+    // Keep the complete Lead plan in the assignment even when individual
+    // substeps cannot pass the operator's acceptance command on their own.
+    if tasks == "" || exists("policy/single-task") {
+        tasks = "TASK Complete the full objective in one change.\n"
+    }
     if len(split.Lines(text.Trim(tasks))) > 256 return false
     const planText = tasks + "\nOBJECTIVE\n" + read("policy/objective") + "\nLEAD\n" +
         result.body + "\nSCOPE (- permits removal)\n" + fileList() + contextSummary() +

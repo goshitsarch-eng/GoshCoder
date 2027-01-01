@@ -168,6 +168,20 @@ fi"""
         self.assertFalse((self.journal / 'source').exists())
         self.assertEqual(self.snapshot()['head'], self.base)
 
+    def test_group_interdependent_tasks(self):
+        self.init(lead="""if grep -q 'Actual Git diff' "$1"; then echo APPROVE
+else printf 'TASK Fix calculation\\nTASK Update dependent test\\n'; fi""", requests=3)
+        group = self.policy / 'single-task'
+        group.touch()
+        self.start()
+        group.unlink()
+        self.cli('run', code=6)
+        group.touch()
+        self.cli('run')
+        self.assertEqual(self.snapshot()['completedAssignments'], 1)
+        self.assertEqual(self.snapshot()['phase'], 'merged')
+        self.assertIn('Update dependent test', (self.journal/'input-5').read_text())
+
     def test_milestone_recovery(self):
         self.init(lead="if grep -q 'Actual Git diff' \"$1\"; then echo APPROVE; "
                   "else printf 'TASK Add implementation and tests\\nTASK Document functionality\\n'; fi",
@@ -194,6 +208,48 @@ fi""")
         (self.journal/'test').write_text('exit=0')
         self.cli('merge', code=1)
         self.assertEqual(self.snapshot()['head'], self.base)
+
+    def check_team(self, count):
+        # The first two proposals fail the real check in exactly the same way.
+        # A designated decision maker must see the failure and redirect the Coder.
+        files = {**self.files, 'settings.json': '{"units":"cents"}'}
+        weak = {**files, 'src/total.py': 'def total(a,b): return a-b'}
+        verify = CHECK + """ && python3 -c 'import json
+assert json.load(open("settings.json"))["units"]=="cents"'"""
+        reviewer = 'grep -q "Actual Git diff" "$1" && grep -q "exit=0" "$1" && echo APPROVE'
+        decision = 'grep -q AssertionError "$1" && echo "Switch to addition. Document whole cents."'
+        lead = f"""if grep -q 'OBJECTION OR FAILURE' "$1"; then {decision}
+elif grep -q 'Actual Git diff' "$1"; then {reviewer}
+else echo 'TASK Repair and document addition including settings and tests.'; fi"""
+        coder = f"""if grep -q 'Switch to addition' "$1"; then {emit(files)}
+else {emit(weak)}; fi"""
+        self.init(coder=coder, lead=lead, check=verify,
+                  paths=['src/total.py', 'test_total.py', 'docs/prices.md',
+                         'settings.json', '-obsolete'])
+        if count >= 3:
+            (self.policy/'advisor').write_text(reviewer)
+        if count == 4:
+            (self.policy/'arbitrator').write_text(decision)
+        self.start()
+        self.cli('run')
+        result = self.snapshot()
+        self.assertEqual(result['phase'], 'merged')
+        self.assertTrue(result['approvalCurrent'] and result['verificationCurrent'])
+        self.assertEqual(result['requests'], 6)
+        self.assertEqual(self.cli('history').count(' arbitrating '), 1)
+        settings = self.git('show', 'main:settings.json', cwd=self.work)
+        self.assertEqual(json.loads(settings), {'units': 'cents'})
+        for path in self.journal.glob('input-*'):
+            self.assertIn(OBJECTIVE, path.read_text())
+
+    def test_lead_rescues_repeated_failure(self):
+        self.check_team(2)
+
+    def test_distinct_reviewer(self):
+        self.check_team(3)
+
+    def test_distinct_reviewer_and_arbitrator(self):
+        self.check_team(4)
 
     def test_sandbox(self):
         self.init(check=f'test ! -e {self.repo}/draft && test ! -e ../policy && '

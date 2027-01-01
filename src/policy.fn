@@ -31,6 +31,7 @@ fn optionalPolicy() String {
 fn extraPolicy(seed String) String {
     var data = text.Copy(seed)
     if projectMode() {
+        if exists("policy/single-task") { data = digest(data + "single-task") }
         data = digest(data + digest(fileList()) + digest(read("policy/repository")) +
             digest(read("policy/ref")) + digest(read("policy/deadline")))
     }
