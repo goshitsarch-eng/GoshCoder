@@ -1,0 +1,83 @@
+package gosh.coder
+import std.parse
+import std.split
+import std.text
+
+// Optional rates are integer micro-USD per thousand tokens. The bounded
+// counters make both products and their sum fit in a u64, before rounding.
+fn rateAccount(key String) String {
+    if !text.StartsWith(key, "rate.") return ""
+    const role = text.Slice(key, 5, text.ByteLen(key)) else { return "" }
+    if instruction(role) == "" return ""
+    role
+}
+
+fn pricingTerm(key String, first u64, second u64) bool {
+    if key == "tokens" return first > 0 && first <= 2000000000 && first <= second
+    if rateAccount(key) == "" return false
+    first <= 100000000 && second <= 100000000 && first + second > 0
+}
+
+fn estimateCost(input u64, output u64, inputRate u64, outputRate u64) u64 {
+    (input * inputRate + output * outputRate + 999) / 1000
+}
+
+fn validEstimate(account String) bool {
+    const inputRate = term("rate." + account, 1) else { return true }
+    const outputRate = term("rate." + account, 2) else { return false }
+    const tokens = term("tokens", 1) else { return false }
+    const price = term(account, 1) else { return false }
+    const higher = if inputRate > outputRate { inputRate } else { outputRate }
+    price >= estimateCost(tokens, 0, higher, 0)
+}
+
+// An attempt remains reserved even when the provider reports zero tokens,
+// the controller restarts, or an earlier dispatch never returned a response.
+fn tokenAllowance(s state) bool {
+    const perCall = term("tokens", 1) else { return true }
+    const ceiling = term("tokens", 2) else { return false }
+    if (s.attempts + 1) * perCall > ceiling {
+        print("Mission token reservation limit reached.")
+        return false
+    }
+    for i in 1..s.seq + 1 {
+        const count = parse.U64(read(f"mission/tokens-${i}")) else { continue }
+        if count > perCall {
+            print(f"Event ${i} exceeded its token reservation. Further calls stopped.")
+            return false
+        }
+    }
+    true
+}
+
+fn measuredCost(i u64, role String, total u64) Option<u64> {
+    const parts = split.Fields(read(f"mission/breakdown-${i}"))
+    if len(parts) != 2 return .None
+    const a = parse.U64(parts[0]) else { return .None }
+    const b = parse.U64(parts[1]) else { return .None }
+    if a > 1000000000 || b > 1000000000 || a + b != total return .None
+    const key = "rate." + allocation(role)
+    const inputRate = term(key, 1) else { return .None }
+    const outputRate = term(key, 2) else { return .None }
+    .Some(estimateCost(a, b, inputRate, outputRate))
+}
+
+fn pricingReport(s state) String {
+    const perCall = term("tokens", 1) else { return "" }
+    const cap = term("tokens", 2) else { return "" }
+    var amount u64 = 0
+    var priced u64 = 0
+    var warning = ""
+    for i in 1..s.seq + 1 {
+        const row = split.Fields(read(f"mission/events/${i}"))
+        if len(row) < 7 || !reserves(row[1]) continue
+        const n = parse.U64(read(f"mission/tokens-${i}")) else { continue }
+        if n > perCall { warning = "\nReported usage exceeded a token reservation" }
+        const estimate = measuredCost(i, roleOf(row[1]), n) else { continue }
+        amount += estimate
+        priced += 1
+    }
+    const usage = f"\nReserved tokens ${s.attempts * perCall} / ${cap}" + warning
+    if priced == 0 return usage + "\nToken cost estimate unavailable"
+    usage + f"\nEstimated ${amount} micro-USD for ${priced}/${s.attempts} events"
+}

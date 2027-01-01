@@ -87,6 +87,71 @@ class Finance(unittest.TestCase):
             self.call('setup',False)
             self.assertFalse(self.m.exists())
 
+    def test_missing_usage_still_consumes_token_reservations(self):
+        self.start(finance=TERMS+'tokens 500 1200\n')
+        for _ in range(2):
+            self.assertIn('token reservation limit',self.call('run',False))
+            self.assertEqual(self.status()['requests'],2)
+            self.assertFalse((self.m/'input-9').exists())
+            usage=self.call('usage')
+            self.assertIn('Reserved tokens 1000 / 1200',usage)
+            self.assertIn('Token cost estimate unavailable',usage)
+            self.unchanged()
+
+    def test_invalid_token_finance(self):
+        for row in ('tokens 0 1000','tokens 1000 999','tokens 2000000001 3000000000',
+                    'rate.coder 2 1','tokens 1000 3000\nrate.coder 3 7',
+                    'tokens 1 3\nrate.missing 1 1','tokens 1 3\nrate.coder 100000001 1'):
+            with self.subTest(row=row):
+                (self.root/'policy/finance').write_text(TERMS+row)
+                self.call('setup',False)
+                self.assertFalse(self.m.exists())
+
+    def test_estimates_require_a_consistent_breakdown(self):
+        import http.server
+        import threading
+        calls=[]
+
+        class Server(http.server.BaseHTTPRequestHandler):
+            def log_message(self,*args):
+                pass
+
+            def do_POST(self):
+                request=json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                calls.append(request['model'])
+                n=len(calls)
+                reply=('Implement 42','42','APPROVE')[n-1]
+                usage=dict(prompt_tokens=8,completion_tokens=2,total_tokens=10 if n!=2 else 14)
+                data=json.dumps(dict(model=request['model'],usage=usage,
+                                     choices=[{'message':{'content':reply}}])).encode()
+                self.send_response(200)
+                self.send_header('Content-Length',str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        (self.root/'policy/advisor').unlink()
+        with http.server.HTTPServer(('127.0.0.1',0),Server) as server:
+            thread=threading.Thread(target=server.serve_forever,args=(0.02,),daemon=True)
+            thread.start()
+            try:
+                self.start(lead=f'@openai-local planner {server.server_port}',
+                           coder=f'@openai-local worker {server.server_port}',
+                           finance=('mission 500\nlead 200 400\ncoder 100 100\ntokens 100 300\n'
+                                    'rate.lead 1001 2000\nrate.coder 500 1000'))
+                self.call('run')
+            finally:
+                server.shutdown()
+                thread.join()
+        self.assertEqual(calls,['planner','worker','planner'])
+        usage=self.call('usage')
+        self.assertIn('Known tokens 34',usage)
+        self.assertIn('Estimated 26 micro-USD for 2/3 events',usage)
+        self.assertIn('Reserved tokens 300 / 300',usage)
+        self.assertEqual(self.status()['reservedMicrousd'],500)
+        self.assertIsNone(self.status()['actualMicrousd'])
+        (self.m/'breakdown-9').write_text('18446744073709551615 2')
+        self.assertIn('Estimated 13 micro-USD for 1/3 events',self.call('usage'))
+
     def test_policy_edit(self):
         self.start(finance=TERMS)
         (self.root/'policy/finance').write_text(TERMS.replace('10','100'))

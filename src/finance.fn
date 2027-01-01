@@ -21,8 +21,9 @@ fn validRow(row [String]) bool {
     const first = money(row[1]) else { return false }
     if row[0] == "warn" return len(row) == 2 && first > 0 && first <= 100
     if chargeKey(row[0]) return len(row) == 2
-    if len(row) != 3 || instruction(row[0]) == "" return false
+    if len(row) != 3 return false
     const ceiling = money(row[2]) else { return false }
+    if instruction(row[0]) == "" return pricingTerm(row[0], first, ceiling)
     first <= ceiling
 }
 
@@ -37,6 +38,10 @@ fn financialPolicy() String {
         keys += row[0] + " "
     }
     if !text.Contains(keys, " mission ") return ""
+    for field in split.Fields(keys) {
+        const account = rateAccount(field)
+        if account != "" && !validEstimate(account) return ""
+    }
     for role in ["lead", "coder", "advisor", "specialist", "arbitrator"] {
         if role == "specialist" && !paired() continue
         if physicalRole(role) != role continue
@@ -85,7 +90,7 @@ fn reserved(s state, key String) Option<u64> {
 fn reservation(s state, role String, label String) Option<String> {
     const detail = "reserved " + label
     if !exists("policy/finance") return .Some(detail)
-    if fingerprint() != s.policy return .None
+    if fingerprint() != s.policy || !tokenAllowance(s) return .None
     const account = allocation(role)
     const price = term(account, 1) else { return .None }
     const keys = ["mission", text.Copy(account), text.Copy(label),
@@ -124,7 +129,8 @@ fn financeReport(s state) String {
     if used == "null" return "\nReservation ledger unavailable"
     const charges = receipts(s)
     const amount = money(used) else { return "\nInvalid reservation" }
-    const report = f"\nReserved ${used} / ${cap} micro-USD\n" + charges.summary
+    const report = f"\nReserved ${used} / ${cap} micro-USD\n" + charges.summary +
+        pricingReport(s)
     const warn = term("warn", 1) else { return report }
     if amount * 100 >= cap * warn return report + f"\nWarning threshold reached (${warn}%)"
     report

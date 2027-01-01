@@ -143,6 +143,12 @@ class TwoModels(unittest.TestCase):
         self.exercise(reject=True, expected=5)
         self.assertIn('Reserved 8 / 10', self.call('usage'))
 
+    def test_overrun_stops_before_another_model_request(self):
+        self.exercise(finance='mission 10\nlead 2 6\ncoder 1 4\ntokens 5 100', expected=1)
+        self.assertFalse((self.m/'input-5').exists())
+        self.assertIn('exceeded a token reservation', self.call('usage'))
+        self.assertIn('Further calls stopped', self.call('run', False))
+
     def test_review_shares_lead_budget(self):
         self.exercise(finance='mission 10\nlead 2 2\ncoder 1 4', expected=2)
 

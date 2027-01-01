@@ -48,9 +48,7 @@ fn agentResult(raw String, seq u64) String {
     message
 }
 
-fn runCodex(client String, model String, dir String, path String, seq u64) outcome {
-    const home = env.Home() else { return failed() }
-    const root = home else { return failed() }
+fn runCodex(client String, model String, dir String, role String, seq u64) outcome {
     const options = process.Options {
         WorkingDirectory = .Some(text.Copy(dir))
         InheritEnvironment = false
@@ -61,16 +59,24 @@ fn runCodex(client String, model String, dir String, path String, seq u64) outco
     for arg in ["exec", "--ignore-user-config", "--skip-git-repo-check", "--ephemeral",
         "--disable", "shell_tool", "--disable", "plugins", "--disable", "multi_agent",
         "--sandbox", "read-only", "-c", "web_search=\"disabled\"", "--model",
-        text.Copy(model), "--json", "-"] {
+        text.Copy(model), "--json"] {
         cmd.AddArgument(arg) else { return failed() }
     }
-    cmd.AddEnvironment("HOME=" + root) else { return failed() }
+    if role == "coder" && projectMode() && exists("policy/structured") {
+        const schema = dir + "/proposal.json"
+        if !write(schema, proposalSchema()) return failed()
+        cmd.AddArgument("--output-schema") else { return failed() }
+        cmd.AddArgument(schema) else { return failed() }
+    }
+    cmd.AddArgument("-") else { return failed() }
+    if !clientHome(&cmd) return failed()
     cmd.AddEnvironment("PATH=/usr/bin:/bin") else { return failed() }
     cmd.SetTimeout(120000) else { return failed() }
     // SDK 1.7.11 rejects file redirections on Capture. Redirect the
     // complete session privately and read it under the normal byte limit.
     const out = dir + "/events"
-    const code = cmd.RunRedirected(path, out, "/dev/null", false) else { return failed() }
+    const input = dir + "/prompt"
+    const code = cmd.RunRedirected(input, out, "/dev/null", false) else { return failed() }
     if code != 0 return failed()
     const answer = agentResult(read(out), seq)
     if answer == "" return failed()
@@ -85,9 +91,24 @@ fn installedCall(role String, input String, config String, seq u64) outcome {
     const dir = fs.CreateTempDirectory("/tmp", "goshcoder") else { return failed() }
     const path = dir + "/prompt"
     const request = instruction(role) + "\nDo not use tools.\n" + input
-    const result = if write(path, request) { runCodex(binary, parts[1], dir, path, seq) }
+    const result = if write(path, request) { runCodex(binary, parts[1], dir, role, seq) }
     else { failed() }
     fs.RemoveTree(dir, 1024, 16) else { return failed() }
     if result.code != 0 { print("Codex failed. Check version and codex login status.") }
     result
+}
+
+
+// Preserve the operator's choice of account directory through a terminal
+// controller restart. No account files or general environment are copied.
+fn clientHome(&cmd process.Command) bool {
+    const home = env.Home() else { return false }
+    const root = home else { return false }
+    if !text.StartsWith(root, "/") return false
+    cmd.AddEnvironment("HOME=" + root) else { return false }
+    const configured = env.Get("CODEX_HOME") else { return false }
+    const path = configured else { return true }
+    if !text.StartsWith(path, "/") return false
+    cmd.AddEnvironment("CODEX_HOME=" + path) else { return false }
+    true
 }

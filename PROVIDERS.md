@@ -47,6 +47,8 @@ metadata but reject an explicit mismatch.
 The controller posts to `127.0.0.1` on the selected port (1024–65535).
 Use dedicated, unmetered local servers. A loopback server could forward
 requests elsewhere. Check its operator and routing configuration.
+Loopback calls default to 60 seconds. Set `policy/local-timeout` to the
+per-call deadline in seconds (1–600) before setup for slower local models.
 
 | Adapter | Path | Pin file required |
 | --- | --- | --- |
@@ -122,7 +124,8 @@ For Codex, use `@codex MODEL`. Supply the canonical absolute executable
 path and its 64-character SHA-256 digest, separated by a space, in
 `policy/codex`. Use a path without whitespace. Review and pin the installed
 client before use. Sign in using the client's own supported login. Omit
-installed clients from `policy/models`.
+installed clients from `policy/models`. The dashboard forwards `HOME`
+and a configured `CODEX_HOME` to the pinned client. Use absolute paths.
 
 The controller asks Codex for an ephemeral, read-only JSON session with
 shell, plugins, web search and delegation disabled. This requires a compatible
@@ -132,6 +135,12 @@ client or certify the model behind its replies. Subscription quotas and
 actual charges remain with the client. A failed invocation never selects an
 API account instead. An `@native` policy executable runs in a different,
 confined environment without access to a subscription login.
+
+For project missions, an empty `policy/structured` file enables JSON Schema
+requests for the Coder on `@openai-local` and `@codex`. The latter requires
+a Codex CLI supporting `exec --output-schema`. Every scoped path becomes a
+required field. Only paths authorized for removal can have null values.
+The controller still validates the response before applying changes.
 
 ## Set limits and reconcile charges
 
@@ -164,6 +173,34 @@ cache billing, prompt size and additional account charges can differ from
 your estimate. **An inaccurate reservation can understate actual spend.**
 Include interrupted attempts when estimating usage. Reservations remain
 charged after failure. Missing token reports stay unknown.
+
+### Reserve tokens and estimate model costs
+
+To cap cumulative token reservations, add a `tokens` row to `policy/finance`.
+For example, the following rows extend the example above.
+
+```text
+tokens 20000 240000
+rate.lead 1000 2500
+```
+
+The controller reserves 20,000 input and output tokens combined for every
+dispatch, with a mission ceiling of 240,000. Failed or interrupted requests
+also count. The controller refuses the next call if its reservation would
+exceed the ceiling or a provider reported an earlier overrun. This cannot
+cancel an already-running request or enforce a provider's internal token
+accounting. Choose a conservative amount for every role, including the Coder.
+
+The optional `rate.ROLE` row gives input and output prices in micro-USD per
+1,000 tokens. In the example, the Lead's per-call dollar reservation must
+cover 20,000 tokens at the higher rate, or 50,000 micro-USD. Estimates use
+reported input and output counts and round up per event. The usage report
+shows how many events had enough data for an estimate. Missing or inconsistent
+breakdowns stay unpriced. Codex usage comes from its completed turn and
+includes cached input in the input count. Rates do not model discounts,
+subscription pricing or separate charges for other services.
+
+### Record confirmed charges
 
 Use `goshcoder usage` to inspect events and `goshcoder status --json` for
 reserved totals. Once a mission reaches a terminal state, record each

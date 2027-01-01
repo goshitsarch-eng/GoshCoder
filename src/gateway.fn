@@ -156,8 +156,9 @@ fn httpsCall(role String, parts [String], path String) outcome {
 }
 
 // The terminal dispatches a child controller with an empty environment.
-// Forward only approved header file locations and only to the same program.
+// Forward only approved file locations and only to the same program.
 fn forwardHeaders(&cmd process.Command) bool {
+    if exists("policy/codex") && !clientHome(&cmd) return false
     for role in ["lead", "coder", "advisor", "arbitrator", "specialist"] {
         const parts = split.Fields(read("policy/" + role))
         if len(parts) != 3 || origin(parts[0]) == "" continue

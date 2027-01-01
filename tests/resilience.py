@@ -6,6 +6,7 @@ import os
 import threading
 import unittest
 import projects
+import terminal
 
 
 class Recovery(unittest.TestCase):
@@ -71,17 +72,34 @@ test "$1" = exec
 test -z "${GOSH_SECRET-}"
 test ! -f policy/verify
 echo "$@" | grep -q -- '--sandbox read-only' || exit 2
-grep -q 'Current files'
+while test "$1" != --output-schema; do shift; done
+python3 - "$2" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as stream:
+    schema = json.load(stream)
+assert not schema['additionalProperties']
+assert set(schema['required']) == {'src/total.py','test_total.py','docs/prices.md','obsolete'}
+assert schema['properties']['obsolete']['type'] == ['string','null']
+assert schema['properties']['src/total.py']['type'] == 'string'
+PYTHON
+grep -q 'EXISTING "src/total.py"'
 printf '%%s\\n' '%s'
-echo '{"type":"turn.completed"}'
+echo '{"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":5,"output_tokens":4}}'
 """ % payload)
         client.chmod(0o700)
         self.init(coder='@codex worker')
+        (self.policy/'structured').touch()
         digest = hashlib.sha256(client.read_bytes()).hexdigest()
         (self.policy/'codex').write_text(str(client)+' '+digest)
+        (self.policy/'finance').write_text('mission 100\nlead 0 0\ncoder 100 100\n'
+                                           'tokens 20 60\nrate.coder 1000 2000\n')
         for cmd in ('setup', 'step', 'authorize', 'run'):
             self.cli(cmd)
         self.assertEqual(self.snapshot()['phase'], 'merged')
+        usage = self.cli('usage')
+        self.assertIn('Known tokens 16', usage)
+        self.assertIn('Estimated 20 micro-USD for 1/3 events', usage)
+        self.assertEqual(self.snapshot()['reservedMicrousd'], 100)
 
     def test_verifier_workspace_sees_exact_blobs(self):
         (self.repo/'.gitattributes').write_text('src/total.py text eol=crlf\n')
@@ -91,6 +109,42 @@ echo '{"type":"turn.completed"}'
         self.cli('setup')
         self.cli('step', code=1)
         self.assertFalse((self.journal/'input-2').exists())
+
+
+class InstalledTerminal(unittest.TestCase):
+    """Run an installed fixture from the dashboard's child controller."""
+    setUp = terminal.Terminal.setUp
+    resize = terminal.Terminal.resize
+    cli = terminal.Terminal.cli
+    start = terminal.Terminal.start
+    stop = terminal.Terminal.stop
+    see = terminal.Terminal.see
+    quit = terminal.Terminal.quit
+
+    def test_controller_forwards_only_selected_home_paths(self):
+        client = self.root.parent/'codex'
+        home = self.root.parent/'account'
+        home.mkdir()
+        client.write_text("""#!/bin/sh
+set -eu
+test "$HOME" = "$CODEX_HOME"
+test -d "$CODEX_HOME"
+test -z "${GOSH_SECRET-}"
+cat > /dev/null
+echo '{"type":"item.completed","item":{"type":"agent_message","text":"42"}}'
+echo '{"type":"turn.completed"}'
+""")
+        client.chmod(0o700)
+        (self.policy/'coder').write_text('@codex worker')
+        (self.policy/'codex').write_text(str(client)+' '+hashlib.sha256(client.read_bytes()).hexdigest())
+        for cmd in ('setup', 'step', 'authorize'):
+            self.cli(cmd)
+        self.start(env=dict(os.environ, HOME=str(home), CODEX_HOME=str(home), GOSH_SECRET='fixture'))
+        self.see(b'q quit')
+        self.see(b'Ctrl+Y confirm', b'/run\r')
+        self.see(b'/run    Done', b'\x19')
+        self.quit()
+        self.assertIn(b'merged', self.cli('status'))
 
 
 if __name__ == '__main__':
