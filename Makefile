@@ -22,6 +22,7 @@ test: build
 	python3 tests/export_atomic.py
 	python3 tests/apple.py
 	python3 tests/decisions.py
+	python3 tests/resolution.py
 	python3 tests/standby.py
 	python3 tests/library.py
 	python3 tests/stream.py
@@ -36,6 +37,8 @@ ifeq ($(shell uname -s),Linux)
 	python3 tests/descriptors.py
 	python3 tests/monitor.py
 	python3 tests/azure.py
+	python3 tests/regional.py
+	python3 tests/worktrees.py
 endif
 	python3 tests/terminal.py
 	python3 tests/finance.py

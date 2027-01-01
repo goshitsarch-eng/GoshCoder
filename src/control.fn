@@ -33,10 +33,11 @@ fn expired(s state) bool {
 
 fn requestLimit(s state) u64 { limit() + s.extra }
 
-fn extendRequests(amount String) i32 {
+fn extendRequests(amount String, expected String) i32 {
     if detachInput() != 1 || lockWorkspace() != 1 return 3
     const s = replay(false) else { return 4 }
     if s.policy != fingerprint() || expired(s) || exists("mission/stop") return 6
+    if expected != "" && s.chain != expected return 6
     const n = parse.U64(amount) else { return 2 }
     if n == 0 || n > 1000 || requestLimit(s) + n > 1000 return 2
     if !record(s, "allowance", s.object, f"operator-add-requests ${n}") return 1
