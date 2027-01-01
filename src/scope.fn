@@ -8,7 +8,7 @@ fn validName(name String) bool {
     const segments = split.Split(name, "/")
     if len(segments) > 32 return false
     for part in segments {
-        if !validSegment(part) return false
+        if !validSegment(part) || hostPlatform() == 3 && windowsDevice(part) return false
     }
     true
 }

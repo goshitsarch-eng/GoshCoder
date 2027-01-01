@@ -143,8 +143,9 @@ fn streamCall(role String, model String, args [String], seq u64, cfg requestLimi
         InheritEnvironment = false
         OutputLimit = 1048576
     }
-    const created = process.Open("/usr/bin/curl", $options) else { return failed() }
+    const created = process.Open(hostProgram("/usr/bin/curl"), $options) else { return failed() }
     var cmd = created
+    if hostPlatform() == 3 && !processPath(&cmd) return failed()
     for arg in args { cmd.AddArgument(arg) else { return failed() } }
     const pending = spawn process.Start($cmd)
     const child = $pending.wait() else { return failed() }

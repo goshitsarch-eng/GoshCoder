@@ -42,6 +42,7 @@ ifeq ($(shell uname -s),Linux)
 	python3 tests/worktrees.py
 	python3 tests/parallel.py
 	python3 tests/criteria.py
+	python3 tests/contracts.py
 	python3 tests/splice.py
 endif
 	python3 tests/terminal.py
@@ -76,3 +77,13 @@ dev-package: build
 deb-package: build
 	python3 tests/debian.py
 	python3 tools/debian_package.py
+
+.PHONY: windows windows-test windows-package
+windows:
+	python3 tools/windows_build.py
+
+windows-test: windows
+	python3 tests/windows.py --app build/windows/goshcoder.exe $(WINDOWS_TEST_ARGS)
+
+windows-package:
+	python3 tools/windows_build.py --package

@@ -162,3 +162,8 @@ int gc_watch_terminal(void) {
 int gc_terminal_signal(void) {
     return atomic_load_explicit(&terminal_signal, memory_order_relaxed);
 }
+
+// Creation on POSIX already has umask 077 under the controller lock.
+int gc_private_directory(void) { return 1; }
+struct fdn_string;
+int gc_private_header(const struct fdn_string *path) { (void)path; return 0; }

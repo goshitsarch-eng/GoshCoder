@@ -86,9 +86,9 @@ fn copyProgram(name String, dest String) bool {
 
 fn freshDestination(dest String, old String, repo String) bool {
     if !outsideWorktrees(repo, dest) return false
-    if old != "" && (dest == old || text.StartsWith(dest, old + "/")) return false
+    if old != "" && withinDirectory(old, dest) return false
     fs.CreateDirectory(dest) else { return false }
-    true
+    secureNewDirectory(dest)
 }
 
 fn prepareTransfer(dest String, s state, repo String, next String, pending transfer) bool {

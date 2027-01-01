@@ -32,7 +32,7 @@ task independentJob($path String, $chain String, $done Sender<bool>) void {
 
 fn workerScope(path String, base String, &seen String) String {
     const dir = fs.Canonicalize(path) else { return "" }
-    if dir != path || !text.StartsWith(dir, "/") || safe(dir, 8192) != dir return ""
+    if pathKey(dir) != pathKey(path) || !localAbsolute(path) || safe(dir, 8192) != dir return ""
     const s = replayDir(dir + "/mission", false) else { return "" }
     if s.base != base || s.phase == "planned" || !s.hasPlan return ""
     if terminalPhase(s.phase) && s.phase != "merged" return ""

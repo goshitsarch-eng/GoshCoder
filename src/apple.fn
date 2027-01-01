@@ -81,6 +81,7 @@ fn appleProject(dir String, program String, seconds u64) outcome {
 }
 
 fn probeProjectHost() bool {
+    if hostPlatform() == 3 return windowsProjectProbe()
     if hostPlatform() == 2 return true
     if appleProjectPolicy() == "" {
         print("macOS project checks require explicit consent. See INSTALL.md.")

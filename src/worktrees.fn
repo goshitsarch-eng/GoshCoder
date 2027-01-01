@@ -13,7 +13,7 @@ fn localRepository(args [String]) outcome {
         InheritEnvironment = false
         OutputLimit = 1048576
     }
-    const opened = process.Open("/usr/bin/git", $options) else { return failed() }
+    const opened = process.Open(hostProgram("/usr/bin/git"), $options) else { return failed() }
     var cmd = opened
     if !localGitOptions(&cmd, args) return failed()
     cmd.SetTimeout(30000) else { return failed() }
@@ -29,7 +29,8 @@ fn localGitOptions(&cmd process.Command, args [String]) bool {
         cmd.AddArgument(arg) else { return false }
     }
     for arg in args { cmd.AddArgument(arg) else { return false } }
-    for entry in ["PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+    if !processPath(&cmd) return false
+    for entry in ["GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
         "GIT_ALLOW_PROTOCOL=file", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0",
         "GIT_OPTIONAL_LOCKS=0"] {
         cmd.AddEnvironment(entry) else { return false }
@@ -49,8 +50,9 @@ fn sourceLine(args [String]) String {
 // worktree must not silently fall back to another repository above it.
 fn sourceRoot(root String) bool {
     const resolved = fs.Canonicalize(root) else { return false }
-    if resolved != root || !text.StartsWith(root, "/") return false
-    sourceLine(["-C", text.Copy(root), "rev-parse", "--show-toplevel"]) == root
+    if pathKey(resolved) != pathKey(root) || !localAbsolute(root) return false
+    const top = sourceLine(["-C", text.Copy(root), "rev-parse", "--show-toplevel"])
+    pathKey(top) == pathKey(root)
 }
 
 fn outsideWorktrees(repo String, dest String) bool {
@@ -61,7 +63,7 @@ fn outsideWorktrees(repo String, dest String) bool {
     for row in split.Lines(data.body) {
         if !text.StartsWith(row, "worktree ") continue
         const dir = text.Slice(row, 9, text.ByteLen(row)) else { return false }
-        if !text.StartsWith(dir, "/") || dest == dir || text.StartsWith(dest, dir + "/") {
+        if !localAbsolute(dir) || withinDirectory(dir, dest) {
             return false
         }
         if dir == repo { present = true }

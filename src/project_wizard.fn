@@ -19,9 +19,10 @@ fn checkoutDraft(root String) draft {
 
 fn workspacePath(root String, value String) bool {
     if root == "/" return false
-    if !path.IsAbsolute(value) || path.Normalize(value) != value || exists(value) return false
+    if !localAbsolute(value) || exists(value) return false
+    if portablePath(path.Normalize(value)) != portablePath(value) return false
     const parent = fs.Canonicalize(path.Parent(value)) else { return false }
-    if parent != path.Parent(value) || parent == root || text.StartsWith(parent, root + "/") {
+    if pathKey(parent) != pathKey(path.Parent(value)) || withinDirectory(root, parent) {
         return false
     }
     const kind = fs.Kind(parent) else { return false }

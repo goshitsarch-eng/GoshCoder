@@ -100,17 +100,23 @@ fn headerVariable(role String, adapter String, base String, project String) Stri
     "GOSHCODER_" + text.Upper(physicalRole(role)) + "_" + text.Upper(name) + "_HEADERS"
 }
 
+extern c fn windowsHeader(path String) i32 as gc_private_header
+
 fn privateHeaders(variable String) String {
     if variable == "" return ""
     const setting = env.Get(variable) else { return "" }
     const path = setting else { return "" }
     const root = process.WorkingDirectory() else { return "" }
     const actual = fs.Canonicalize(path) else { return "" }
-    if path != actual || text.StartsWith(actual, root + "/") return ""
+    if pathKey(path) != pathKey(actual) || withinDirectory(root, actual) return ""
     const source = read("policy/repository")
-    if source != "" && text.StartsWith(actual, source + "/") return ""
+    if source != "" && withinDirectory(source, actual) return ""
     const kind = fs.Kind(actual) else { return "" }
     match kind { File: {} _: { return "" } }
+    if hostPlatform() == 3 {
+        if !localAbsolute(path) || windowsHeader(actual) != 1 return ""
+        return "@" + path
+    }
     const mode = if hostPlatform() == 1 {
         execute("/usr/bin/stat", ["-f", "%Lp", text.Copy(path)], 3000)
     } else {
@@ -172,7 +178,7 @@ fn httpsCall(role String, parts [String], path String, seq u64, cfg requestLimit
     const variable = headerVariable(role, parts[0], parts[2], project)
     const headers = privateHeaders(variable)
     if headers == "" {
-        print("Set " + variable + " to an external private header file (mode 600).")
+        print("Set " + variable + " to a private header (mode 600 or owner-only ACL).")
         return failed()
     }
     const url = directUrl(parts[0], parts[2], parts[1], project)

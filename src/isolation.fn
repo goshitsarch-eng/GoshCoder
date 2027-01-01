@@ -11,12 +11,14 @@ fn sandboxName() String {
     match hostPlatform() {
         1: "macos-sandbox"
         2: "linux-bubblewrap"
+        3: "windows-wsl-bubblewrap"
         _: "unsupported"
     }
 }
 
 fn projectHost() bool {
-    hostPlatform() == 2 || hostPlatform() == 1 && exists("/usr/bin/sandbox-exec")
+    hostPlatform() == 3 || hostPlatform() == 2 ||
+        hostPlatform() == 1 && exists("/usr/bin/sandbox-exec")
 }
 
 // Debian's ELF loader and multiarch paths depend on the compiled binary,

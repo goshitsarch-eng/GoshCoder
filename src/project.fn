@@ -45,8 +45,9 @@ fn validManifest() bool {
     var seen = "\n"
     for line in files {
         const name = fileKey(line)
-        if !validName(name) || text.Contains(seen, "\n" + name + "\n") return false
-        seen += name + "\n"
+        const key = pathKey(name)
+        if !validName(name) || text.Contains(seen, "\n" + key + "\n") return false
+        seen += key + "\n"
     }
     true
 }
@@ -137,14 +138,17 @@ fn sandboxProject(root String, program String) outcome {
     const seconds = checkSeconds()
     if seconds == 0 || text.Trim(program) == "" return failed()
     if hostPlatform() == 1 return appleProject(root, program, seconds)
-    if hostPlatform() != 2 return failed()
+    if hostPlatform() != 2 && hostPlatform() != 3 return failed()
+    const mount = if hostPlatform() == 3 { wslSnapshot(root) } else { text.Copy(root) }
+    if mount == "" return failed()
+    if hostPlatform() == 3 return windowsProject(mount, program, seconds)
     captureOutput("/usr/bin/bwrap", [
             "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
             "--new-session", "--cap-drop", "ALL", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
             "--setenv", "HOME", "/tmp", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
             "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
             "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
-            "--bind", text.Copy(root), "/project", "--chdir", "/project", "--",
+            "--bind", text.Copy(mount), "/project", "--chdir", "/project", "--",
             "/usr/bin/timeout", "-k", "2", f"${seconds}",
             "/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", text.Copy(program)
         ], seconds * 1000 + 4000, true)
@@ -169,9 +173,10 @@ fn exactFiles(tree String, dir String) bool {
 fn snapshotTest(tree String, program String) outcome {
     const cwd = process.WorkingDirectory() else { return failed() }
     const apple = hostPlatform() == 1
-    if apple && !appleTree(tree) return failed()
+    if (apple || hostPlatform() == 3) && !appleTree(tree) return failed()
     const parent = if apple { "/private/tmp" } else { cwd + "/mission" }
-    const dir = fs.CreateTempDirectory(parent, "snapshot") else { return failed() }
+    const created = fs.CreateTempDirectory(parent, "snapshot") else { return failed() }
+    const dir = portablePath(created)
     const ready = checkedGit(["read-tree", text.Copy(tree)]) &&
         checkedGit(["--work-tree=" + dir, "checkout-index", "--all", "--prefix=" + dir + "/"])
     const result = if ready && exactFiles(tree, dir) { sandboxProject(dir, program) }
@@ -198,11 +203,15 @@ fn runGate(tree String, seq u64, gate String, origin u64) outcome {
 
 fn runCommandGate(tree String, seq u64, gate String, origin u64, program String) outcome {
     const start = time.Now().Unix()
-    const result = snapshotTest(tree, program)
+    const intrinsic = intrinsicCheck(text.Trim(program))
+    const result = if intrinsic { contentCheck(tree, text.Trim(program)) }
+    else { snapshotTest(tree, program) }
     const finish = time.Now().Unix()
-    const location = if hostPlatform() == 1 { "private-snapshot" } else { "/project" }
+    const sandbox = if intrinsic { "git-blob" } else { sandboxName() }
+    const location = if intrinsic { "tree" }
+    else if hostPlatform() == 1 { "private-snapshot" } else { "/project" }
     const header = f"tree=${tree} start=${start} end=${finish} exit=${result.code}" +
-        " cwd=" + location + " sandbox=" + sandboxName() + " gate=" + gate +
+        " cwd=" + location + " sandbox=" + sandbox + " gate=" + gate +
         " result=" + checkLabel(result.code) + " command=" + digest(program) +
         " comparison=" + gateDelta(gate, origin, result)
     const report = header + "\n" + result.body

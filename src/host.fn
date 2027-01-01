@@ -24,7 +24,9 @@ fn captureOutput(program String, args [String], deadline u64, combine bool) outc
         InheritEnvironment = false
         OutputLimit = 1048576
     }
-    const created = process.Open(program, $options) else { return failed() }
+    const binary = hostProgram(program)
+    if binary == "" return failed()
+    const created = process.Open(binary, $options) else { return failed() }
     var cmd = created
     if !gitOptions(&cmd, program) return failed()
     if combine {
@@ -33,7 +35,7 @@ fn captureOutput(program String, args [String], deadline u64, combine bool) outc
     for arg in args {
         cmd.AddArgument(arg) else { return failed() }
     }
-    cmd.AddEnvironment("PATH=/usr/bin:/bin") else { return failed() }
+    if !processPath(&cmd) return failed()
     cmd.AddEnvironment("GIT_CONFIG_NOSYSTEM=1") else { return failed() }
     cmd.AddEnvironment("GIT_CONFIG_GLOBAL=/dev/null") else { return failed() }
     const cwd = process.WorkingDirectory() else { return failed() }
@@ -70,10 +72,24 @@ fn digest(value String) String {
 extern c fn detachInput() i32 as gc_detach_input
 
 fn gitOptions(&cmd process.Command, program String) bool {
+    if hostPlatform() == 3 && program == "/usr/bin/bwrap" {
+        for arg in ["--distribution", "Debian", "--exec", "/usr/bin/bwrap"] {
+            cmd.AddArgument(arg) else { return false }
+        }
+    }
     if program == "/usr/bin/git" {
+        if hostPlatform() == 3 && !windowsGitOptions(&cmd) return false
         cmd.AddArgument("--no-replace-objects") else { return false }
         cmd.AddArgument("-c") else { return false }
         cmd.AddArgument("core.hooksPath=/dev/null") else { return false }
+    }
+    true
+}
+
+fn windowsGitOptions(&cmd process.Command) bool {
+    for flag in ["-c", "core.autocrlf=false", "-c", "core.protectNTFS=true",
+        "-c", "core.symlinks=false", "-c", "core.longpaths=true"] {
+        cmd.AddArgument(flag) else { return false }
     }
     true
 }

@@ -30,6 +30,7 @@ fn validRoutes() bool {
     if exists("policy/tokens") && !validTokens() return false
     for role in ["lead", "coder", "advisor", "specialist", "arbitrator"] {
         const parts = split.Fields(roleSettings(role))
+        if hostPlatform() == 3 && len(parts) > 0 && !transportKnown(parts[0]) return false
         if len(parts) > 0 && installedAdapter(parts[0]) {
             if len(parts) != 2 || !validSegment(parts[1]) return false
             if !exists(clientPolicy(parts[0])) return false

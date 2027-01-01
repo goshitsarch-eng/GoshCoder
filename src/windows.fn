@@ -1,0 +1,130 @@
+package gosh.coder
+import std.process
+import std.split
+import std.text
+
+// Win32 executables are resolved from system-owned locations. Never use
+// PATH, a project file, or the caller's current directory to find a tool.
+fn hostProgram(program String) String {
+    if hostPlatform() != 3 return text.Copy(program)
+    match program {
+        "/usr/bin/git": "C:/Program Files/Git/cmd/git.exe"
+        "/usr/bin/curl": "C:/Windows/System32/curl.exe"
+        "/usr/bin/bwrap": "C:/Windows/System32/wsl.exe"
+        _: if text.StartsWith(program, "/") { "" } else { text.Copy(program) }
+    }
+}
+
+fn processPath(&cmd process.Command) bool {
+    if hostPlatform() != 3 {
+        cmd.AddEnvironment("PATH=/usr/bin:/bin") else { return false }
+        return true
+    }
+    for entry in ["PATH=C:\\Windows\\System32;C:\\Windows;C:\\Program Files\\Git\\cmd",
+        "SystemRoot=C:\\Windows", "WINDIR=C:\\Windows", "COMSPEC=C:\\Windows\\System32\\cmd.exe"] {
+        cmd.AddEnvironment(entry) else { return false }
+    }
+    true
+}
+
+fn portablePath(input String) String {
+    if hostPlatform() != 3 return text.Copy(input)
+    const p = text.Replace(input, "\\", "/")
+    if text.StartsWith(p, "//?/") {
+        const normal = text.Slice(p, 4, text.ByteLen(p)) else { return "" }
+        return normal
+    }
+    p
+}
+
+fn localAbsolute(input String) bool {
+    if hostPlatform() != 3 return text.StartsWith(input, "/")
+    const p = portablePath(input)
+    const letter = text.ByteAt(text.Upper(p), 0) else { return false }
+    const sep = text.Slice(p, 1, 3) else { return false }
+    letter >= 65 && letter <= 90 && sep == ":/" && !text.StartsWith(input, "\\\\")
+}
+
+fn pathKey(input String) String {
+    if hostPlatform() != 3 return text.Copy(input)
+    text.Lower(portablePath(input))
+}
+
+fn withinDirectory(base String, value String) bool {
+    const dir = pathKey(base)
+    const path = pathKey(value)
+    dir == path || text.StartsWith(path, dir + "/")
+}
+
+extern c fn privateDirectory() i32 as gc_private_directory
+
+fn secureNewDirectory(dest String) bool {
+    if hostPlatform() != 3 return true
+    const old = process.WorkingDirectory() else { return false }
+    process.ChangeWorkingDirectory(dest) else { return false }
+    const ready = privateDirectory() == 1
+    process.ChangeWorkingDirectory(old) else { return false }
+    ready
+}
+
+// Reject ambiguous Windows device names even with a suffix. Git's NTFS
+// protection is also enabled for the complete snapshot during checkout.
+fn windowsDevice(segment String) bool {
+    const pieces = split.Split(segment, ".")
+    const name = text.Upper(pieces[0])
+    if name == "AUX" || name == "NUL" || name == "PRN" || name == "CON" return true
+    if text.ByteLen(name) != 4 return false
+    const digit = text.ByteAt(name, 3) else { return true }
+    (text.StartsWith(name, "COM") || text.StartsWith(name, "LPT")) && digit >= 48 && digit <= 57
+}
+
+fn requiresShell() bool {
+    for gate in ["verify", "final", "confirm"] {
+        const path = "policy/" + gate
+        if exists(path) && !intrinsicCheck(text.Trim(read(path))) return true
+    }
+    if !exists("policy/criteria") return false
+    for row in split.Lines(text.Trim(read("policy/criteria"))) {
+        const parts = split.Split(row, "\t")
+        if len(parts) != 3 || !intrinsicCheck(text.Trim(parts[2])) return true
+    }
+    false
+}
+
+fn windowsProjectProbe() bool {
+    if !requiresShell() return true
+    const test = captureOutput("/usr/bin/bwrap", ["--unshare-all", "--unshare-user",
+            "--disable-userns", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+            "--clearenv", "--ro-bind", "/usr", "/usr", "--symlink", "usr/lib", "/lib",
+            "--symlink", "usr/lib64", "/lib64", "--", "/usr/bin/true"], 30000, true)
+    if test.code == 0 return true
+    print("Windows project commands require WSL 2, Debian and bubblewrap. See INSTALL.md.")
+    false
+}
+
+fn wslSnapshot(dir String) String {
+    const path = portablePath(dir)
+    if !localAbsolute(path) return ""
+    const drive = text.Slice(path, 0, 1) else { return "" }
+    const tail = text.Slice(path, 2, text.ByteLen(path)) else { return "" }
+    "/mnt/" + text.Lower(drive) + tail
+}
+
+// Keep the host mount immutable. Run in Linux memory with no inherited
+// command, network, WSL socket or Windows executable search path.
+fn windowsProject(mount String, program String, seconds u64) outcome {
+    const copy = "cp -R --no-preserve=ownership,mode /input/. /project/ && " +
+        "exec /bin/bash --noprofile --norc -euo pipefail -c \"$1\""
+    return captureOutput("/usr/bin/bwrap", [
+            "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
+            "--new-session", "--cap-drop", "ALL", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+            "--setenv", "HOME", "/tmp", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+            "--ro-bind", text.Copy(mount), "/input", "--tmpfs", "/project",
+            "--chdir", "/project", "--",
+            "/usr/bin/timeout", "-k", "2", f"${seconds}",
+            "/bin/bash", "--noprofile", "--norc", "-c", text.Copy(copy),
+            "goshcoder", text.Copy(program)
+        ], seconds * 1000 + 12000, true)
+}

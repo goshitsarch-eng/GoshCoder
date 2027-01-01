@@ -18,7 +18,7 @@ fn checkoutRoster(repo String, targetRef String) String {
         }
         if !text.StartsWith(line, "worktree ") || count >= 8 return ""
         const path = text.Slice(line, 9, text.ByteLen(line)) else { return "" }
-        if !text.StartsWith(path, "/") || safe(path, 8192) != path return ""
+        if !localAbsolute(path) || safe(path, 8192) != path return ""
         if path == repo { seen = true }
         if count > 0 { paths += "\n" }
         paths += path

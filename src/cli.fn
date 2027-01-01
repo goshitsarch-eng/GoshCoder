@@ -115,7 +115,18 @@ fn query(args [String]) i32 {
 }
 
 fn doctor() i32 {
-    print("Confinement   " + sandboxName())
+    if hostPlatform() != 3 { print("Confinement   " + sandboxName()) }
+    if hostPlatform() == 3 {
+        print("Native Windows. Project shell checks use Debian on WSL 2.")
+        if !exists(hostProgram("/usr/bin/git")) {
+            print("Install Git for Windows in C:/Program Files/Git.")
+            return 1
+        }
+        if !exists(hostProgram("/usr/bin/curl")) { print("Windows curl missing") return 1 }
+        if !exists(hostProgram("/usr/bin/bwrap")) {
+            print("WSL unavailable. Only @text and @json-field checks can run.")
+        }
+    }
     const version = git(["--version"])
     if version == "" || hostPlatform() == 0 { print("Git or supported platform missing") return 1 }
     print("Git           " + safe(version, 120))
@@ -131,6 +142,7 @@ fn doctor() i32 {
             print("Invalid policy. Check paths, routes, role independence, limits and pins.")
             return 1
         }
+        if hostPlatform() == 3 && !windowsProjectProbe() return 1
         print("Policy        Valid configuration. No provider calls made.")
     }
     0

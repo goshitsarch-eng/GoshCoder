@@ -1,0 +1,71 @@
+package gosh.coder
+import std.json
+import std.split
+import std.text
+
+// Content checks read Git blobs directly. No project code, shell,
+// checkout filter or tool executes with the controller's privileges.
+fn intrinsicCheck(program String) bool {
+    text.StartsWith(program, "@text ") || text.StartsWith(program, "@json-field ")
+}
+
+fn validContract(program String) bool {
+    const op = text.Cut(program, " ") else { return false }
+    const spec = text.Cut(op.After, " ") else { return false }
+    if !validName(spec.Before) || !inScope(spec.Before, false) return false
+    if op.Before == "@text" {
+        const parsed = json.Parse(spec.After) else { return false }
+        return match parsed { Text(_): true _: false }
+    }
+    if op.Before != "@json-field" return false
+    const parts = text.Cut(spec.After, " ") else { return false }
+    if !validSegment(parts.Before) return false
+    const value = json.Parse(parts.After) else { return false }
+    match value { Object(_): false Array(_): false _: true }
+}
+
+fn validProjectCheck(raw String) bool {
+    const program = text.Trim(raw)
+    if !text.StartsWith(program, "@") return program != ""
+    validContract(program)
+}
+
+fn projectChecksValid() bool {
+    for name in ["verify", "final", "confirm"] {
+        const file = "policy/" + name
+        if exists(file) && !validProjectCheck(read(file)) return false
+    }
+    if !exists("policy/criteria") return true
+    for row in split.Lines(text.Trim(read("policy/criteria"))) {
+        const parts = split.Split(row, "\t")
+        if len(parts) != 3 || !validProjectCheck(parts[2]) return false
+    }
+    true
+}
+
+fn contentCheck(tree String, program String) outcome {
+    if !validContract(program) return failed()
+    const op = text.Cut(program, " ") else { return failed() }
+    const spec = text.Cut(op.After, " ") else { return failed() }
+    const name = text.Copy(spec.Before)
+    const missing = outcome { code = 1 body = "Missing or invalid text at " + name }
+    const input = original(tree, name) else { return missing }
+    if op.Before == "@text" {
+        const parsed = json.Parse(spec.After) else { return failed() }
+        const expected = match parsed { Text(value): value _: { return failed() } }
+        return contentVerdict(name, input == expected)
+    }
+    const parts = text.Cut(spec.After, " ") else { return failed() }
+    const parsed = json.Parse(parts.After) else { return failed() }
+    const value = json.Stringify($parsed) else { return failed() }
+    const data = json.Parse(input) else { return missing }
+    var fields = match data { Object(items): items _: { return missing } }
+    const field = fields.Take(parts.Before) else { return missing }
+    const actual = json.Stringify($field) else { return failed() }
+    contentVerdict(name + " key " + parts.Before, value == actual)
+}
+
+fn contentVerdict(label String, matches bool) outcome {
+    if matches return outcome { code = 0 body = "Content matches requirement for " + label }
+    outcome { code = 1 body = "Content differs from requirement for " + label }
+}

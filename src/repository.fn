@@ -54,7 +54,7 @@ fn originalGuide() bool {
 fn createMission(args [String]) i32 {
     if len(args) < 8 || len(args) > 135 || !projectHost() return 2
     const root = sourceLine(["rev-parse", "--show-toplevel"])
-    if root == "" || exists(args[1]) || !text.StartsWith(args[1], "/") return 2
+    if root == "" || exists(args[1]) || !localAbsolute(args[1]) return 2
     const objective = objectiveArg(args[3])
     if objective == "" || text.ByteLen(objective) > 65536 return 2
     const base = sourceRef(root, args[2])
@@ -166,7 +166,7 @@ fn publishBranch(spec publication, depth usize) bool {
         InheritEnvironment = false
         OutputLimit = 65536
     }
-    const created = process.Open("/usr/bin/git", $options) else { return false }
+    const created = process.Open(hostProgram("/usr/bin/git"), $options) else { return false }
     var cmd = created
     if !localGitOptions(&cmd, ["-C", text.Copy(repo), "update-ref", "-m",
             "GoshCoder local update", "--stdin"]) return false

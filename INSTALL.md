@@ -1,6 +1,6 @@
 # Install GoshCoder
 
-The current preview has been built and exercised on Debian 13 x86-64 as a non-root user. Linux project verification requires user namespaces, bubblewrap, a merged `/usr` installation and the selected project tools under `/usr`. A Linux ARM64 cross-build passed version and help checks under QEMU. Native ARM64 and macOS execution remain unverified. The experimental macOS project verifier requires explicit opt-in and supports read-only checks. Windows is unsupported.
+The current preview has been built and exercised on Debian 13 x86-64 as a non-root user. Linux project verification requires user namespaces, bubblewrap, a merged `/usr` installation and the selected project tools under `/usr`. A Linux ARM64 cross-build passed version and help checks under QEMU. Native ARM64 and macOS execution remain unverified. The experimental macOS project verifier requires explicit opt-in and supports read-only checks. A portable Windows x86-64 build is available for evaluation. See [Windows x86-64](#windows-x86-64).
 
 ## Build from source
 
@@ -14,6 +14,49 @@ make build
 ```
 
 Expect `foundationc 1.7.11` and `GoshCoder 0.1.0-dev`. A namespace error means your host cannot provide the required isolation. Use a supported host with user namespaces enabled.
+
+## Windows x86-64
+
+The portable ZIP contains a Windows executable, data, licenses and manuals. The executable has completed a Git mission under Wine with Win32 Git and curl. This is partial testing. Native console editing, Ctrl+Break, NTFS durability, credential ACLs and WSL isolation require native qualification. Use a non-sensitive evaluation repository. No installer, services or elevation are required to unpack it.
+
+Use a Windows 11 x64 installation on C with Git for Windows at `C:\Program Files\Git` and the system curl. Check the SHA-256 digest against the sidecar before extracting. From PowerShell in the extracted directory, run the following.
+
+```powershell
+$app = (Resolve-Path .\goshcoder.exe).Path
+& $app version
+& $app doctor
+```
+
+Use HTTP model routes on this platform. Installed client adapters and POSIX role scripts are unavailable. For a first mission start two local OpenAI-compatible engines. Replace the example names and ports with their real model IDs and ports. In a trusted checkout with a committed `settings.json`, choose a new path outside all worktrees. This example changes one numeric field.
+
+```powershell
+$work = "$env:LOCALAPPDATA\GoshCoder-example"
+& $app mission $work HEAD 'Set retries to 3 and preserve other settings' '@json-field settings.json retries 3' '@openai-local planner 18202' '@openai-local worker 18201' settings.json
+Set-Location $work
+& $app doctor
+& $app setup
+& $app step
+& $app plan
+```
+
+After inspecting the plan use `& $app authorize`, then `& $app run` and `& $app status --json`. Keep the workspace on a local NTFS drive in a directory private to your account. The program sets a protected inheritable user ACL on creation. External HTTP header files must be regular single-link files owned by the user with an ACL granting access only to that user. Do not store them within the checkout or workspace. Avoid synced directories and network shares.
+
+**Verification options.** Content checks work without WSL on exact Git blobs. Use `@text notice.txt "Try three times.\n"` for the complete UTF-8 file, including the final newline. Use `@json-field settings.json retries 3` for a top-level JSON scalar. Keys use the same simple identifier rules as path segments. Values are compared by JSON serialization, so a string differs from a number. Both require an authorized file. These checks can also be used on Linux, as well as in final, confirmation or individual criteria gates.
+
+Shell checks require Debian on WSL 2, the standard drive mounts under `/mnt`, user namespaces, bubblewrap and the selected tools inside Debian. Confirm the distribution and version with `wsl --list --verbose`. Inside Debian install `bubblewrap bash coreutils` and the project dependencies under `/usr`. Run `doctor` in the workspace to check the configured verifier. GoshCoder invokes `wsl.exe --distribution Debian --exec /usr/bin/bwrap` and copies the read-only checkout into a temporary Linux filesystem for each command. Setup refuses a missing backend. There is no host-shell fallback. Use a clean, trusted distribution. The operator controls it.
+
+### Build or qualify the Windows archive
+
+With Python 3, the pinned SDK (including runtime sources) and x86-64 MinGW-w64 on PATH run `python tools/windows_build.py --package`. On Linux use the POSIX thread variant of the cross-compiler and `make windows-package`. Override the compiler with `MINGW_CC`. The script stages a target-specific lock, checks the package, emits Windows C and links the SDK runtime statically. Artifacts go under `build/windows` and `build/packages`. No Python or compiler is needed for the installed controller.
+
+On a Windows test host, extract the package into a fresh folder and run the following from a source checkout, substituting the installed path. Git must be on the test runner's PATH.
+
+```powershell
+python tests/windows.py --app $app
+python tests/windows.py --app $app --wsl
+```
+
+The second test also requires Python 3 in WSL. The test server uses scripted local responses and no subscription. For a Linux compatibility check, prepare an isolated Wine prefix with the Windows Git and curl dependencies above. Run `python3 tests/windows.py --app build/windows/goshcoder.exe --wine /path/to/wine64 --drive /path/to/prefix/drive_c` in that prefix's environment. This checks CLI behavior only.
 
 ## Experimental macOS project checks
 

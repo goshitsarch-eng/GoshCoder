@@ -23,7 +23,7 @@ fn routeDigest(before String) String {
 fn optionalPolicy() String {
     const root = process.WorkingDirectory() else { return "" }
     if !validRoutes() || !validCaps() return ""
-    if projectMode() && !validManifest() return ""
+    if projectMode() && (!validManifest() || !projectChecksValid()) return ""
     const seed = routeDigest(digest(root + digest(read("policy/caps"))))
     const limited = correctionPolicy(seed)
     if limited == "" return ""
@@ -166,6 +166,7 @@ fn distinctRoles() bool {
         if paired() && decision == participant("specialist") return false
     }
     const check = text.Trim(read("policy/verify"))
+    if projectMode() && intrinsicCheck(check) return true
     if text.StartsWith(check, "@foundation-check ") return true
     if text.StartsWith(check, "@") && check != "@native" return false
     const verifier = participant("verify")
@@ -179,7 +180,7 @@ fn distinctRoles() bool {
 }
 
 fn setup() bool {
-    if hostPlatform() == 0 return false
+    if hostPlatform() == 0 || hostPlatform() == 3 && !projectMode() return false
     if hostPlatform() == 2 && !exists("/usr/bin/bwrap") return false
     if exists("mission") || git(["rev-parse", "--is-bare-repository"]) != "true" return false
     if !offlineTarget() || limit() < 3 return false

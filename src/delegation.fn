@@ -192,7 +192,11 @@ fn retryRole(phase String, retry String, result i32) bool {
     const seed = random.FromSystem() else { return false }
     var rng = seed
     const delay = s.unavailable * 2 + rng.Next() % 2 + 1
-    discard execute("/bin/sleep", [f"${delay}"], 6000)
+    if hostPlatform() == 3 {
+        for i in 0..delay { discard i discard waitPoll(500000) discard waitPoll(500000) }
+    } else {
+        discard execute("/bin/sleep", [f"${delay}"], 6000)
+    }
     recordNext(phase, retry, s.object, f"retry-provider-${result}")
 }
 
