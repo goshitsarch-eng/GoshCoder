@@ -103,3 +103,46 @@ fn usageText(s state) String {
     }
     body + f"Known tokens ${known}   Missing reports ${missing}   Cost unknown" + financeReport(s)
 }
+
+// Keep the raw provider response out of financial records. A reported total
+// remains useful when the service omits the breakdown needed for pricing.
+struct tokenPair {
+    input u64
+    output u64
+}
+
+fn tokenBreakdown(wire String, raw String) Option<tokenPair> {
+    if wire == "@ollama" {
+        const root = json.Parse(raw) else { return .None }
+        const other = json.Parse(raw) else { return .None }
+        const a = countValue(property($root, "prompt_eval_count")) else { return .None }
+        const b = countValue(property($other, "eval_count")) else { return .None }
+        return .Some(tokenPair { input = a output = b })
+    }
+    const keys = match wire {
+        "@google-local" | "@vertex-local": ["usageMetadata", "promptTokenCount",
+            "candidatesTokenCount"]
+        "@bedrock-local": ["usage", "inputTokens", "outputTokens"]
+        "@openai-local" | "@mistral-local": ["usage", "prompt_tokens", "completion_tokens"]
+        _: ["usage", "input_tokens", "output_tokens"]
+    }
+    const a = wireCount(raw, keys[0], keys[1]) else { return .None }
+    const b = wireCount(raw, keys[0], keys[2]) else { return .None }
+    .Some(tokenPair { input = a output = b })
+}
+
+fn meterHttp(wire String, raw String, seq u64) bool {
+    const total = reportedTokens(wire, raw)
+    const path = f"mission/tokens-${seq}"
+    const pair = tokenBreakdown(wire, raw) else { return write(path, total) }
+    const counted = f"${pair.input + pair.output}"
+    // A larger total can include unclassified usage such as reasoning.
+    // Retain the larger value and omit an inconsistent cost estimate.
+    if total != "unknown" && total != counted {
+        const declared = parse.U64(total) else { return write(path, "unknown") }
+        if declared > pair.input + pair.output return write(path, total)
+        return write(path, counted)
+    }
+    if !write(f"mission/breakdown-${seq}", f"${pair.input} ${pair.output}") return false
+    write(path, counted)
+}

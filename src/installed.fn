@@ -13,12 +13,15 @@ fn installedProgram() String {
     if len(config) != 2 || text.ByteLen(config[1]) != 64 return ""
     const actual = fs.Canonicalize(config[0]) else { return "" }
     if actual != config[0] return ""
+    const executable = fs.IsExecutable(actual) else { return "" }
+    if !executable return ""
     const result = execute("/usr/bin/shasum", ["-a", "256", text.Copy(actual)], 15000)
     if result.code != 0 || !text.StartsWith(result.body, config[1] + " ") return ""
     actual
 }
 
-fn agentResult(raw String) String {
+fn agentResult(raw String, seq u64) String {
+    var completion = ""
     var message = ""
     var done = false
     for line in split.Lines(raw) {
@@ -28,7 +31,7 @@ fn agentResult(raw String) String {
         if done return ""
         match kind {
             "thread.started" | "turn.started": { continue }
-            "turn.completed": { done = true }
+            "turn.completed": { done = true completion = text.Copy(line) }
             "item.completed": {
                 const next = json.Parse(line) else { return "" }
                 const item = property($next, "item")
@@ -41,11 +44,11 @@ fn agentResult(raw String) String {
             _: { return "" }
         }
     }
-    if !done return ""
+    if !done || !meterHttp("@codex", completion, seq) return ""
     message
 }
 
-fn runCodex(client String, model String, dir String, path String) outcome {
+fn runCodex(client String, model String, dir String, path String, seq u64) outcome {
     const home = env.Home() else { return failed() }
     const root = home else { return failed() }
     const options = process.Options {
@@ -69,12 +72,12 @@ fn runCodex(client String, model String, dir String, path String) outcome {
     const out = dir + "/events"
     const code = cmd.RunRedirected(path, out, "/dev/null", false) else { return failed() }
     if code != 0 return failed()
-    const answer = agentResult(read(out))
+    const answer = agentResult(read(out), seq)
     if answer == "" return failed()
     outcome { code = 0 body = text.Copy(answer) }
 }
 
-fn installedCall(role String, input String, config String) outcome {
+fn installedCall(role String, input String, config String, seq u64) outcome {
     const parts = split.Fields(config)
     if len(parts) != 2 || !validSegment(parts[1]) || instruction(role) == "" return failed()
     const binary = installedProgram()
@@ -82,7 +85,7 @@ fn installedCall(role String, input String, config String) outcome {
     const dir = fs.CreateTempDirectory("/tmp", "goshcoder") else { return failed() }
     const path = dir + "/prompt"
     const request = instruction(role) + "\nDo not use tools.\n" + input
-    const result = if write(path, request) { runCodex(binary, parts[1], dir, path) }
+    const result = if write(path, request) { runCodex(binary, parts[1], dir, path, seq) }
     else { failed() }
     fs.RemoveTree(dir, 1024, 16) else { return failed() }
     if result.code != 0 { print("Codex failed. Check version and codex login status.") }

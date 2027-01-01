@@ -30,6 +30,10 @@ fn validRoutes() bool {
     if exists("policy/tokens") && !validTokens() return false
     for role in ["lead", "coder", "advisor", "specialist", "arbitrator"] {
         const parts = split.Fields(roleSettings(role))
+        if len(parts) > 0 && parts[0] == "@codex" {
+            if len(parts) != 2 || !validSegment(parts[1]) || !exists("policy/codex") return false
+            continue
+        }
         if len(parts) > 0 && origin(parts[0]) != "" {
             if !paidRoute(role, parts) return false
             continue
