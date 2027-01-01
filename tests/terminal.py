@@ -368,7 +368,7 @@ class Terminal(unittest.TestCase):
         self.see(b'Draft updated', b'6\r'+os.fsencode(self.destination)+b'\r')
         self.see(b'Draft updated', b'7\rgrep -qx 42 solution.txt\r')
 
-    def save_routes(self, prepare=True):
+    def save_routes(self, prepare=True, gemini_runtime=None):
         if prepare:
             self.prepare_routes()
         self.see(b'Ctrl+S', b'9\r')
@@ -376,6 +376,15 @@ class Terminal(unittest.TestCase):
         self.assertEqual(self.proc.wait(timeout=3), 0)
         self.assertFalse((self.destination/'mission').exists())
         self.root = self.destination
+        if gemini_runtime is not None:
+            # A staged wizard policy may require a separate Node pin. This
+            # setup test must never launch a client or rely on host Node.
+            if not Path('/usr/bin/node').exists():
+                result = sp.run([APP, 'setup'], cwd=self.root, capture_output=True, timeout=8)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b'policy/gemini-node', result.stdout)
+                self.assertFalse((self.root/'mission'/'events'/'1').exists())
+            (self.policy/'gemini-node').write_bytes(gemini_runtime)
         self.cli('setup')
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
@@ -493,7 +502,7 @@ class Terminal(unittest.TestCase):
         self.see(b'Draft updated', b' '+os.fsencode(home)+b'\r')
         self.see(b'Invalid value', b'8\rijjj\rjudge '+copilot+b' 80\r')
         self.see(b'Draft updated', b'\x15judge '+copilot+b' 18155\r')
-        self.save_routes()
+        self.save_routes(gemini_runtime=self.client_pin('client/node'))
         self.assertFalse((self.root.parent/'launched').exists())
         for name, pin in [('claude', claude), ('codex', codex), ('gemini', gemini),
                           ('copilot', copilot)]:
