@@ -322,6 +322,25 @@ class Headless(unittest.TestCase):
         self.assertEqual((state['phase'], state['requests']), ('blocked', 2))
         self.unchanged()
 
+    def denied_assignment(self, role, requests, **settings):
+        route = self.install('devin', 'denied')
+        (self.policy / 'finance').unlink()
+        self.start(coder='echo 42', **{role:route}, **settings)
+        self.assertIn('Check vendor sign-in', self.call('run', False))
+        state = json.loads(self.call('status --json'))
+        self.assertEqual((state['phase'],state['requests']), ('blocked',requests))
+        self.assertIn('client-sign-in-required', self.call('history'))
+        self.unchanged()
+
+    def test_sign_in_denied_simple_review(self):
+        self.denied_assignment('advisor', 3)
+
+    def test_sign_in_denied_simple_arbitration(self):
+        self.denied_assignment('arbitrator', 4, advisor='echo REVISE')
+
+    def test_sign_in_denied_paired_assignment(self):
+        self.denied_assignment('specialist', 3, **{'second-file':'other.txt'})
+
     def test_opencode_exact_model_cap(self):
         self.install('opencode')
         self.start(caps='model.local/worker 0')

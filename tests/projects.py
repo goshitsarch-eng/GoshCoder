@@ -82,6 +82,16 @@ fi"""
             self.cli(step)
         self.assertIn('Use whole cents', (self.journal / 'input-2').read_text())
 
+    def test_manifest_distinguishes_absent_empty_and_exact_text(self):
+        (self.repo / 'empty.txt').write_bytes(b'')
+        (self.repo / 'exact.txt').write_bytes(b'  no final newline  ')
+        self.git('add', 'empty.txt', 'exact.txt')
+        self.commit('cover raw text and empty contents')
+        self.init(paths=['exact.txt','empty.txt','missing.txt'])
+        self.cli('setup')
+        self.assertEqual(json.loads((self.journal / 'original').read_text()),
+                         {'exact.txt':'  no final newline  ', 'empty.txt':'', 'missing.txt':None})
+
     def snapshot(self):
         return json.loads(self.cli('status', '--json'))
 

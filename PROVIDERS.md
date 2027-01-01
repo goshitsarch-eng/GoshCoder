@@ -641,7 +641,7 @@ Grok must also return matching structured and text results. Antigravity's
 schema mode can initiate extra turns and is disabled here.
 
 An explicit sign-in denial on a failed command, such as “login required”,
-blocks the project turn. The reservation remains spent. Check the selected
+blocks repeated assignments, including paired workers and review. The reservation remains spent. Check the selected
 profile using the vendor's own commands before attempting another mission.
 An unclassified transport error can still trigger a bounded retry.
 

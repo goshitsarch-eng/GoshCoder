@@ -103,7 +103,7 @@ fn review(s state) bool {
     const result = dispatch("advisor", context + extra, s.seq + 1)
     if evidence(source) != s.object || source != read("mission/source") return false
     if !retainedReports(s) return false
-    if projectMode() && result.code != 0 {
+    if result.code == clientDenied || projectMode() && result.code != 0 {
         return retryRole("reviewing", "review-pending", result.code)
     }
     if !write("mission/review", result.body) return false

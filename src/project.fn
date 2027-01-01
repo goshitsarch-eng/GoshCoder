@@ -69,15 +69,13 @@ fn manifest(tree String) Option<String> {
     var body = "{"
     for line in split.Lines(fileList()) {
         const path = fileKey(line)
-        const entry = execute("/usr/bin/git", ["ls-tree", text.Copy(tree), "--",
-                text.Copy(path)], 5000)
-        if entry.code != 0 return .None
+        const entry = scopedEntry(tree, path) else { return .None }
         if body != "{" { body += "," }
         body += quote(path) + ":"
-        if entry.body == "" {
+        if entry == "" {
             body += "null"
         } else {
-            const value = original(tree, path) else { return .None }
+            const value = originalFromEntry(tree, path, entry) else { return .None }
             body += quote(value)
         }
         if text.ByteLen(body) > 262144 return .None
@@ -170,13 +168,11 @@ fn sandboxProject(root String, program String) outcome {
 fn exactFiles(tree String, dir String) bool {
     for row in split.Lines(fileList()) {
         const path = fileKey(row)
-        const entry = execute("/usr/bin/git", ["ls-tree", text.Copy(tree), "--",
-                text.Copy(path)], 5000)
-        if entry.code != 0 return false
-        if entry.body == "" continue
-        if !text.StartsWith(entry.body, "100644 blob ") return false
+        const entry = scopedEntry(tree, path) else { return false }
+        if entry == "" continue
+        if !text.StartsWith(entry, "100644 blob ") return false
         const hash = git(["hash-object", "--no-filters", dir + "/" + path])
-        if hash == "" || !text.Contains(entry.body, "blob " + hash) return false
+        if hash == "" || !text.Contains(entry, "blob " + hash) return false
     }
     true
 }

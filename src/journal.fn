@@ -68,7 +68,8 @@ fn allowed(before String, after String) bool {
             before == "milestone" || before == "disputed" || before == "review-pending"
     }
     if after == "blocked" {
-        return before == "planning" || before == "coding" || before == "reviewing" ||
+        return before == "planning" || before == "coding" || before == "assisting" ||
+            before == "reviewing" ||
             before == "testing" || before == "confirming" || deciding(before)
     }
     match before {

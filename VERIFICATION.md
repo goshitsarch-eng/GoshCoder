@@ -41,6 +41,13 @@ Use this mode when the operator knows the objective conflicts with a repository 
 
 The first implementation turn must return one `OBJECT` line. An early edit is discarded and a second malformed response blocks the mission. The Lead or configured Arbitrator sees the objective, task list, baseline and actual objection without the planner's free-form reasoning. The five [decision fields](CONFIGURATION.md#review-a-decision) are mandatory. An `investigate` outcome requests further evidence. Resubmitting the same objection against unchanged work stops the loop. An unavailable decision consumes a reservation and has bounded retries. The implementation prompt includes the recorded decision across subsequent repairs. The fresh reviewer evaluates actual source, diff and checks.
 
+The Coder receives the baseline check output with the first ruling. If a
+check rejects an edit, the next attempt receives the failed edit, the check
+output and the ruling's acceptance criteria. This keeps a failed suggestion
+from being repeated as an instruction. The journal retains the full ruling.
+A later decision can give new advice. Each edit still needs verification
+and a fresh review.
+
 Use `history`, `transcript EVENT` and `report --jsonl` to inspect the sequence. The controller validates the envelope, scope and evidence. Only verification and review can assess a model's technical judgment. Keep acceptance checks outside the writable scope whenever possible.
 
 For the additional Windows shell test and Linux compatibility test see [Windows x86-64](INSTALL.md#windows-x86-64). The Windows CMake path requires the pinned SDK, Python 3.10 or newer, MinGW-w64 and Git. It builds the archive under the worker build directory, checks its SHA-256 sidecar and exact inventory against the checkout, then runs the local Windows mission from a newly extracted copy. The executable must match the build. On Linux with Wine configured as in INSTALL.md, `make windows-test WINDOWS_TEST_ARGS="--wine /path/to/wine64 --drive /path/to/drive_c"` runs the same package check. Use `tests/windows.py --wsl` separately on a host provisioned with Debian on WSL 2.

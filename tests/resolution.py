@@ -45,6 +45,8 @@ else echo '{OBJECT}'; fi'''
         self.assertIn('AssertionError', (self.journal/'input-7').read_text())
         self.assertIn(OBJECT, (self.journal/'input-7').read_text())
         self.assertIn(ANSWER['action'], (self.journal/'input-9').read_text())
+        self.assertIn('AssertionError', (self.journal/'input-9').read_text())
+        self.assertIn((self.journal/'baseline').read_text(), (self.journal/'input-9').read_text())
         self.assertIn('Test the suggested action against the failing input',
                       (self.journal/'input-9').read_text())
         self.assertNotIn('suggested action', (self.journal/'input-13').read_text())
@@ -64,6 +66,30 @@ else echo '{OBJECT}'; fi'''
         self.cli('authorize',cwd=fresh)
         self.cli('step',cwd=fresh)
         self.assertEqual(json.loads(self.cli('status','--json',cwd=fresh))['phase'],'disputed')
+
+    def test_failed_suggestion_does_not_become_a_retry_instruction(self):
+        suggestion = {**ANSWER, 'action': 'Multiply the operands'}
+        wrong = projects.emit(dict(find='a-b', replace='a*b'))
+        right = projects.emit(dict(find='a-b', replace='a+b'))
+        coder = f"""if grep -q 'Latest failure' "$1"; then {right}
+elif grep -q 'SECOND OPINION' "$1"; then {wrong}
+else echo '{OBJECT}'; fi"""
+        lead = f"""if grep -q 'Actual Git diff' "$1"; then echo APPROVE
+elif grep -q 'OBJECTION OR FAILURE' "$1"; then {projects.emit(suggestion)}
+else echo TASK Fix; fi"""
+        self.init(coder=coder, lead=lead, paths=['src/total.py'], check='python3 -B check.py')
+        (self.policy/'splice').touch()
+        (self.policy/'resolve-first').touch()
+        self.start()
+        self.cli('run')
+        self.assertEqual(self.snapshot()['phase'], 'merged')
+        self.assertIn(suggestion['action'], (self.journal/'input-9').read_text())
+        retry = (self.journal/'input-13').read_text()
+        self.assertIn(suggestion['acceptance'], retry)
+        self.assertIn('AssertionError', retry)
+        self.assertIn('a*b', retry)
+        self.assertNotIn(suggestion['action'], retry)
+        self.assertIn(suggestion['action'], (self.journal/'decision-7').read_text())
 
     def test_early_proposal_cannot_satisfy_objection(self):
         self.prepare(coder=projects.emit(self.files))

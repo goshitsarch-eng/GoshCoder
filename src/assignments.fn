@@ -1,6 +1,6 @@
 package gosh.coder
-import foundation.worker
 import std.text
+import std.io
 
 fn paired() bool { exists("policy/second-file") }
 fn secondary() String { text.Trim(read("policy/second-file")) }
@@ -17,8 +17,24 @@ fn bundle(first String, second String) String {
         quote(second) + "}"
 }
 
+// An empty successful lookup means a missing path. Process failure is
+// never absence. Keep Windows Git startup within the normal Git deadline.
+fn scopedEntry(base String, name String) Option<String> {
+    const result = execute("/usr/bin/git", ["ls-tree", text.Copy(base), "--",
+            text.Copy(name)], 15000)
+    if result.code != 0 {
+        discard io.WriteStderrText(f"Git tree lookup failed (exit ${result.code}).\n")
+        return .None
+    }
+    .Some(text.Copy(result.body))
+}
+
 fn original(base String, name String) Option<String> {
-    const entry = git(["ls-tree", text.Copy(base), "--", text.Copy(name)])
+    const entry = scopedEntry(base, name) else { return .None }
+    originalFromEntry(base, name, entry)
+}
+
+fn originalFromEntry(base String, name String, entry String) Option<String> {
     if !text.StartsWith(entry, "100644 blob ") return .None
     const input = execute("/usr/bin/git", ["show", base + ":" + name], 15000)
     if input.code != 0 return .None
@@ -33,11 +49,12 @@ fn originals(base String) Option<String> {
     .Some(bundle(first, second))
 }
 
-task implement($role String, $context String, seq u64) void {
+task implement($role String, $context String, seq u64) i32 {
     const response = dispatch(role, context, seq)
     if response.code == 0 && response.body != "" {
         discard write(f"mission/success-${seq}", digest(response.body))
     }
+    response.code
 }
 
 fn completed(seq u64) String {
@@ -49,13 +66,17 @@ fn completed(seq u64) String {
 fn collaborate(s state, context String) bool {
     const pending = replay(false) else { return false }
     if pending.phase != "coding" || !reserve(pending, "assisting") return false
-    const pool = worker.NewPool(2)
-    pool.Start(spawn implement("coder", context + "\nYOUR FILE\n" + scope(), s.seq + 1))
-    pool.Start(spawn implement("specialist", context + "\nYOUR FILE\n" + secondary(), s.seq + 2))
-    pool.Shutdown()
+    // Both turns are already reserved. Join both even when one was denied.
+    const primary = spawn implement("coder", context + "\nYOUR FILE\n" + scope(), s.seq + 1)
+    const other = spawn implement("specialist", context + "\nYOUR FILE\n" + secondary(), s.seq + 2)
+    const a = $primary.wait()
+    const b = $other.wait()
+    if a == clientDenied || b == clientDenied {
+        return recordNext("assisting", "blocked", "-", "client-sign-in-required")
+    }
     const first = completed(s.seq + 1)
     const second = completed(s.seq + 2)
-    if first == "" || second == "" {
+    if a != 0 || b != 0 || first == "" || second == "" {
         return recordNext("assisting", "revision", "-", "worker-failed")
     }
     const source = bundle(first, second)

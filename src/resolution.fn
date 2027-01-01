@@ -105,9 +105,29 @@ fn decisionCheck() String {
 }
 
 fn resolvedAssignment(s state, refs String, files String, job String) String {
-    const decision = opinion(s)
-    if decision == "" return ""
-    const repair = if s.retryReason == "opinion-recorded" { "" } else {
+    const ruling = opinion(s)
+    if ruling == "" return ""
+    // After an actual failed check, preserve the acceptance criteria without
+    // presenting the same implementation advice as a fresh instruction.
+    const decision = if text.StartsWith(s.retryReason, "verification-exit-") {
+        const raw = read(f"mission/output-${s.opinionAt}")
+        if !text.EndsWith(ruling, "\nSECOND OPINION\n" + raw) return ""
+        const fields = json.Parse(raw) else { return "" }
+        const criteria = stringField($fields, "acceptance")
+        if criteria == "" return ""
+        "SECOND OPINION resolved the requirement: " + criteria +
+            "\nThe proposed implementation failed. Derive a different solution from the checks."
+    } else { text.Copy(ruling) }
+    // A ruling is advice. Give the implementer the evidence used to reach
+    // it, including the rejected proposal on a second arbitration.
+    const repair = if s.retryReason == "opinion-recorded" {
+        if s.testedAt > 0 {
+            "\nPrevious proposal\n" + read("mission/source") +
+                "\nPrevious verification\n" + reviewEvidence(s)
+        } else {
+            "\nBaseline verification\n" + gateContext(read("mission/baseline"), s.baselineAt, 0)
+        }
+    } else {
         "\nLatest attempt\n" + read("mission/source") +
             "\nNew findings\n" + read("mission/feedback")
     }
@@ -147,6 +167,7 @@ fn decisionSchema() String {
 }
 
 fn retryDecision(s state, code i32) bool {
+    if code == clientDenied return retryRole(s.phase, "disputed", code)
     if !structuredDecision() {
         return recordNext(s.phase, "revision", "-", "arbitrator-unavailable")
     }
