@@ -132,12 +132,11 @@ fn exportBranch() i32 {
 // A no-deref create can replace a dangling symref. Check for it after prepare,
 // while Git holds both ref locks. A missing branch may also be an unborn HEAD.
 fn exportDestination(repo String, branch String, creating bool) bool {
-    const symbolic = execute("/usr/bin/git", ["-C", text.Copy(repo), "symbolic-ref",
-            "--quiet", "--no-recurse", text.Copy(branch)], 3000)
+    const symbolic = localRepository(["-C", text.Copy(repo), "symbolic-ref",
+            "--quiet", "--no-recurse", text.Copy(branch)])
     if symbolic.code != 1 return false
     if !creating return true
-    const trees = execute("/usr/bin/git", ["-C", text.Copy(repo), "worktree",
-            "list", "--porcelain"], 3000)
+    const trees = localRepository(["-C", text.Copy(repo), "worktree", "list", "--porcelain"])
     if trees.code != 0 || trees.body == "" return false
     for line in split.Lines(trees.body) {
         if line == "branch " + branch return false
@@ -169,13 +168,8 @@ fn publishBranch(spec publication, depth usize) bool {
     }
     const created = process.Open("/usr/bin/git", $options) else { return false }
     var cmd = created
-    if !gitOptions(&cmd, "/usr/bin/git") return false
-    for arg in ["-C", text.Copy(repo), "update-ref", "-m", "GoshCoder local update", "--stdin"] {
-        cmd.AddArgument(arg) else { return false }
-    }
-    for env in ["PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null"] {
-        cmd.AddEnvironment(env) else { return false }
-    }
+    if !localGitOptions(&cmd, ["-C", text.Copy(repo), "update-ref", "-m",
+            "GoshCoder local update", "--stdin"]) return false
     const launch = spawn process.Start($cmd)
     const child = $launch.wait() else { return false }
     const process.Child { Stdin Stdout Stderr Controller Waiter } = child

@@ -15,21 +15,26 @@ fn localRepository(args [String]) outcome {
     }
     const opened = process.Open("/usr/bin/git", $options) else { return failed() }
     var cmd = opened
-    if !gitOptions(&cmd, "/usr/bin/git") return failed()
-    for arg in ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false",
-        "-c", "submodule.recurse=false", "-c", "maintenance.auto=false"] {
-        cmd.AddArgument(arg) else { return failed() }
-    }
-    for arg in args { cmd.AddArgument(arg) else { return failed() } }
-    for entry in ["PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
-        "GIT_ALLOW_PROTOCOL=file", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0",
-        "GIT_OPTIONAL_LOCKS=0"] {
-        cmd.AddEnvironment(entry) else { return failed() }
-    }
+    if !localGitOptions(&cmd, args) return failed()
     cmd.SetTimeout(30000) else { return failed() }
     const result = cmd.Capture() else { return failed() }
     const body = result.StdoutText() else { return failed() }
     outcome { code = result.ExitCode body = text.Copy(body) }
+}
+
+fn localGitOptions(&cmd process.Command, args [String]) bool {
+    if !gitOptions(&cmd, "/usr/bin/git") return false
+    for arg in ["-c", "core.fsmonitor=false", "-c", "core.quotePath=false",
+        "-c", "submodule.recurse=false", "-c", "maintenance.auto=false"] {
+        cmd.AddArgument(arg) else { return false }
+    }
+    for arg in args { cmd.AddArgument(arg) else { return false } }
+    for entry in ["PATH=/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_ALLOW_PROTOCOL=file", "GIT_NO_LAZY_FETCH=1", "GIT_TERMINAL_PROMPT=0",
+        "GIT_OPTIONAL_LOCKS=0"] {
+        cmd.AddEnvironment(entry) else { return false }
+    }
+    true
 }
 
 fn sourceLine(args [String]) String {
