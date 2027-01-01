@@ -1,0 +1,125 @@
+package gosh.coder
+import std.process
+import std.split
+import std.text
+
+fn headlessHelp(adapter String, path String, version bool) String {
+    const options = process.Options {
+        WorkingDirectory = .None
+        InheritEnvironment = false
+        OutputLimit = 65536
+    }
+    const created = process.Open("/usr/bin/bwrap", $options) else { return "" }
+    var cmd = created
+    if !clientBox(&cmd, adapter, path) ||
+        !clientArguments(&cmd, ["--remount-ro", "/", "--", insideClient(adapter, path)]) return ""
+    if !version {
+        const subcommand = match adapter {
+            "@opencode": "run"
+            "@muse": "exec"
+            "@kiro-cli": "chat"
+            _: ""
+        }
+        if subcommand != "" { cmd.AddArgument(subcommand) else { return "" } }
+    }
+    const flag = if version { "--version" } else { "--help" }
+    cmd.AddArgument(flag) else { return "" }
+    if !version { cmd.MergeStderr() else { return "" } }
+    cmd.SetTimeout(20000) else { return "" }
+    const result = cmd.Capture() else { return "" }
+    if result.ExitCode != 0 return ""
+    const output = result.StdoutText() else { return "" }
+    text.Trim(output)
+}
+
+fn clientVersion(adapter String, raw String) String {
+    const parts = split.Fields(raw)
+    if adapter == "@muse" {
+        if len(parts) < 3 || parts[0] != "Muse" || parts[1] != "Code" return ""
+        return versionNumber(parts[2])
+    }
+    if adapter == "@agy" || adapter == "@opencode" || adapter == "@kimi" {
+        return versionNumber(raw)
+    }
+    if len(parts) < 2 || "@" + parts[0] != adapter return ""
+    versionNumber(parts[1])
+}
+
+fn requiredClientFlags(adapter String, legacy bool) String {
+    match adapter {
+        "@opencode": "--format --title --model --pure"
+        "@agy": "--sandbox --no-server --disable-slash-commands --model --settings --print " +
+            "--print-timeout --input-format --output-format"
+        "@kimi": "--model --prompt --stdin --output-format --agent-file"
+        "@muse": "--json --prompt-file --permission-profile --preset --model --max-model-steps " +
+            "--disable-shell --disable-write --disable-web-tools --disable-reminders " +
+            "--disable-request-user-input --no-foreign-personal-context --no-session-log"
+        "@kiro-cli": "--v3 --no-interactive --trust-tools --agent --model --output-format"
+        "@devin": "--model --permission-mode --respect-workspace-trust --process-model " +
+            "--config --verbosity --print"
+        "@grok": "--model --max-turns --output-format --no-subagents --no-memory " +
+            "--disable-web-search --tools --disallowed-tools " +
+            "--permission-mode --verbatim --prompt-file"
+        "@vibe": if legacy {
+            "--prompt --output --legacy-harness --max-turns --agent " +
+                "--disabled-tools --output-dir --time-limit"
+        } else {
+            "--prompt --output --model --max-turns --approval-policy " +
+                "--disabled-tools --time-limit --output-dir"
+        }
+        _: ""
+    }
+}
+
+fn inspectHeadless(&info clientInfo, adapter String) void {
+    info.version = clientVersion(adapter, headlessHelp(adapter, info.path, true))
+    if info.version == "" || installedProgram(info.source) != info.path return
+    const raw = headlessHelp(adapter, info.path, false)
+    if raw == "" return
+    info.compatibility = "unsupported-version"
+    const legacy = adapter == "@vibe" && text.StartsWith(info.version, "2.")
+    const tokens = split.Fields(text.Replace(text.Replace(raw, ",", " "), "[", " "))
+    const required = requiredClientFlags(adapter, legacy)
+    if required == "" return
+    for flag in split.Fields(required) {
+        if !advertised(tokens, flag) return
+    }
+    info.compatibility = "flags-advertised"
+    headlessCapabilities(&info, adapter, tokens)
+    info.cancellation = "controller-abort"
+    info.continuation = "fresh-session"
+    info.readOnly = "filesystem-overlay"
+    info.usage = match adapter {
+        "@opencode" | "@muse" | "@agy": "required"
+        "@vibe": "optional-export"
+        _: "unknown"
+    }
+}
+
+// Distinguish what the CLI advertises from what the controller enables.
+fn headlessCapabilities(&info clientInfo, adapter String, tokens [String]) void {
+    info.structured = "disabled"
+    info.schemaFlag = "not-observed"
+    info.resumeFlag = "not-observed"
+    for flag in ["--resume-id", "--resume", "--session", "--continue"] {
+        if advertised(tokens, flag) { info.resumeFlag = text.Copy(flag) break }
+    }
+    for flag in ["--json-schema", "--output-schema"] {
+        if advertised(tokens, flag) { info.schemaFlag = text.Copy(flag) break }
+    }
+    if adapter == "@grok" && advertised(tokens, "--json-schema") ||
+        adapter == "@muse" && advertised(tokens, "--output-schema") {
+        info.structured = "advertised"
+    }
+    info.format = match adapter {
+        "@kiro-cli" | "@devin": "text"
+        "@grok": "json"
+        "@vibe": "jsonl+export"
+        _: "jsonl"
+    }
+    info.input = match adapter {
+        "@agy": "stdin-jsonl"
+        "@muse" | "@grok": "prompt-file"
+        _: "stdin"
+    }
+}

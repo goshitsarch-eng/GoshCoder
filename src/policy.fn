@@ -87,7 +87,10 @@ fn providerPolicy(before String) String {
     }
     if exists("policy/structured") { data = digest(data + "structured") }
     for name in ["gemini", "gemini-home", "gemini-node", "copilot", "copilot-home",
-        "copilot-local"] {
+        "copilot-local", "muse", "muse-home", "agy", "agy-home", "agy-local", "opencode",
+        "opencode-home", "kimi", "kimi-home", "vibe", "vibe-home", "kiro-cli", "kiro-cli-home",
+        "devin", "devin-home", "grok", "grok-home", "grok-local", "kimi-local", "vibe-local",
+        "opencode-local"] {
         if exists("policy/" + name) { data = digest(data + name + digest(read("policy/" + name))) }
     }
     if exists("policy/claude") { data = digest(data + "claude" + digest(read("policy/claude"))) }

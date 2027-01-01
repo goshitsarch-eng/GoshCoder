@@ -1,0 +1,357 @@
+package gosh.coder
+import std.json
+import std.split
+import std.text
+
+// Only accept non-tool turns. Some CLIs omit model identity on stdout.
+// The command selects an exact model. Reject conflicting declarations.
+fn turnFields(&fields json.Object, model String) bool {
+    for key in ["model", "model_id"] {
+        if const value = fields.Take(key) {
+            match value { Text(name): { if name != model return false } _: { return false } }
+        }
+    }
+    for key in ["error", "errors", "tool_calls", "tool_info", "tool_name", "subagent_info",
+        "finished_reason"] {
+        if const value = fields.Take(key) {
+            match value { Null: {} _: { return false } }
+        }
+    }
+    true
+}
+
+fn exactMetric(&data json.Object, key String, expected u64) bool {
+    const actual = clientCount(&data, key) else { return false }
+    actual == expected
+}
+
+fn countedTurn(input u64, output u64, total u64, seq u64) bool {
+    if input == 0 || output == 0 || input + output != total return false
+    recordTokens(seq, tokenPair { input = input output = output })
+}
+
+// OpenCode 1.19.6 omits identity from normal step frames and separates
+// reasoning and both cache counts from ordinary input and output.
+fn opencodeMetric(&part json.Object, seq u64) bool {
+    var info = match clientField(&part, "tokens") { Object(data): data _: { return false } }
+    const input = clientCount(&info, "input") else { return false }
+    const output = clientCount(&info, "output") else { return false }
+    const thoughts = clientCount(&info, "reasoning") else { return false }
+    const total = clientCount(&info, "total") else { return false }
+    var cache = match clientField(&info, "cache") { Object(data): data _: { return false } }
+    const reads = clientCount(&cache, "read") else { return false }
+    const writes = clientCount(&cache, "write") else { return false }
+    countedTurn(input + reads + writes, output + thoughts, total, seq)
+}
+
+fn opencodeFields(&fields json.Object, model String) bool {
+    if !turnFields(&fields, model) return false
+    const pair = text.Cut(model, "/") else { return false }
+    if const value = fields.Take("modelID") {
+        match value { Text(name): { if name != pair.After return false } _: { return false } }
+    }
+    if const value = fields.Take("providerID") {
+        match value { Text(name): { if name != pair.Before return false } _: { return false } }
+    }
+    true
+}
+
+struct opencodeTurn {
+    session String = ""
+    message String = ""
+    answer String = ""
+    done bool = false
+}
+
+fn opencodeFrame(&state opencodeTurn, &fields json.Object, model String, seq u64) bool {
+    if !opencodeFields(&fields, model) return false
+    const kind = clientText(&fields, "type")
+    const id = clientText(&fields, "sessionID")
+    var part = match clientField(&fields, "part") { Object(data): data _: { return false } }
+    if !opencodeFields(&part, model) || clientText(&part, "sessionID") != id return false
+    const subtype = clientText(&part, "type")
+    const message = clientText(&part, "messageID")
+    if id == "" || message == "" || clientText(&part, "id") == "" return false
+    if kind == "step_start" {
+        if subtype != "step-start" || state.session != "" return false
+        state.session = text.Copy(id)
+        state.message = text.Copy(message)
+        return true
+    }
+    if state.session != id || state.message != message return false
+    if kind == "text" {
+        if subtype != "text" || state.answer != "" return false
+        state.answer = clientText(&part, "text")
+        return text.Trim(state.answer) != ""
+    }
+    if kind != "step_finish" || subtype != "step-finish" ||
+        clientText(&part, "reason") != "stop" || !opencodeMetric(&part, seq) return false
+    state.done = true
+    true
+}
+
+fn opencodeResult(raw String, model String, seq u64) String {
+    var turn = opencodeTurn {}
+    for line in split.Lines(raw) {
+        if line == "" continue
+        if turn.done return ""
+        const item = json.Parse(line) else { return "" }
+        var fields = match item { Object(data): data _: { return "" } }
+        if !opencodeFrame(&turn, &fields, model, seq) return ""
+    }
+    if !turn.done return ""
+    text.Copy(turn.answer)
+}
+
+struct agyTurn {
+    session String = ""
+    stage u64 = 0
+    index u64 = 0
+    answer String = ""
+}
+
+// The first response may span multiple ACTIVE updates. A checkpoint
+// can follow its DONE frame. No second user turn or tool step is valid.
+fn agyStep(&turn agyTurn, &step json.Object, &body text.Builder) bool {
+    const kind = clientText(&step, "step_type")
+    const state = clientText(&step, "state")
+    const index = clientCount(&step, "step_index") else { return false }
+    if kind == "user_input" {
+        if turn.stage != 1 || state != "DONE" return false
+        turn.index = index
+        turn.stage = 2
+        return true
+    }
+    if kind == "checkpoint" {
+        if turn.stage != 4 || index <= turn.index || state != "DONE" return false
+        turn.index = index
+        return true
+    }
+    if kind != "agent_response" || (state != "ACTIVE" && state != "DONE") return false
+    if turn.stage == 2 {
+        if index <= turn.index return false
+        turn.index = index
+        turn.stage = 3
+    }
+    if turn.stage != 3 || index != turn.index return false
+    if const value = step.Take("text_delta") {
+        match value {
+            Text(delta): { const ok = body.Write(delta) else { return false } discard ok }
+            _: { return false }
+        }
+    }
+    if state == "DONE" { turn.stage = 4 }
+    true
+}
+
+fn agyMetric(&result json.Object, seq u64) bool {
+    var info = match clientField(&result, "usage") { Object(data): data _: { return false } }
+    const input = clientCount(&info, "input_tokens") else { return false }
+    const output = clientCount(&info, "output_tokens") else { return false }
+    const total = clientCount(&info, "total_tokens") else { return false }
+    const thinking = optionalCount(&info, "thinking_tokens") else { return false }
+    if thinking > output return false
+    countedTurn(input, output, total, seq)
+}
+
+fn agyFrame(&turn agyTurn, &fields json.Object, model String, seq u64, &body text.Builder) bool {
+    if !turnFields(&fields, model) return false
+    const kind = clientText(&fields, "event")
+    var part = match clientField(&fields, kind) { Object(data): data _: { return false } }
+    if !turnFields(&part, model) return false
+    if kind == "init" {
+        if turn.stage != 0 return false
+        turn.session = clientText(&fields, "conversation_id")
+        if turn.session == "" return false
+        turn.stage = 1
+        return true
+    }
+    if turn.session == "" || clientText(&part, "conversation_id") != turn.session return false
+    if kind == "step_update" {
+        return agyStep(&turn, &part, &body)
+    }
+    if kind != "result" || turn.stage != 4 || clientText(&part, "status") != "SUCCESS" ||
+        !exactMetric(&part, "num_turns", 1) || !agyMetric(&part, seq) return false
+    turn.answer = clientText(&part, "response")
+    if text.Trim(turn.answer) == "" return false
+    turn.stage = 5
+    true
+}
+
+fn agyResult(raw String, model String, seq u64) String {
+    var turn = agyTurn {}
+    var body = text.NewBuilder()
+    for line in split.Lines(raw) {
+        if line == "" continue
+        if turn.stage == 5 return ""
+        const item = json.Parse(line) else { return "" }
+        var fields = match item { Object(data): data _: { return "" } }
+        if !agyFrame(&turn, &fields, model, seq, &body) return ""
+    }
+    if turn.stage != 5 return ""
+    const joined = body.Finish() else { return "" }
+    if joined != turn.answer return ""
+    text.Copy(turn.answer)
+}
+
+// Muse exec emits versioned session events plus a separate usage stream.
+// The final body must agree with the model deltas for the same command.
+struct museTurn {
+    session String = ""
+    command String = ""
+    taskId String = ""
+    stage u64 = 0
+    sequence u64 = 0
+    body String = ""
+}
+
+fn museUsage(&data json.Object, model String, seq u64) bool {
+    if !exactMetric(&data, "calls", 1) || !exactMetric(&data, "completed_calls", 1) ||
+        !exactMetric(&data, "failed_calls", 0) || !exactMetric(&data, "cancelled_calls", 0) {
+        return false
+    }
+    var children = match clientField(&data, "children") { Object(obj): obj _: { return false } }
+    if !emptyList(&children, "models") return false
+    var models = match clientField(&data, "models") { Array(items): items _: { return false } }
+    if models.Len() != 1 return false
+    const first = models.PopFront() else { return false }
+    var info = match first { Object(obj): obj _: { return false } }
+    if !exactMetric(&info, "calls", 1) return false
+    const input = clientCount(&info, "input_tokens") else { return false }
+    const output = clientCount(&info, "output_tokens") else { return false }
+    const name = info.Take("model") else { return false }
+    match name {
+        Text(id): { if model == "echo" || model != id return false }
+        Null: { return model == "echo" && input == 0 && output == 0 }
+        _: { return false }
+    }
+    countedTurn(input, output, input + output, seq)
+}
+
+fn museLifecycle(&turn museTurn, kind String, label String, &data json.Object) bool {
+    if label != "task_lifecycle" || turn.taskId == "" ||
+        clientText(&data, "task_id") != turn.taskId return false
+    var event = match clientField(&data, "event") { Object(obj): obj _: { return false } }
+    if clientText(&event, "task_id") != turn.taskId return false
+    const step = clientText(&event, "kind")
+    if kind != "task.lifecycle." + step return false
+    match step {
+        "proposed": {
+            if turn.stage != 5 || !text.StartsWith(clientText(&event, "task_kind"), "model.") {
+                return false
+            }
+        }
+        "accepted": { if turn.stage != 6 return false }
+        "side_effect_intent": {
+            if turn.stage != 7 || !text.StartsWith(clientText(&event, "operation"), "model.") {
+                return false
+            }
+        }
+        "started": { if turn.stage != 8 return false }
+        "completed": { if turn.stage != 9 return false }
+        _: { return false }
+    }
+    turn.stage += 1
+    true
+}
+
+fn museOutput(
+    &turn museTurn,
+    kind String,
+    label String,
+    &data json.Object,
+    &body text.Builder
+) bool {
+    if kind == "run.output.delta" {
+        if turn.stage != 9 || label != "run_output_delta" return false
+        const value = data.Take("text") else { return false }
+        const delta = match value { Text(piece): piece _: { return false } }
+        const ok = body.Write(delta) else { return false }
+        discard ok
+        return true
+    }
+    if kind == "run.terminal.completed" {
+        if turn.stage != 11 || label != "run_terminal" ||
+            clientText(&data, "terminal") != "completed" return false
+        turn.body = clientText(&data, "text")
+        if text.Trim(turn.body) == "" return false
+        match clientField(&data, "reason") { Null: {} _: { return false } }
+        turn.stage = 12
+        return true
+    }
+    museLifecycle(&turn, kind, label, &data)
+}
+
+fn museEvent(&turn museTurn, kind String, &data json.Object, &body text.Builder) bool {
+    const label = clientText(&data, "kind")
+    if kind == "runtime.command.accepted" {
+        if turn.stage != 0 || label != "command_accepted" ||
+            clientText(&data, "command_kind") != "turn.submit" return false
+        turn.stage = 1
+        return true
+    }
+    var run = match clientField(&data, "run_stream") { Object(obj): obj _: { return false } }
+    if clientText(&run, "kind") != "run" || clientText(&run, "id") != turn.command return false
+    if kind == "session.run.linked" {
+        if turn.stage != 1 || label != "session_run_linked" return false
+        turn.stage = 2
+        return true
+    }
+    if kind == "turn.input.user" {
+        if turn.stage != 2 || label != "turn_input_user" return false
+        turn.stage = 3
+        return true
+    }
+    if kind == "run.lifecycle.started" {
+        if turn.stage != 3 || label != "run_started" return false
+        turn.stage = 4
+        return true
+    }
+    if kind == "task.stream.linked" {
+        if turn.stage != 4 || label != "task_stream_linked" return false
+        turn.taskId = clientText(&data, "task_id")
+        turn.stage = 5
+        return turn.taskId != ""
+    }
+    museOutput(&turn, kind, label, &data, &body)
+}
+
+fn museResult(raw String, model String, seq u64) String {
+    var turn = museTurn {}
+    var body = text.NewBuilder()
+    for line in split.Lines(raw) {
+        if line == "" continue
+        if turn.stage == 12 return ""
+        const item = json.Parse(line) else { return "" }
+        var fields = match item { Object(data): data _: { return "" } }
+        if !turnFields(&fields, model) || !exactMetric(&fields, "schema_version", 1) ||
+            !exactMetric(&fields, "payload_schema_version", 1) return ""
+        const kind = clientText(&fields, "payload_type")
+        var stream = match clientField(&fields, "stream") { Object(data): data _: { return "" } }
+        const session = clientText(&stream, "id")
+        const command = clientText(&fields, "causation_id")
+        if turn.stage == 0 {
+            turn.session = text.Copy(session)
+            turn.command = text.Copy(command)
+        }
+        var payload = match clientField(&fields, "payload") { Object(data): data _: { return "" } }
+        if session == "" || session != turn.session || command == "" || command != turn.command ||
+            clientText(&payload, "command_id") != command || !turnFields(&payload, model) return ""
+        if kind == "run.usage" {
+            if turn.stage != 10 || clientText(&stream, "kind") != "exec.usage" ||
+                !exactMetric(&fields, "sequence", 1) ||
+                clientText(&payload, "kind") != "run_usage" ||
+                !museUsage(&payload, model, seq) return ""
+            turn.stage = 11
+            continue
+        }
+        turn.sequence += 1
+        if clientText(&stream, "kind") != "session" ||
+            !exactMetric(&fields, "sequence", turn.sequence) ||
+            !museEvent(&turn, kind, &payload, &body) return ""
+    }
+    if turn.stage != 12 return ""
+    const joined = body.Finish() else { return "" }
+    if joined != turn.body return ""
+    text.Copy(turn.body)
+}

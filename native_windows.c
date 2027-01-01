@@ -5,7 +5,35 @@
 #include <fcntl.h>
 #include <io.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <wchar.h>
+
+// Foundation 1.7.11 emits a narrow main and reads argv bytes as UTF-8.
+// Win32's narrow CRT startup uses the active ANSI code page, which can
+// silently alter a mission objective or path. Start with the wide CRT
+// argument vector instead, preserving its parsing and quoting rules.
+extern int gc_foundation_main(int argc, char **argv);
+
+int wmain(int argc, wchar_t **wide) {
+    if (argc < 1) return 2;
+    char **argv = calloc((size_t)argc + 1, sizeof(*argv));
+    if (!argv) return 3;
+    int result = 2;
+    for (int i = 0; i < argc; ++i) {
+        int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1,
+                                    NULL, 0, NULL, NULL);
+        if (!n) goto cleanup;
+        argv[i] = malloc((size_t)n);
+        if (!argv[i]) { result = 3; goto cleanup; }
+        if (WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide[i], -1,
+                                argv[i], n, NULL, NULL) != n) goto cleanup;
+    }
+    result = gc_foundation_main(argc, argv);
+cleanup:
+    for (int i = 0; i < argc; ++i) free(argv[i]);
+    free(argv);
+    return result;
+}
 
 int gc_platform(void) { return 3; }
 int gc_linux_x64(void) { return 0; }

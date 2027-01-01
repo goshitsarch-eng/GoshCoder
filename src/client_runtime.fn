@@ -1,0 +1,190 @@
+package gosh.coder
+import std.fs
+import std.path as paths
+import std.process
+import std.split
+import std.text
+
+fn headless(adapter String) bool {
+    match adapter {
+        "@muse" | "@agy" | "@opencode" | "@kimi" | "@vibe" |
+            "@kiro-cli" | "@devin" | "@grok": true
+        _: false
+    }
+}
+
+fn localClient(adapter String) bool {
+    adapter == "@agy" || adapter == "@opencode" || adapter == "@kimi" ||
+        adapter == "@vibe" || adapter == "@copilot" || adapter == "@grok"
+}
+
+fn profileSuffix(adapter String) String {
+    match adapter {
+        "@copilot": "/.copilot"
+        "@gemini-cli": "/.gemini"
+        "@muse": "/.config/muse"
+        "@agy": "/.gemini/antigravity-cli"
+        "@opencode": "/.local/share/opencode"
+        "@kiro-cli": "/.local/share/kiro-cli"
+        "@devin": "/.local/share/devin"
+        "@kimi": "/.kimi-code"
+        "@vibe": "/.vibe"
+        "@grok": "/.grok"
+        _: ""
+    }
+}
+
+fn clientModel(adapter String, model String) bool {
+    if adapter == "@muse" && text.Lower(model) == "echo" return false
+    if headless(adapter) && text.Lower(model) == "auto" return false
+    if adapter == "@opencode" {
+        const pair = text.Cut(model, "/") else { return false }
+        return validSegment(pair.Before) && validName(pair.After) &&
+            text.Lower(pair.After) != "auto"
+    }
+    validSegment(model)
+}
+
+// The Python launcher needs its dedicated virtual environment. Never
+// infer an install tree from an arbitrary directory or mount the repo.
+fn headlessLayout(adapter String, binary String) bool {
+    if adapter != "@vibe" return true
+    if !text.EndsWith(binary, "/bin/vibe") return true
+    const base = paths.Parent(paths.Parent(binary))
+    if !exists(base + "/pyvenv.cfg") return true
+    const root = process.WorkingDirectory() else { return false }
+    !clientSystemPath(base) && !clientOverlap(base, root) &&
+        !clientOverlap(base, text.Trim(read("policy/repository"))) &&
+        !clientOverlap(base, text.Trim(read("policy/vibe-home")))
+}
+
+fn insideClient(adapter String, binary String) String {
+    if adapter == "@vibe" && text.EndsWith(binary, "/bin/vibe") &&
+        exists(paths.Parent(paths.Parent(binary)) + "/pyvenv.cfg") return text.Copy(binary)
+    const suffix = text.Cut(adapter, "@") else { return "" }
+    "/app/" + suffix.After
+}
+
+fn mountClient(&cmd process.Command, adapter String, binary String) bool {
+    if !headlessLayout(adapter, binary) return false
+    const path = insideClient(adapter, binary)
+    const dir = paths.Parent(paths.Parent(binary))
+    if path == binary && adapter == "@vibe" && text.EndsWith(binary, "/bin/vibe") {
+        if !clientArguments(&cmd, ["--ro-bind", text.Copy(dir), text.Copy(dir)]) return false
+    } else if !clientArguments(&cmd, ["--ro-bind", text.Copy(binary), text.Copy(path)]) return false
+    if adapter == "@kimi" && !clientArguments(&cmd, [
+            "--setenv", "KIMI_LOOP_MAX_STEPS_PER_TURN", "1",
+            "--setenv", "KIMI_LOOP_MAX_ATTEMPTS_PER_STEP", "1"]) return false
+    if adapter == "@opencode" {
+        for key in ["AUTOUPDATE", "MODELS_FETCH", "DEFAULT_PLUGINS", "PROJECT_CONFIG"] {
+            if !clientArguments(&cmd, ["--setenv", "OPENCODE_DISABLE_" + key, "1"]) return false
+        }
+    }
+    clientArguments(&cmd, ["--setenv", "NO_COLOR", "1", "--setenv", "TERM", "dumb",
+            "--setenv", "USER", "agent", "--setenv", "LC_ALL", "C.UTF-8"])
+}
+
+fn clientConfig(&cmd process.Command, path String, destination String, value String) bool {
+    write(path, value) && clientArguments(&cmd, ["--ro-bind", text.Copy(path),
+            text.Copy(destination)])
+}
+
+fn openCodeConfig(model String, endpoint String) String {
+    var extra = ""
+    if endpoint != "" {
+        const id = text.Cut(model, "/") else { return "" }
+        extra = ",\"enabled_providers\":[\"local\"],\"provider\":{\"local\":{" +
+            "\"npm\":\"@ai-sdk/openai-compatible\",\"name\":\"Local\",\"options\":{" +
+            "\"baseURL\":" + quote(endpoint) + ",\"apiKey\":\"local\"},\"models\":{" +
+            quote(id.After) + ":{\"name\":" + quote(id.After) + "}}}}"
+    }
+    "{\"agent\":{\"title\":{\"disable\":true},\"summary\":{\"disable\":true}}," +
+        "\"compaction\":{\"auto\":false},\"permission\":{\"*\":\"deny\"}," +
+        "\"share\":\"disabled\",\"autoupdate\":false,\"snapshot\":false" + extra + "}"
+}
+
+fn localToml(adapter String, model String, endpoint String) String {
+    if adapter == "@kimi" {
+        return "default_model = " + quote(model) +
+            "\n[providers.gc]\ntype = \"openai\"\nbase_url = " +
+            quote(endpoint) + "\napi_key = \"local\"\n[models." + quote(model) +
+            "]\nprovider = \"gc\"\nmodel = " + quote(model) + "\nmax_context_size = 8192\n"
+    }
+    "active_model = " + quote(model) +
+        "\napi_retry_max_elapsed_time = 0.0\nenable_telemetry = false" +
+        "\nenable_update_checks = false\ndisabled_tools = [\"*\"]" +
+        "\n[[providers]]\nname = \"llamacpp\"\napi_base = " + quote(endpoint) +
+        "\napi_key_env_var = \"\"\n[[models]]\nname = " + quote(model) +
+        "\nprovider = \"llamacpp\"\nalias = " + quote(model) + "\n"
+}
+
+fn clientResources(&cmd process.Command, adapter String, model String, dir String) bool {
+    const policy = clientPolicy(adapter)
+    const dest = "/home/agent" + profileSuffix(adapter)
+    var endpoint = ""
+    if exists(policy + "-local") {
+        const port = copilotPort(read(policy + "-local"))
+        if !localClient(adapter) || port == "" return false
+        endpoint = "http://127.0.0.1:" + port + "/v1"
+        if !clientArguments(&cmd, ["--share-net"]) return false
+        if adapter == "@agy" {
+            return clientArguments(&cmd, ["--setenv", "GOOGLE_GEMINI_BASE_URL",
+                    "http://127.0.0.1:" + port, "--setenv", "GEMINI_API_KEY", "local-only"])
+        }
+        if adapter != "@grok" && !clientConfig(&cmd, dir + "/config", dest + "/config.toml",
+            localToml(adapter, model, endpoint)) return false
+    } else {
+        if !clientNetwork(&cmd) return false
+        const profile = text.Trim(read(policy + "-home"))
+        if !clientArguments(&cmd, ["--overlay-src", text.Copy(profile), "--tmp-overlay",
+                text.Copy(dest)]) return false
+    }
+    return clientFiles(&cmd, adapter, model, dir, endpoint)
+}
+
+fn clientFiles(
+    &cmd process.Command,
+    adapter String,
+    model String,
+    dir String,
+    endpoint String
+) bool {
+    const dest = "/home/agent" + profileSuffix(adapter)
+    if adapter == "@grok" && !clientConfig(&cmd, dir + "/grok.toml",
+        dest + "/config.toml", grokSettings(model, endpoint)) return false
+    if adapter == "@muse" || adapter == "@grok" {
+        return clientArguments(&cmd, ["--ro-bind", dir + "/prompt", "/prompt"])
+    }
+    if adapter == "@kiro-cli" {
+        return clientConfig(&cmd, dir + "/agent", "/home/agent/.kiro/agents/goshcoder.json",
+            "{\"name\":\"goshcoder\",\"tools\":[],\"excludedTools\":[\"*\"]," +
+            "\"includeMcpJson\":false}")
+    }
+    if adapter == "@devin" {
+        return clientConfig(&cmd, dir + "/config", "/configuration.json",
+            "{\"auto_update\":false,\"permissions\":{\"deny\":[\"read\"," +
+            "\"edit\",\"grep\",\"glob\",\"exec\",\"mcp__*\",\"Fetch(*)\"]}}")
+    }
+    if adapter == "@kimi" {
+        return clientConfig(&cmd, dir + "/agent", "/agent.md",
+            "---\nname: gc\ndescription: Answer only\ntools: []\n---\nAnswer the request only.\n")
+    }
+    if adapter != "@vibe" return true
+    fs.CreateDirectory(dir + "/meter") else { return false }
+    clientArguments(&cmd, ["--bind", dir + "/meter", "/out"])
+}
+
+// 1.0.122 makes an additional session_title request. Keep it on the same
+// model, remove summaries and never present main-call usage as the total.
+fn grokSettings(model String, endpoint String) String {
+    const key = quote(model)
+    const options = "[features]\ntelemetry=false\nfeedback=false\nremote_fetch=false\n" +
+        "managed_config=false\ncodebase_indexing=false\ntitle_refresh=false\nturn_summary=false\n" +
+        "[workflows]\nenabled=false\n[telemetry]\ntrace_upload=false\n" +
+        "[ui]\nprompt_suggestions=false\n" +
+        "[models]\ndefault=" + key + "\nmax_retries=0\nallowed_models=[" + key +
+        "]\nsession_summary=" + key + "\n"
+    if endpoint == "" return options
+    options + "[model." + key + "]\nmodel=" + key + "\nbase_url=" + quote(endpoint) +
+        "\napi_key=\"local-only\"\napi_backend=\"chat_completions\"\n"
+}

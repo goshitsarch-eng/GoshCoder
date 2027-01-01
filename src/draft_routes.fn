@@ -15,7 +15,8 @@ fn selectClient(adapter String) bool {
 fn pickerCount(d draft) u64 {
     if d.source == "" return localChoices
     var count = agentStart
-    for adapter in ["@codex", "@claude", "@gemini-cli", "@copilot"] {
+    for adapter in ["@codex", "@claude", "@gemini-cli", "@copilot", "@muse", "@agy",
+        "@opencode", "@kimi", "@vibe", "@kiro-cli", "@devin", "@grok"] {
         if selectClient(adapter) { count += 1 }
     }
     count
@@ -28,7 +29,8 @@ fn adapterAt(n u64) String {
         "@azure", "@vertex", "@bedrock"]
     if n < agentStart return text.Copy(names[usize.From(n)])
     var index = agentStart
-    for adapter in ["@codex", "@claude", "@gemini-cli", "@copilot"] {
+    for adapter in ["@codex", "@claude", "@gemini-cli", "@copilot", "@muse", "@agy",
+        "@opencode", "@kimi", "@vibe", "@kiro-cli", "@devin", "@grok"] {
         if !selectClient(adapter) continue
         if n == index return text.Copy(adapter)
         index += 1
@@ -52,6 +54,11 @@ fn providerHint(n u64) String {
     const tag = adapterAt(n)
     if tag == "@gemini-cli" return "MODEL /PATH SHA256 /HOME/.gemini"
     if tag == "@copilot" return "MODEL /PATH SHA256 /HOME/.copilot|PORT"
+    if tag == "@opencode" return "local/MODEL /PATH SHA256 PORT"
+    if headless(tag) {
+        const suffix = if localClient(tag) { "|PORT" } else { "" }
+        return "MODEL /PATH SHA256 /HOME" + profileSuffix(tag) + suffix
+    }
     if installedAdapter(tag) return tag + " / MODEL /PATH SHA256"
     if !directAdapter(tag) return tag + " / MODEL PORT"
     match tag {
@@ -69,6 +76,8 @@ fn pickerHelp(ui screen) String {
     if ui.provider < localChoices return "l local   h HTTPS   i installed"
     if adapterAt(ui.provider) == "@gemini-cli" return "Pin bundle/gemini.js and .gemini path."
     if adapterAt(ui.provider) == "@copilot" return "Pin .copilot path or local server port."
+    if adapterAt(ui.provider) == "@opencode" return "Local provider only. Use local/MODEL."
+    if headless(adapterAt(ui.provider)) return "Private client profile. See PROVIDERS.md."
     if ui.provider >= agentStart return "Pin a trusted executable. No sign-in data."
     const host = origin(adapterAt(ui.provider))
     if host != "" return host + "   No keys"
@@ -111,14 +120,17 @@ fn installedDraft(parts [String], route String) Option<routeDraft> {
     const tag = text.Copy(parts[0])
     const model = text.Copy(parts[1])
     const scoped = boxedAdapter(tag)
-    if !selectClient(tag) || !validSegment(model) return .None
+    if !selectClient(tag) || !clientModel(tag, model) return .None
     if scoped && (len(parts) != 5 || model == "auto") return .None
     if !scoped && len(parts) != 4 return .None
     if !text.StartsWith(parts[2], "/") || text.ByteLen(parts[3]) != 64 return .None
     if tag == "@gemini-cli" && !text.EndsWith(parts[2], "/bundle/gemini.js") return .None
     const profile = if scoped { text.Copy(parts[4]) } else { "" }
-    if scoped && !(tag == "@copilot" && copilotPort(profile) != "") {
-        const last = if tag == "@copilot" { "/.copilot" } else { "/.gemini" }
+    if tag == "@opencode" && (!text.StartsWith(model, "local/") || copilotPort(profile) == "") {
+        return .None
+    }
+    if scoped && !(localClient(tag) && copilotPort(profile) != "") {
+        const last = profileSuffix(tag)
         if !text.StartsWith(profile, "/") || !text.EndsWith(profile, last) return .None
     }
     for i in 0..text.ByteLen(parts[3]) {

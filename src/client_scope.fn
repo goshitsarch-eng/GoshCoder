@@ -7,7 +7,7 @@ import std.split
 import std.text
 
 fn boxedAdapter(adapter String) bool {
-    adapter == "@copilot" || adapter == "@gemini-cli"
+    adapter == "@copilot" || adapter == "@gemini-cli" || headless(adapter)
 }
 
 fn copilotPort(value String) String {
@@ -31,7 +31,7 @@ fn clientSystemPath(path String) bool {
 fn clientProfilePath(adapter String, path String) bool {
     if !boxedAdapter(adapter) || !text.StartsWith(path, "/") || text.ByteLen(path) > 4096 ||
         text.Contains(path, "\n") || text.Contains(path, "\r") return false
-    const name = if adapter == "@copilot" { "/.copilot" } else { "/.gemini" }
+    const name = profileSuffix(adapter)
     if !text.EndsWith(path, name) || path == name return false
     const real = fs.Canonicalize(path) else { return false }
     if real != path || clientSystemPath(path) return false
@@ -50,9 +50,14 @@ fn clientScopeValid(adapter String, model String) bool {
     if hostPlatform() != 2 || !exists("/usr/bin/bwrap") || model == "auto" return false
     const root = process.WorkingDirectory() else { return false }
     if clientSystemPath(root) || clientSystemPath(text.Trim(read("policy/repository"))) return false
-    if adapter == "@copilot" && exists("policy/copilot-local") {
-        return !exists("policy/copilot-home") && copilotPort(read("policy/copilot-local")) != ""
+    const pin = clientPolicy(adapter)
+    if headless(adapter) && !exists("/usr/bin/timeout") return false
+    if exists(pin + "-local") {
+        return localClient(adapter) && !exists(pin + "-home") &&
+            copilotPort(read(pin + "-local")) != "" &&
+            (adapter != "@opencode" || text.StartsWith(model, "local/"))
     }
+    if adapter == "@opencode" return false
     const file = clientPolicy(adapter) + "-home"
     clientProfileValid(adapter, text.Trim(read(file)))
 }
@@ -66,14 +71,22 @@ fn clientSetupReady() bool {
         if text.Contains(seen, " " + adapter + " ") continue
         seen += adapter + " "
         if len(parts) != 2 || !clientScopeValid(adapter, parts[1]) {
+            if adapter == "@opencode" {
+                print("Use @opencode local/MODEL and only policy/opencode-local with a port.")
+                return false
+            }
             print(adapter + " needs an exact model and a separate client profile on Linux.")
-            if adapter == "@copilot" { print("Or set only policy/copilot-local to a port.") }
+            if localClient(adapter) { print("Set " + clientPolicy(adapter) + "-local to a port.") }
             return false
         }
         const policy = clientPolicy(adapter)
         const binary = installedProgram(policy)
         if binary == "" {
             print("Check the installed client path and SHA-256 pin in " + policy)
+            return false
+        }
+        if headless(adapter) && !headlessLayout(adapter, binary) {
+            print("Check client installation and runtime for " + adapter + ".")
             return false
         }
         if adapter != "@gemini-cli" continue
@@ -97,11 +110,11 @@ fn clientArguments(&cmd process.Command, args [String]) bool {
 
 // Host accounts remain under vendor control. The mounted profile is an
 // ephemeral overlay. Clients have no host write mount except the empty
-// Copilot usage directory. Help/version probes receive no profile or network.
+// Copilot or Vibe usage directory. Help/version probes receive no profile or network.
 fn clientBox(&cmd process.Command, adapter String, binary String) bool {
     if hostPlatform() != 2 return false
     const root = process.WorkingDirectory() else { return false }
-    if clientSystemPath(root) return false
+    if clientSystemPath(root) || clientSystemPath(text.Trim(read("policy/repository"))) return false
     if !clientArguments(&cmd, ["--unshare-all", "--unshare-user", "--disable-userns",
             "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
             "--setenv", "HOME", "/home/agent", "--setenv", "PATH", "/tools:/usr/bin:/bin",
@@ -110,6 +123,7 @@ fn clientBox(&cmd process.Command, adapter String, binary String) bool {
             "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
             "--dir", "/tmp/work", "--tmpfs", "/home", "--dir", "/home/agent",
             "--chdir", "/tmp/work"]) return false
+    if headless(adapter) return mountClient(&cmd, adapter, binary)
     if adapter == "@copilot" {
         return clientArguments(&cmd, ["--ro-bind", text.Copy(binary), "/client"])
     }
@@ -128,10 +142,17 @@ fn clientBox(&cmd process.Command, adapter String, binary String) bool {
 
 fn clientAccount(&cmd process.Command, adapter String, model String) bool {
     if !clientScopeValid(adapter, model) return false
-    if !clientArguments(&cmd, ["--share-net", "--ro-bind-try", "/etc/ssl/certs", "/etc/ssl/certs",
+    return clientNetwork(&cmd) && mountAccount(&cmd, adapter, model)
+}
+
+fn clientNetwork(&cmd process.Command) bool {
+    clientArguments(&cmd, ["--share-net", "--ro-bind-try", "/etc/ssl/certs", "/etc/ssl/certs",
             "--ro-bind-try", "/etc/resolv.conf", "/etc/resolv.conf",
             "--ro-bind-try", "/etc/hosts", "/etc/hosts",
-            "--ro-bind-try", "/etc/nsswitch.conf", "/etc/nsswitch.conf"]) return false
+            "--ro-bind-try", "/etc/nsswitch.conf", "/etc/nsswitch.conf"])
+}
+
+fn mountAccount(&cmd process.Command, adapter String, model String) bool {
     if adapter == "@copilot" && exists("policy/copilot-local") {
         const port = copilotPort(read("policy/copilot-local"))
         return port != "" && clientArguments(&cmd, ["--setenv", "COPILOT_PROVIDER_BASE_URL",
@@ -171,8 +192,7 @@ fn vendorCommand(&cmd process.Command, adapter String, model String, dir String)
             "--prompt", "Answer the request on standard input without using tools."])
 }
 
-fn copilotUsage(dir String) String {
-    const path = dir + "/meter/usage.json"
+fn meterFile(path String) String {
     const kind = fs.Kind(path) else { return "" }
     match kind { File: {} _: { return "" } }
     const real = fs.Canonicalize(path) else { return "" }
@@ -197,7 +217,7 @@ fn invokeBoxed(adapter String, binary String, model String, dir String, seq u64)
         return failed()
     }
     const answer = if adapter == "@copilot" {
-        copilotAnswer(read(output), copilotUsage(dir), model, seq)
+        copilotAnswer(read(output), meterFile(dir + "/meter/usage.json"), model, seq)
     } else { geminiAnswer(read(output), model, seq) }
     if code != 0 || text.Trim(answer) == "" return failed()
     outcome { code = 0 body = text.Copy(answer) }

@@ -1,4 +1,5 @@
 package gosh.coder
+import std.fs
 import std.process
 import std.split
 import std.text
@@ -127,4 +128,28 @@ fn windowsProject(mount String, program String, seconds u64) outcome {
             "/bin/bash", "--noprofile", "--norc", "-c", text.Copy(copy),
             "goshcoder", text.Copy(program)
         ], seconds * 1000 + 12000, true)
+}
+
+// Discovery reports local Windows launchers without starting them. Even a
+// pinned client cannot run here until its isolation boundary is available.
+// The SDK's Win32 IsExecutable always returns false for regular files.
+fn windowsClient(command String, dirs [String]) clientInfo {
+    var info = clientInfo { compatibility = "unsupported-host" }
+    for dir in dirs {
+        if text.ByteLen(dir) > 4000 continue
+        var path = text.Trim(dir)
+        if text.ByteLen(path) >= 2 && text.StartsWith(path, "\"") && text.EndsWith(path, "\"") {
+            const bare = text.Slice(path, 1, text.ByteLen(path) - 1) else { continue }
+            path = bare
+        }
+        if !localAbsolute(path) || text.StartsWith(path, "//") continue
+        path = portablePath(path)
+        if !text.EndsWith(path, "/") { path += "/" }
+        for suffix in [".exe", ".cmd", ".bat"] {
+            const file = path + command + suffix
+            const kind = fs.Kind(file) else { continue }
+            match kind { File: { info.path = file return info } _: { continue } }
+        }
+    }
+    info
 }

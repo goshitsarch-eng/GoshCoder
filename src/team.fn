@@ -14,7 +14,11 @@ fn roleLines(ui screen) String {
     else { draftLabel(ui.form, ui.stepNo) }
     const reset = if optional { "\nCtrl+U restores the two-model default." }
     else if ui.stepNo == 1 && ui.form.source != "" {
-        const adapters = if hostPlatform() == 3 { "local Chat" } else { "local Chat or Codex" }
+        const adapters = match hostPlatform() {
+            3: "local Chat"
+            2: "local Chat, Codex, Muse or Grok"
+            _: "local Chat or Codex"
+        }
         "\nCtrl+G toggles strict JSON for " + adapters + ".\n" + outputPolicy(ui.form)
     } else { "" }
     const role = if optional && value == "" { "lead" } else { roleTitle(ui.stepNo) }

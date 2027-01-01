@@ -1,0 +1,124 @@
+package gosh.coder
+import std.json
+import std.text
+import std.unicode
+
+// Headless text is still a proposal. Reject terminal controls and known
+// failure envelopes before the workflow applies its role-specific grammar.
+fn headlessContent(raw String) String {
+    if text.ByteLen(raw) > 1048576 return ""
+    var i u64 = 0
+    while i < text.ByteLen(raw) {
+        const ch = unicode.At(raw, i)
+        if !ch.Valid return ""
+        if ch.Code < 32 && ch.Code != 9 && ch.Code != 10 && ch.Code != 13 ||
+            ch.Code >= 127 && ch.Code < 160 return ""
+        i += ch.Width
+    }
+    const answer = text.Trim(raw)
+    if answer == "" return ""
+    const lower = text.Lower(answer)
+    for prefix in ["error:", "error ", "not logged in", "not signed in", "login canceled",
+        "login required", "authentication failed", "unauthorized", "failed to authenticate",
+        "usage:", "[denied]", "warning:", "rate limit exceeded"] {
+        if text.StartsWith(lower, prefix) return ""
+    }
+    if text.StartsWith(answer, "{") {
+        const parsed = json.Parse(answer) else { return "" }
+        var fields = match parsed { Object(data): data _: { return "" } }
+        for key in ["error", "errors", "tool_calls", "tool_use", "toolRequests", "is_error"] {
+            if const extra = fields.Take(key) { discard extra return "" }
+        }
+        const kind = clientText(&fields, "type")
+        if kind == "error" || kind == "runError" || kind == "tool_use" || kind == "tool_call" {
+            return ""
+        }
+    }
+    text.Copy(answer)
+}
+
+// Kiro text and Devin print have no reliable model or usage fields. Pin
+// the requested model on the command line. Do not manufacture a ledger.
+fn kiroResult(raw String, model String, seq u64) String {
+    if !validSegment(model) || seq == 0 return ""
+    headlessContent(raw)
+}
+
+fn devinResult(raw String, model String, seq u64) String {
+    if !validSegment(model) || seq == 0 return ""
+    // 3000.18.13 can emit a bracketed-paste reset on stdout during
+    // teardown. Remove only that exact sequence at the stream boundary.
+    var builder = text.NewBuilder()
+    const ok = builder.WriteCodePoint(27) else { return "" }
+    if !ok return ""
+    const esc = builder.Finish() else { return "" }
+    const reset = esc + "[?2004l"
+    const value = text.Trim(raw)
+    const start = if text.StartsWith(value, reset) { text.ByteLen(reset) } else { 0 }
+    const stop = if text.EndsWith(value, reset) { text.ByteLen(value) - text.ByteLen(reset) }
+    else { text.ByteLen(value) }
+    if start >= stop return ""
+    const body = text.Slice(value, start, stop) else { return "" }
+    headlessContent(body)
+}
+
+fn grokExtra(&fields json.Object, key String, expected String) bool {
+    const item = fields.Take(key) else { return true }
+    match item { Text(value): value == expected _: false }
+}
+
+fn grokCount(&fields json.Object, key String, expected u64) bool {
+    const item = fields.Take(key) else { return true }
+    const n = countValue($item) else { return false }
+    n == expected
+}
+
+// Grok's headless totals count the main call and cache buckets. Its own
+// title generation is separate, so those counts cannot settle the request.
+fn grokUsage(&fields json.Object, model String) bool {
+    var models = match clientField(&fields, "modelUsage") {
+        Object(value): value
+        _: { return false }
+    }
+    var record = match clientMetric(&models, model) { Object(value): value _: { return false } }
+    const calls = clientCount(&record, "modelCalls") else { return false }
+    var usage = match clientField(&fields, "usage") { Object(value): value _: { return false } }
+    const input = clientCount(&usage, "input_tokens") else { return false }
+    const output = clientCount(&usage, "output_tokens") else { return false }
+    const reads = optionalCount(&usage, "cache_read_input_tokens") else { return false }
+    const writes = optionalCount(&usage, "cache_creation_input_tokens") else { return false }
+    const total = clientCount(&usage, "total_tokens") else { return false }
+    const reasoning = optionalCount(&usage, "reasoning_tokens") else { return false }
+    if calls != 1 || output == 0 || input + reads + writes == 0 || reasoning > output ||
+        input + reads + writes + output != total return false
+    grokCount(&record, "inputTokens", input) && grokCount(&record, "outputTokens", output) &&
+        grokCount(&record, "cacheReadInputTokens", reads) &&
+        grokCount(&record, "cacheCreationInputTokens", writes) &&
+        grokCount(&usage, "inputTokens", input) && grokCount(&usage, "outputTokens", output) &&
+        grokCount(&usage, "cacheReadTokens", reads) && grokCount(&usage, "cacheWriteTokens", writes)
+}
+
+fn grokResponse(raw String, model String, seq u64, strict bool) String {
+    if !validSegment(model) || seq == 0 return ""
+    const root = json.Parse(raw) else { return "" }
+    var fields = match root { Object(data): data _: { return "" } }
+    if clientText(&fields, "stopReason") != "end_turn" || !grokUsage(&fields, model) return ""
+    const turns = clientCount(&fields, "num_turns") else { return "" }
+    const session = clientText(&fields, "sessionId")
+    const request = clientText(&fields, "requestId")
+    const response = clientText(&fields, "text")
+    if !grokSchemaFields(&fields, response, strict) return ""
+    if turns != 1 || session == "" || request == "" || !grokExtra(&fields, "model", model) ||
+        !grokExtra(&fields, "type", "result") || !grokExtra(&fields, "subtype", "success") ||
+        !grokExtra(&fields, "result", response) || !grokExtra(&fields, "session_id", session) ||
+        !grokExtra(&fields, "request_id", request) return ""
+    if const error = fields.Take("is_error") {
+        match error { Bool(flag): { if flag return "" } _: { return "" } }
+    }
+    for key in ["error", "errors", "tool_calls", "tool_use", "tools", "toolRequests",
+        "server_tool_use", "permission_denials"] {
+        if const extra = fields.Take(key) { discard extra return "" }
+    }
+    if strict return response
+    headlessContent(response)
+}

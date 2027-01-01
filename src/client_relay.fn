@@ -1,0 +1,173 @@
+package gosh.coder
+import std.process
+import std.time
+import std.net
+import std.text
+import std.parse
+import std.random
+import std.json
+
+// An unknown finish reason makes OpenCode repeat the entire turn even
+// with SDK retries disabled. One local dispatch grants exactly one POST.
+task openCodePost($input own net.TcpReader, $route String, $model String) String {
+    var pipe = input
+    const deadline = net.DeadlineAfter(time.Seconds(3)) else { return "" }
+    var size u64 = 0
+    var done = false
+    for i in 0..64 {
+        const pending = spawn net.ReadLineLimitedUntil($pipe, 4096, deadline)
+        const line = $pending.wait()
+        const net.ReadLineOutcome { Reader Value } = line
+        pipe = Reader
+        const some = Value else { return "" }
+        const raw = some else { return "" }
+        const header = text.Trim(raw)
+        if i == 0 {
+            if header != "POST " + route + "/chat/completions HTTP/1.1" return ""
+            continue
+        }
+        if header == "" { done = true break }
+        const field = text.Cut(header, ":") else { return "" }
+        const name = text.Lower(text.Trim(field.Before))
+        if name == "transfer-encoding" || name == "expect" return ""
+        if name != "content-length" continue
+        if size != 0 return ""
+        if const count = parse.U64(text.Trim(field.After)) { size = count }
+        if size == 0 || size > 1048576 return ""
+    }
+    if !done || size == 0 return ""
+    const request = spawn net.ReadExactUntil($pipe, size, deadline)
+    const payload = $request.wait()
+    const net.ReadOutcome { Reader Value } = payload
+    discard Reader
+    const body = Value else { return "" }
+    const value = json.Parse(body) else { return "" }
+    var fields = match value { Object(data): data _: { return "" } }
+    if clientText(&fields, "model") != model return ""
+    text.Copy(body)
+}
+
+task relayResponse($source own net.TcpReader, $target own net.TcpWriter, $finished String) bool {
+    var pipe = source
+    var sink = target
+    var size u64 = 0
+    while !exists("mission/stop") && !exists(finished) {
+        const deadline = net.DeadlineAfter(time.Milliseconds(300)) else { return false }
+        const pending = spawn net.ReadSomeBytesUntil($pipe, 16384, deadline)
+        const part = $pending.wait()
+        const net.ReadSomeBytesOutcome { Reader Value } = part
+        pipe = Reader
+        const option = Value else error {
+            match error { Timeout: { continue } _: { return false } }
+        }
+        const chunk = option else { return size > 0 }
+        const n = chunk.Len() else { return false }
+        size += n
+        if size > 1048576 return false
+        const limit = net.DeadlineAfter(time.Seconds(2)) else { return false }
+        const sent = spawn net.WriteAllBytesUntil($sink, $chunk, limit)
+        const outcome = $sent.wait()
+        const writer = relayWriter($outcome) else { return false }
+        sink = writer
+    }
+    size > 0 && !exists("mission/stop")
+}
+
+fn relayWriter($result net.WriteOutcome) Option<own net.TcpWriter> {
+    const net.WriteOutcome { Writer Value } = result
+    Value else { return .None }
+    .Some(Writer)
+}
+
+task forwardPost($output own net.TcpWriter, $body String, port u64, $finished String) bool {
+    const limit = net.DeadlineAfter(time.Seconds(2)) else { return false }
+    const remote = spawn net.ConnectUntil("127.0.0.1", port, limit)
+    const connected = $remote.wait()
+    const provider = connected else { return false }
+    const message = f"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:${port}" +
+        "\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+        f"${text.ByteLen(body)}" + "\r\n\r\n" + body
+    const send = spawn net.WriteConnectionAllUntil($provider, $message, limit)
+    const result = $send.wait()
+    const net.ConnectionWriteOutcome { Connection Value } = result
+    Value else { return false }
+    const stream = Connection.Split() else { return false }
+    const net.StreamPair { Reader Writer } = stream
+    discard Writer
+    const forward = spawn relayResponse($Reader, $output, $finished)
+    const ok = $forward.wait()
+    ok
+}
+
+task denyRepeat($listener own net.TcpListener) bool {
+    const retry = spawn net.Accept($listener)
+    const second = $retry.wait()
+    const net.AcceptOutcome { Listener Value } = second
+    discard Listener
+    const again = Value else { return true }
+    const until = net.DeadlineAfter(time.Seconds(1)) else { return false }
+    const reply = spawn net.WriteConnectionAllUntil($again,
+        "HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", until)
+    const rejected = $reply.wait()
+    discard rejected
+    false
+}
+
+task openCodeRelay(
+    $listener own net.TcpListener,
+    $route String,
+    $model String,
+    port u64,
+    $end String
+) bool {
+    const pending = spawn net.Accept($listener)
+    const incoming = $pending.wait()
+    const net.AcceptOutcome { Listener Value } = incoming
+    const connection = Value else { return false }
+    const halves = connection.Split() else { return false }
+    const net.StreamPair { Reader Writer } = halves
+    const request = spawn openCodePost($Reader, $route, $model)
+    const body = $request.wait()
+    if body == "" || exists("mission/stop") || exists(end) return false
+    const send = spawn forwardPost($Writer, $body, port, $end)
+    const ok = $send.wait()
+    if !ok return false
+    const reject = spawn denyRepeat($Listener)
+    const single = $reject.wait()
+    single
+}
+
+fn guardedOpenCode(
+    $command own process.Command,
+    path String,
+    model String,
+    prompt String,
+    seq u64,
+    dir String
+) outcome {
+    const seed = random.FromSystem() else { return failed() }
+    var rng = seed
+    const route = f"/${rng.Next()}-${rng.Next()}/v1"
+    const port = parse.U64(copilotPort(read("policy/opencode-local"))) else { return failed() }
+    const pair = text.Cut(model, "/") else { return failed() }
+    const socket = net.Listen("127.0.0.1", 0) else { return failed() }
+    const control = socket.Control() else { return failed() }
+    var stop = control
+    const endpoint = f"http://127.0.0.1:${socket.Port}" + route
+    var cmd = command
+    if !clientArguments(&cmd, ["--share-net", "--setenv", "OPENCODE_CONFIG_CONTENT",
+            openCodeConfig(model, endpoint), "--remount-ro", "/", "--",
+            insideClient("@opencode", path)]) ||
+        !headlessArgs(&cmd, "@opencode", model, false) return failed()
+    const finished = dir + "/finished"
+    const relay = spawn openCodeRelay($socket, $route, text.Copy(pair.After), port,
+        text.Copy(finished))
+    const result = runClientStream($cmd, prompt, seq, "@opencode")
+    discard write(finished, "done")
+    discard stop.Close()
+    if !$relay.wait() {
+        print("OpenCode did not complete exactly one valid local request.")
+        return failed()
+    }
+    result
+}

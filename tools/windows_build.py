@@ -47,7 +47,10 @@ def build(cc, output):
                        cwd=stage, check=True)
         subprocess.run([ar, 'rcs', 'runtime.a', *(part+'.o' for part in RUNTIME)],
                        cwd=stage, check=True)
-        subprocess.run([*flags, 'app.c', 'native_windows.c', 'runtime.a',
+        # Use the wide CRT entry point in native_windows.c. Foundation's
+        # generated main receives the resulting UTF-8 argument vector.
+        subprocess.run([*flags, '-municode', '-Dmain=gc_foundation_main',
+                        'app.c', 'native_windows.c', 'runtime.a',
                         '-o', 'goshcoder.exe', '-static', '-s', '-Wl,--no-insert-timestamp',
                         *('-l'+lib for lib in LIBS)], cwd=stage, check=True)
         os.replace(stage/'goshcoder.exe', output)

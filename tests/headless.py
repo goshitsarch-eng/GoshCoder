@@ -1,0 +1,386 @@
+"""Controlled headless clients. Real Linux sandbox, dispatch, accounting and Git workflow."""
+
+import hashlib
+import json
+import os
+import platform
+import subprocess as sp
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import patch
+
+import integration
+
+# The pinned scripts are complete executable fixtures, including their private
+# configuration. They never search PATH for an actual vendor installation.
+CLIENTS = {
+    'muse': (
+        '.config/muse',
+        'Muse Code 1.5.5',
+        (
+            '--json --prompt-file --permission-profile --preset --model --max-model-steps '
+            '--disable-shell --disable-write --disable-web-tools --disable-reminders '
+            '--disable-request-user-input --no-foreign-personal-context --no-session-log'
+        ),
+    ),
+    'agy': (
+        '.gemini/antigravity-cli',
+        '1.6.7',
+        (
+            '--sandbox --no-server --disable-slash-commands --model --settings --print '
+            '--print-timeout --input-format --output-format'
+        ),
+    ),
+    'opencode': ('.local/share/opencode', '1.19.6', '--format --title --model --pure'),
+    'kimi': ('.kimi-code', '2.12.0', '--model --prompt --stdin --output-format --agent-file'),
+    'vibe': (
+        '.vibe',
+        'vibe 3.2.10',
+        '--prompt --output --model --max-turns --approval-policy --disabled-tools --time-limit --output-dir',
+    ),
+    'kiro-cli': (
+        '.local/share/kiro-cli',
+        'kiro-cli 3.14.0',
+        '--v3 --no-interactive --trust-tools --agent --model --output-format',
+    ),
+    'devin': (
+        '.local/share/devin',
+        'devin 3000.18.13 (ff4183aacc5a)',
+        '--model --permission-mode --respect-workspace-trust --process-model --config --verbosity --print',
+    ),
+    'grok': (
+        '.grok',
+        'grok 1.0.122 (6601fc1d2a9d)',
+        (
+            '--model --max-turns --output-format --no-subagents --no-memory '
+            '--disable-web-search --tools --disallowed-tools --permission-mode --verbatim --prompt-file'
+        ),
+    ),
+}
+PROGRAM = Path(__file__).with_name('headless_fixture.py').read_text()
+TOKENS = {'muse': 75, 'agy': 75, 'opencode': 75, 'vibe': 26}
+
+
+class Provider(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers['Content-Length'])
+        assert 0 < n <= 1048576
+        assert 'Authorization' not in self.headers
+        packet = json.loads(self.rfile.read(n))
+        self.server.calls.append((self.path, packet['model'], packet['stream']))
+        if self.server.stall:
+            self.server.started.set()
+            self.server.release.wait(timeout=45)
+            return
+        rows = [
+            {
+                'choices': [
+                    {'index': 0, 'delta': {'role': 'assistant', 'content': '42'}, 'finish_reason': None}
+                ]
+            },
+            {'choices': [{'index': 0, 'delta': {}, 'finish_reason': 'stop'}]},
+            {'choices': [], 'usage': {'prompt_tokens': 70, 'completion_tokens': 5, 'total_tokens': 75}},
+        ]
+        base = {'id': 'fixture', 'model': 'worker', 'object': 'chat.completion.chunk', 'created': 12345}
+        chunks = [json.dumps(dict(base, **row)) for row in rows] + ['[DONE]']
+        data = ''.join('data: ' + chunk + '\n\n' for chunk in chunks).encode()
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/event-stream')
+        self.send_header('Content-Length', str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@unittest.skipUnless(platform.system() == 'Linux', 'requires Linux bubblewrap')
+class Headless(unittest.TestCase):
+    git = integration.Mission.git
+    unchanged = integration.Mission.unchanged
+    start = integration.Mission.start
+
+    def setUp(self):
+        integration.Mission.setUp(self)
+        self.policy = self.root / 'policy'
+        fake = patch.dict(os.environ, GOSH_SECRET='private-sentinel')
+        fake.start()
+        self.addCleanup(fake.stop)
+
+    def call(self, command, ok=True):
+        r = sp.run(
+            [integration.APP, *command.split()],
+            check=False,
+            cwd=self.root,
+            text=True,
+            capture_output=True,
+            timeout=45,
+        )
+        self.assertGreaterEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.returncode == 0, ok, (command, r.stdout, r.stderr))
+        for marker in ['private-sentinel', 'PRIVATE_FAILURE', 'PRIVATE_PARTIAL']:
+            self.assertNotIn(marker, r.stdout + r.stderr)
+        return r.stdout
+
+    def install(self, name, mode='ok'):
+        profile, version, flags = CLIENTS[name]
+        model = 'local/worker' if name == 'opencode' else 'worker'
+        if mode == 'flag':
+            flags = flags.replace('--model', '--model-old')
+        folder = self.root.parent
+        self.home = folder / profile
+        self.home.mkdir(parents=True)
+        (self.home / 'marker').write_text('private fixture')
+        if name == 'opencode':
+            self.server = ThreadingHTTPServer(('127.0.0.1', 0), Provider)
+            self.server.calls = []
+            self.server.stall = mode == 'stall'
+            self.server.started = threading.Event()
+            self.server.release = threading.Event()
+            self.addCleanup(self.server.server_close)
+            self.addCleanup(self.server.shutdown)
+            self.addCleanup(self.server.release.set)
+            threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
+            (self.policy / 'opencode-local').write_text(str(self.server.server_port))
+        else:
+            (self.policy / (name + '-home')).write_text(str(self.home))
+        args = (name, model, mode, profile, str(self.root), version, flags)
+        self.binary = folder / name
+        self.binary.write_text('#!/usr/bin/python3\n' + PROGRAM + f'\nmain(*{args!r})\n')
+        self.binary.chmod(0o700)
+        pin = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+        (self.policy / name).write_text(f'{self.binary} {pin}')
+        self.route = f'@{name} {model}'
+        (self.policy / 'coder').write_text(self.route)
+        (self.policy / 'finance').write_text(
+            'mission 400\nlead 100 100\ncoder 100 200\nadvisor 100 100\n'
+            'tokens 100 400\nrate.coder 1000 1000\n'
+        )
+        return self.route
+
+    def private(self, name):
+        self.assertEqual((self.home / 'marker').read_text(), 'private fixture')
+        self.assertFalse((self.home / 'new').exists())
+        if name == 'opencode':
+            self.assertEqual(self.server.calls, [('/v1/chat/completions', 'worker', True)])
+
+    def success(self, name):
+        self.install(name)
+        report = json.loads(self.call(f'clients probe {name} --json'))
+        info = next(row for row in report['clients'] if row['command'] == name)
+        self.assertEqual(info['compatibility'], 'flags-advertised')
+        self.assertEqual(info['authentication'], 'unknown')
+        self.assertEqual(info['cancellation'], 'controller-abort')
+        self.assertEqual(info['continuation'], 'fresh-session')
+        self.start()
+        self.call('run')
+        self.assertEqual(self.git('show', 'main:solution.txt'), '42')
+        status = json.loads(self.call('status --json'))
+        self.assertEqual(status['phase'], 'merged')
+        self.assertTrue(status['approvalCurrent'] and status['verificationCurrent'])
+        self.assertEqual(status['requests'], 3)
+        event = json.loads(self.call('usage --json'))['events'][1]
+        self.assertEqual(event['adapter'], '@' + name)
+        self.assertEqual(event['route']['model'], self.route.split()[1])
+        self.assertEqual(event['reportedTokens'], TOKENS.get(name))
+        self.assertEqual(event['estimatedMicrousd'], TOKENS.get(name))
+        self.assertEqual(event['reservedMicrousd'], 100)
+        self.assertIsNone(event['actualMicrousd'])
+        self.private(name)
+
+    def rejected(self, name, mode):
+        self.install(name, mode)
+        self.start()
+        output = self.call('step')
+        message = {
+            'error': 'exited 7',
+            'large': 'oversized client output',
+            'stderr': 'oversized diagnostics',
+        }.get(mode, 'Rejected invalid')
+        if mode == 'empty':
+            message = '@grok failed'
+        if mode == 'utf8':
+            message = 'Invalid or oversized client output'
+        if name == 'kiro-cli' and mode == 'identity':
+            message = 'Kiro issued a warning'
+        if mode.startswith('relay_'):
+            # Even a successful exit and valid transcript cannot replace the HTTP witness.
+            message = 'OpenCode did not complete exactly one valid local request'
+            self.assertNotIn('Installed command exited', output)
+            self.assertGreater(int((self.m / 'client-bytes-5').read_text()), 0)
+        self.assertIn(message, output)
+        self.assertEqual(json.loads(self.call('status --json'))['phase'], 'revision')
+        self.assertEqual((self.m / 'output-5').read_bytes(), b'')
+        self.assertFalse((self.m / 'source').exists())
+        event = json.loads(self.call('usage --json'))['events'][1]
+        self.assertEqual(event['reservedMicrousd'], 100)
+        if mode in ('relay_model', 'relay_missing', 'relay_path'):
+            self.assertEqual(self.server.calls, [])
+        else:
+            self.private(name)
+        self.unchanged()
+
+    def test_opencode_local_only(self):
+        self.install('opencode')
+        (self.policy / 'opencode-local').unlink()
+        (self.policy / 'opencode-home').write_text(str(self.home))
+        self.call('setup', False)
+        self.unchanged()
+
+    def test_opencode_stalled_provider_cancellation(self):
+        self.install('opencode', 'stall')
+        self.start()
+        with sp.Popen(
+            [integration.APP, 'run'], cwd=self.root, stdout=sp.PIPE, stderr=sp.PIPE, text=True
+        ) as child:
+            try:
+                self.assertTrue(self.server.started.wait(timeout=20))
+                self.assertIsNone(child.poll())
+                self.call('cancel')
+                out, err = child.communicate(timeout=12)
+                self.assertNotEqual(child.returncode, 0, (out, err))
+                self.assertFalse(self.server.release.is_set())
+            finally:
+                self.server.release.set()
+                if child.poll() is None:
+                    child.kill()
+        state = json.loads(self.call('status --json'))
+        self.assertEqual(state['phase'], 'cancelled')
+        self.assertEqual(state['requests'], 2)
+        self.assertEqual((self.m / 'output-5').read_bytes(), b'')
+        self.private('opencode')
+        self.unchanged()
+
+    def test_opencode_same_model_cannot_review(self):
+        route = self.install('opencode')
+        worker = self.install('devin')
+        (self.policy / 'coder').write_text(route)
+        (self.policy / 'advisor').write_text(worker)
+        self.call('setup', False)
+        (self.policy / 'advisor').write_text('@devin reviewer')
+        self.call('setup')
+        self.assertEqual(self.server.calls, [])
+        self.unchanged()
+
+    def test_opencode_same_model_cannot_lead(self):
+        self.install('opencode')
+        (self.policy / 'lead').write_text('@openai-local worker 11044')
+        self.call('setup', False)
+        (self.policy / 'lead').write_text('@openai-local planner 11044')
+        self.call('setup')
+        self.assertEqual(self.server.calls, [])
+        self.unchanged()
+
+    def test_cancel_active_stream(self):
+        self.install('devin', 'hold')
+        self.start()
+        with sp.Popen(
+            [integration.APP, 'run'], cwd=self.root, stdout=sp.PIPE, stderr=sp.PIPE, text=True
+        ) as child:
+            try:
+                until = time.monotonic() + 20
+                while not (self.m / 'client-bytes-5').exists() and time.monotonic() < until:
+                    if child.poll() is not None:
+                        self.fail(child.communicate())
+                    time.sleep(0.02)
+                status = json.loads(self.call('status --json'))
+                self.assertEqual(status['clientBytesReceived'], len('PRIVATE_PARTIAL\n'))
+                self.assertIn('bytes received', self.call('status'))
+                self.call('cancel')
+                out, err = child.communicate(timeout=12)
+                self.assertNotIn('PRIVATE_PARTIAL', out + err)
+                self.assertNotEqual(child.returncode, 0)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        self.assertEqual(json.loads(self.call('status --json'))['phase'], 'cancelled')
+        self.assertEqual((self.m / 'output-5').read_bytes(), b'')
+        self.unchanged()
+
+    def test_recovery(self):
+        self.install('grok', 'recover')
+        external = self.home / 'mode'
+        external.write_text('error')
+        self.start()
+        self.assertIn('exited 7', self.call('step'))
+        self.unchanged()
+        external.write_text('ok')
+        self.call('run')
+        self.assertEqual(self.git('show', 'main:solution.txt'), '42')
+        events = json.loads(self.call('usage --json'))['events']
+        self.assertEqual([event['role'] for event in events], ['lead', 'coder', 'coder', 'advisor'])
+        self.assertEqual([event['reservedMicrousd'] for event in events], [100] * 4)
+
+    def test_cap_prevents_retry(self):
+        self.install('devin', 'error')
+        self.start(caps='@devin 1')
+        self.assertIn('exited 7', self.call('step'))
+        self.assertIn('budget exhausted', self.call('run', False))
+        self.assertEqual(json.loads(self.call('status --json'))['requests'], 2)
+        self.unchanged()
+
+    def test_changed_binary(self):
+        self.install('muse')
+        self.start()
+        self.binary.write_text(self.binary.read_text() + '\n')
+        self.assertIn('pin', self.call('step'))
+        self.unchanged()
+
+    def test_incompatible_help(self):
+        self.install('kiro-cli', 'flag')
+        self.assertIn('unsupported-version', self.call('clients probe kiro-cli --json', False))
+        self.start()
+        self.assertIn('probe failed', self.call('step'))
+        self.unchanged()
+
+    def test_mixed_or_unpinned_route(self):
+        self.install('grok')
+        extra = self.policy / 'grok-local'
+        extra.write_text('12345')
+        self.call('setup', False)
+        extra.unlink()
+        (self.policy / 'coder').write_text('@grok AUTO')
+        self.call('setup', False)
+        self.unchanged()
+
+
+def cases():
+    for name in CLIENTS:
+        yield name, 'ok'
+        for mode in ['error', 'malformed', 'tool']:
+            yield name, mode
+        if name != 'devin':
+            yield name, 'identity'
+        if name not in ('kiro-cli', 'devin'):
+            yield name, 'duplicate'
+            yield name, 'truncate'
+        if name in TOKENS or name == 'grok':
+            yield name, 'usage'
+    for mode in ['escape', 'large', 'stderr']:
+        yield 'devin', mode
+    for mode in ['relay_missing', 'relay_model', 'relay_path', 'relay_repeat']:
+        yield 'opencode', mode
+    yield 'vibe', 'missing'
+    yield 'grok', 'empty'
+    yield 'devin', 'utf8'
+
+
+def scenario(name, mode):
+    def test(self):
+        if mode == 'ok':
+            self.success(name)
+        else:
+            self.rejected(name, mode)
+
+    return test
+
+
+for client, fault in cases():
+    setattr(Headless, f'test_{client.replace("-", "_")}_{fault}', scenario(client, fault))
+
+
+if __name__ == '__main__':
+    unittest.main()

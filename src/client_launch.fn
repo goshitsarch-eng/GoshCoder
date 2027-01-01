@@ -1,0 +1,149 @@
+package gosh.coder
+import std.process
+import std.text
+
+fn headlessArgs(&cmd process.Command, adapter String, model String, legacy bool) bool {
+    const provider = if adapter == "@agy" && exists("policy/agy-local") {
+        "\"modelProvider\":\"gemini\","
+    } else { "" }
+    match adapter {
+        "@opencode": clientArguments(&cmd, ["run", "--title", "Private", "--pure",
+                "--model", text.Copy(model), "--format", "json"])
+        "@kimi": clientArguments(&cmd, ["--prompt", "--stdin", "--model", text.Copy(model),
+                "--output-format", "stream-json", "--agent-file", "/agent.md"])
+        "@vibe": {
+            if legacy {
+                if !clientArguments(&cmd, ["--legacy-harness", "--agent", "ask"]) return false
+            } else if !clientArguments(&cmd, ["--model", text.Copy(model),
+                    "--approval-policy", "ask"]) {
+                return false
+            }
+            clientArguments(&cmd, ["--prompt", "--output", "streaming", "--max-turns", "1",
+                    "--disabled-tools", "*", "--time-limit", "90", "--output-dir", "/out"])
+        }
+        "@muse": clientArguments(&cmd, ["exec", "--preset", "empty", "--permission-profile",
+                ":read-only", "--max-model-steps", "1", "--json", "--prompt-file", "/prompt",
+                "--disable-shell", "--disable-write", "--disable-web-tools", "--disable-reminders",
+                "--disable-request-user-input", "--no-foreign-personal-context", "--no-session-log",
+                "--model", text.Copy(model)])
+        "@agy": clientArguments(&cmd, ["--no-server", "--sandbox",
+                "--disable-slash-commands", "--model", text.Copy(model), "--settings",
+                "{" + provider + "\"permissions\":{\"deny\":[\"command(*)\"," +
+                "\"read_file(*)\",\"write_file(*)\",\"read_url(*)\",\"mcp(*)\"]}}",
+                "--print-timeout", "100s", "--input-format", "stream-json", "--output-format",
+                "stream-json", "-p", ""])
+        "@kiro-cli": clientArguments(&cmd, ["chat", "--v3", "--no-interactive", "--trust-tools=",
+                "--agent", "goshcoder", "--model", text.Copy(model), "--output-format", "text"])
+        "@devin": clientArguments(&cmd, ["--model", text.Copy(model), "--permission-mode", "normal",
+                "--respect-workspace-trust", "false", "--process-model", "in-process", "--config",
+                "/configuration.json", "--verbosity", "0", "--print"])
+        "@grok": clientArguments(&cmd, ["--no-auto-update", "--model", text.Copy(model),
+                "--max-turns", "1",
+                "--output-format", "json", "--no-subagents", "--no-memory", "--disable-web-search",
+                "--tools", "read_file", "--disallowed-tools", "read_file,search_tool,use_tool",
+                "--permission-mode", "dontAsk", "--verbatim", "--prompt-file", "/prompt"])
+        _: false
+    }
+}
+
+fn runHeadless(
+    adapter String,
+    path String,
+    model String,
+    dir String,
+    seq u64,
+    prompt String,
+    schema String
+) outcome {
+    if exists("mission/stop") return failed()
+    var info = clientInfo { source = clientPolicy(adapter) path = text.Copy(path) }
+    inspectHeadless(&info, adapter)
+    if info.compatibility != "flags-advertised" || installedProgram(info.source) != path {
+        print("Client probe failed. Check the pinned version and required flags.")
+        return failed()
+    }
+    if schema != "" && info.structured != "advertised" {
+        print("Client does not advertise the requested schema option.")
+        return failed()
+    }
+    const legacy = adapter == "@vibe" && text.StartsWith(info.version, "2.")
+    if legacy && !exists("policy/vibe-local") {
+        print("Vibe 2 requires policy/vibe-local to pin the requested model.")
+        return failed()
+    }
+    const opts = process.Options {
+        WorkingDirectory = .None
+        InheritEnvironment = false
+        OutputLimit = 1048576
+    }
+    // Linux ties PDEATHSIG to the spawning thread. The SDK's Start worker
+    // exits immediately. Give bwrap a stable parent in the same process
+    // group, with a hard deadline even if the controller is killed.
+    const child = process.Open("/usr/bin/timeout", $opts) else { return failed() }
+    var cmd = child
+    if !clientArguments(&cmd, ["--foreground", "--signal=KILL", "120", "/usr/bin/bwrap"]) ||
+        !clientBox(&cmd, adapter, path) || !clientScopeValid(adapter, model) return failed()
+    const result = if adapter == "@opencode" {
+        guardedOpenCode($cmd, path, model, prompt, seq, dir)
+    } else { startHeadless($cmd, path, adapter, model, legacy, dir, prompt, seq, schema) }
+    return parsedClient(result, adapter, model, dir, seq, schema)
+}
+
+fn startHeadless(
+    $command own process.Command,
+    path String,
+    adapter String,
+    model String,
+    legacy bool,
+    dir String,
+    prompt String,
+    seq u64,
+    schema String
+) outcome {
+    var cmd = command
+    if schema != "" && adapter == "@muse" {
+        if !clientConfig(&cmd, dir + "/schema", "/schema.json", schema) return failed()
+    }
+    if !clientResources(&cmd, adapter, model, dir) ||
+        !clientArguments(&cmd, ["--remount-ro", "/", "--", insideClient(adapter, path)]) ||
+        !headlessArgs(&cmd, adapter, model, legacy) return failed()
+    if schema != "" {
+        const ok = if adapter == "@muse" {
+            clientArguments(&cmd, ["--output-schema", "/schema.json"])
+        } else { clientArguments(&cmd, ["--json-schema", text.Copy(schema)]) }
+        if !ok return failed()
+    }
+    const input = match adapter {
+        "@agy": "{\"event\":\"user\",\"message\":{\"content\":" + quote(prompt) + "}}\n"
+        "@muse" | "@grok": ""
+        _: text.Copy(prompt)
+    }
+    runClientStream($cmd, input, seq, adapter)
+}
+
+fn parsedClient(
+    result outcome,
+    adapter String,
+    model String,
+    dir String,
+    seq u64,
+    schema String
+) outcome {
+    if result.code != 0 || result.body == "" return failed()
+    const answer = match adapter {
+        "@muse": museResult(result.body, model, seq)
+        "@agy": agyResult(result.body, model, seq)
+        "@opencode": opencodeResult(result.body, model, seq)
+        "@kimi": kimiResult(result.body, model, seq)
+        "@vibe": vibeResult(result.body, meterFile(dir + "/meter/export.json"), model, seq)
+        "@kiro-cli": kiroResult(result.body, model, seq)
+        "@devin": devinResult(result.body, model, seq)
+        "@grok": grokResponse(result.body, model, seq, schema != "")
+        _: ""
+    }
+    if text.Trim(answer) == "" || schema != "" && !strictProposal(answer, schema) {
+        print("Rejected invalid or incomplete installed-client response.")
+        return failed()
+    }
+    outcome { code = 0 body = text.Copy(answer) }
+}

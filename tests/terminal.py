@@ -521,6 +521,26 @@ class Terminal(unittest.TestCase):
                          'http://127.0.0.1:18155/v1')
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_wizard_headless_routes(self):
+        self.project_routes()
+        opencode = self.client_pin('client/opencode')
+        grok = self.client_pin('client/grok')
+        self.see(b'Invalid value', b'1\ri'+b'j'*6+b'\rlocal/AUTO '+opencode+b' 18156\r')
+        self.see(b'Invalid value', b'\x15cloud/plan '+opencode+b' 18156\r')
+        self.see(b'Draft updated', b'\x15local/plan '+opencode+b' 18156\r')
+        self.see(b'Draft updated', b'2\ri'+b'j'*11+b'\rworker '+grok+b' 18157\r')
+        self.see(b'Strict JSON requested', b'\x07')
+        self.save_routes()
+        self.assertFalse((self.root.parent/'launched').exists())
+        for name, pin, port in [('opencode', opencode, '18156'), ('grok', grok, '18157')]:
+            self.assertEqual((self.policy/name).read_bytes(), pin)
+            self.assertEqual((self.policy/(name+'-local')).read_text(), port)
+        self.assertTrue((self.policy/'structured').exists())
+        roles = json.loads(self.cli_json('team'))['roles']
+        self.assertEqual(roles['lead']['route']['endpoint'], 'http://127.0.0.1:18156/v1')
+        self.assertEqual(roles['coder']['route']['endpoint'], 'http://127.0.0.1:18157/v1')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
     def test_wizard_rejects_stale_client_before_import(self):
         self.project_routes()
         pin = self.client_pin('client/agent')

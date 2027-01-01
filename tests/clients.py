@@ -58,7 +58,8 @@ esac
 
     def test_inventory_never_executes(self):
         client = self.fixture()
-        for name in ('codex', 'claude', 'gemini', 'copilot', 'muse', 'agy', 'opencode', 'kimi', 'vibe'):
+        for name in ('codex', 'claude', 'gemini', 'copilot', 'muse', 'agy', 'opencode', 'kimi', 'vibe',
+                     'kiro-cli', 'devin', 'grok'):
             (self.bin/name).symlink_to(client)
         rows = self.rows()
         self.assertEqual(len(rows), 12)
@@ -66,9 +67,9 @@ esac
         self.assertEqual(rows['vibe']['name'], 'Mistral Vibe')
         self.assertEqual(rows['agy']['name'], 'Antigravity')
         self.assertEqual(rows['muse']['name'], 'Muse Code')
-        self.assertEqual(rows['kimi']['compatibility'], 'no-adapter')
+        self.assertEqual({i['compatibility'] for i in rows.values()}, {'unverified'})
         self.assertTrue(all(i['authentication'] == 'unknown' for i in rows.values()))
-        self.assertEqual(sum(i['available'] for i in rows.values()), 9)
+        self.assertEqual(sum(i['available'] for i in rows.values()), 12)
         self.assertIn('Authentication unknown', self.call())
         self.assertFalse(self.log.exists())
 

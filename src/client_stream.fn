@@ -1,0 +1,135 @@
+package gosh.coder
+import std.process
+import std.bytes
+import std.text
+import std.parse
+
+// A prompt may exceed a pipe buffer. Feed, drain and reap concurrently.
+// Never publish model text, session handles or stderr before validation.
+task feedClient($input own process.Writer, $prompt String) bool {
+    var pipe = input
+    if prompt != "" {
+        const send = spawn process.Write($pipe, bytes.FromText(prompt))
+        const wrote = $send.wait()
+        const process.WriteOutcome { Writer Value } = wrote
+        pipe = Writer
+        Value else { return false }
+    }
+    pipe.Close()
+}
+
+task receiveClient($stream own process.Reader, seq u64) Option<String> {
+    var pipe = stream
+    const buffer = bytes.NewBuilder(8192) else { return .None }
+    var body = buffer
+    var size u64 = 0
+    var stamp u64 = 0
+    while true {
+        const pending = spawn process.Read($pipe, 16384)
+        const chunk = $pending.wait()
+        const process.ReadOutcome { Reader Value } = chunk
+        pipe = Reader
+        const option = Value else { return .None }
+        const data = option else { break }
+        const n = data.Len() else { return .None }
+        size += n
+        if size > 1048576 return .None
+        body.Write(data) else { return .None }
+        if seq > 0 && (stamp == 0 || size >= stamp + 4096) {
+            discard write(f"mission/client-bytes-${seq}", f"${size}")
+            stamp = size
+        }
+    }
+    const raw = body.Finish() else { return .None }
+    const content = raw.Text() else { return .None }
+    .Some(content)
+}
+
+task watchClient($control own process.Controller, $signal Receiver<bool>) bool {
+    var child = control
+    var inbox = signal
+    for i in 0..1200 {
+        if exists("mission/stop") break
+        select {
+            const done = inbox.receive(): {
+                if done return true
+                break
+            }
+            timeout 100.milliseconds: { continue }
+            else error: { discard error break }
+        }
+    }
+    discard child.Abort()
+    false
+}
+
+task clientDone($signal Sender<bool>, ok bool) void {
+    discard signal.send(ok)
+}
+
+fn runClientStream($cmd own process.Command, prompt String, seq u64, adapter String) outcome {
+    if exists("mission/stop") return failed()
+    const launch = spawn process.Start($cmd)
+    const child = $launch.wait() else { return failed() }
+    const process.Child { Stdin Stdout Stderr Controller Waiter } = child
+    const Channel { sender receiver } = channel<bool>(1)
+    const watch = spawn watchClient($Controller, $receiver)
+    const feed = spawn feedClient($Stdin, text.Copy(prompt))
+    const stdout = spawn receiveClient($Stdout, seq)
+    const stderr = spawn receiveClient($Stderr, 0)
+    const output = $stdout.wait()
+    const errorLog = $stderr.wait()
+    const sent = $feed.wait()
+    const exit = spawn process.Wait($Waiter)
+    const result = $exit.wait() else { return failed() }
+    const end = spawn clientDone($sender, sent)
+    $end.wait()
+    const completed = $watch.wait()
+    if exists("mission/stop") { print("Installed request cancelled.") return failed() }
+    if !completed || !sent { print("Client timed out or input delivery failed.") return failed() }
+    const code = result
+    const raw = output else { print("Invalid or oversized client output.") return failed() }
+    const errors = errorLog else { print("Invalid or oversized diagnostics.") return failed() }
+    if code == 0 && adapter == "@kiro-cli" && text.Trim(errors) != "" {
+        const note = text.Trim(errors)
+        if !text.StartsWith(note, "▸ Credits: ") || !text.Contains(note, "Time: ") ||
+            text.Contains(note, "\n") || text.Contains(text.Lower(note), "model") {
+            print("Kiro issued a warning. Verify the selected model.")
+            return failed()
+        }
+    }
+    if code != 0 { clientFailure(code, text.Lower(errors + raw)) }
+    outcome { code = code body = text.Copy(raw) }
+}
+
+fn clientFailure(code i32, msg String) void {
+    for marker in ["authenticat", "sign in", "sign-in", "not signed in", "unauthorized",
+        "log in", "not logged in", "login required", "login canceled", "missing meta credentials"] {
+        if text.Contains(msg, marker) {
+            print("Check vendor sign-in in the selected profile.")
+            return
+        }
+    }
+    if text.Contains(msg, "rate limit") || text.Contains(msg, "too many requests") {
+        print("Vendor rate limit reached. Check quota before retrying.")
+    } else if text.Contains(msg, "no ca certificates") {
+        print("Client could not load system CA certificates.")
+    } else if code == 124 || code == 137 {
+        print("Client exceeded its deadline or was killed.")
+    } else { print(f"Installed command exited ${code}.") }
+}
+
+fn clientProgress(s state) String {
+    if roleOf(s.phase) == "" return ""
+    const path = f"mission/client-bytes-${s.seq}"
+    if !exists(path) return ""
+    const n = parse.U64(read(path)) else { return "" }
+    if n > 1048576 return ""
+    f"${n}"
+}
+
+fn clientProgressJson(s state) String {
+    const size = clientProgress(s)
+    if size == "" return ""
+    ",\"clientBytesReceived\":" + size
+}

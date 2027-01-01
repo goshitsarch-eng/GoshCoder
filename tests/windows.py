@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import subprocess as sp
@@ -79,8 +80,8 @@ def exercise(options, server, root):
     else:
         dest = work.as_posix()
 
-    def cli(*args, cwd=work, expected=0):
-        proc = sp.run([*app,*args], cwd=cwd, capture_output=True, timeout=240)
+    def cli(*args, cwd=work, expected=0, env=None):
+        proc = sp.run([*app,*args], cwd=cwd, env=env, capture_output=True, timeout=240)
         out = proc.stdout.decode('utf-8')
         print(args[0], proc.returncode, out[:300], flush=True)
         if proc.returncode != expected:
@@ -104,11 +105,14 @@ def exercise(options, server, root):
     # Exercise the same workspacePath checks used when committing a wizard field.
     base_dir = dest.rsplit('/', 1)[0].replace('/', '\\')
     native = base_dir + r'\native path'
+    objective = 'Check e\u0301 東京 🧪 “π” and "quoted text".'
     for target, code in [(base_dir + r'\existing project\inside', 1), (native, 0)]:
-        cli('mission', target, 'trunk', 'Check the current setting.',
+        cli('mission', target, 'trunk', objective,
             '@json-field settings.json retries 0', f'@openai-local planner {port}',
             f'@openai-local worker {port}', 'settings.json', cwd=project, expected=code)
     assert not (project/'inside').exists()
+    assert (root/'native path'/'policy'/'objective').read_bytes() == objective.encode('utf-8')
+    print('PASS UTF-8 objective via Windows command line', flush=True)
     assert (root/'native path'/'policy'/'verify').read_text() == '@json-field settings.json retries 0'
     cli('mission', dest, 'trunk', 'Set retries to 3 and add a short notice.',
         '@json-field settings.json retries 3', f'@openai-local planner {port}',
@@ -131,9 +135,39 @@ def exercise(options, server, root):
     (work/'policy'/'files').write_bytes(b'settings.json\nnotice.txt\n')
     server.lock_test = lambda: cli('step', expected=3)
     cli('doctor')
+    # Windows can list launchers without executing an unsupported adapter.
+    launchers = root/'test clients'
+    launchers.mkdir()
+    (launchers/'muse.exe').write_bytes(options.app.read_bytes())
+    for name in ('opencode.cmd', 'agy.bat'):
+        (launchers/name).write_bytes(b'@echo called > called.txt\r\n')
+    (launchers/'kimi.exe').mkdir()
+    (work/'vibe.cmd').write_bytes(b'@echo called > called.txt\r\n')
+    env = os.environ.copy()
+    env['WINEPATH' if options.wine else 'PATH'] = '.;' + base_dir + r'\test clients'
+    for args, code in [((), 0), (('probe', 'opencode'), 1)]:
+        data = json.loads(cli('clients', *args, '--json', env=env, expected=code))
+        clients = {item['command']: item for item in data['clients']}
+        for name in ('opencode.cmd', 'agy.bat', 'muse.exe'):
+            item = clients[name.split('.')[0]]
+            assert item['installed'] and item['path'].endswith('/test clients/'+name), item
+            assert not item['available'] and item['compatibility'] == 'unsupported-host'
+        assert not clients['kimi']['installed'] and not clients['vibe']['installed']
+    assert not (work/'called.txt').exists() and not server.calls
+    print('PASS Windows PATH discovery without launching clients', flush=True)
     cli('setup')
     cli('step')
     cli('plan')
+    cli('pause')
+    cli('run', expected=9)
+    paused = json.loads(cli('status', '--json'))
+    assert paused['paused'] and paused['blocker'] == 'paused' and paused['phase'] == 'planned'
+    cli('resume', expected=7)
+    ready = json.loads(cli('status', '--json'))
+    assert not ready['paused'] and ready['phase'] == 'planned'
+    assert ready['event'] == paused['event'] and ready['requests'] == paused['requests'] == 1
+    assert len(server.calls) == 1
+    print('PASS pause, resume and authorization boundary', flush=True)
     cli('authorize')
     cli('run')
     state = json.loads(cli('status','--json'))

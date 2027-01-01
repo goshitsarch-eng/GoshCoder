@@ -4,14 +4,14 @@
 
 On Linux, start `goshcoder wizard` in a Git checkout or use `/setup` in the dashboard. The wizard copies the committed HEAD into a new private workspace. It leaves staged, unstaged and untracked files in the checkout. To start from a different branch or supply a larger scope, use the [project command](../CONFIGURATION.md).
 
-On Windows x64, use local HTTP servers or direct HTTPS. Installed clients are unavailable. Step 6 accepts a drive path such as `C:\Work\private.git` or `C:/Work/private.git`. Enter the path without quotes, even when it contains spaces. In step 7, use a content check without WSL or [configure Debian on WSL 2](../INSTALL.md) for Bash checks. Native console editing still needs validation on Windows hardware.
+On Windows x64, use local HTTP servers or direct HTTPS. The inventory can locate installed launchers. Windows cannot dispatch them. Step 6 accepts a drive path such as `C:\Work\private.git` or `C:/Work/private.git`. Enter the path without quotes, even when it contains spaces. In step 7, use a content check without WSL or [configure Debian on WSL 2](../INSTALL.md) for Bash checks. Native console editing still needs validation on Windows hardware.
 
 On macOS the wizard requires `/usr/bin/sandbox-exec`. Project verification is experimental and uses read-only snapshots. Importing a workspace leaves verification disabled. Read the [macOS limitations and consent instructions](../INSTALL.md) before enabling checks. Finish configuring the wizard first. Adding the consent file makes the advanced policy read-only in the wizard.
 
 Use Tab and Shift+Tab to change steps, or jump with a number. Page Up and Page Down move one screen. Home and End jump to the first and last rows, including in the provider picker. Press Enter to edit and Enter again to apply a field. **Two models are the recommended default.** Tab skips the two optional roles at steps 3 and 8. You can press **a** in the wizard to see both in Advanced team.
 
 1. **Engineering Lead**. Choose a [connection](#choose-a-connection). For a local server, enter its model ID and port separated by a space, such as `qwen-coder-3 18152` for a local OpenAI Chat server advertising that alias.
-2. **Coder**. Choose a different model, such as `qwen-coder-1.5 18151`. Ctrl+G requests strict JSON from a compatible local OpenAI Chat server or Codex. Use only trusted, unmetered local endpoints.
+2. **Coder**. Choose a different model, such as `qwen-coder-1.5 18151`. Ctrl+G requests strict JSON from a compatible local OpenAI Chat server, Codex, Muse or Grok. Use only trusted, unmetered local endpoints.
 3. **Advanced reviewer**. The Lead reviews in a fresh context by default. A separate Reviewer uses the `advisor` policy slot.
 4. **Mission**. Enter exact writable paths separated by spaces, such as `shapes.py README.md`. A leading minus permits deletion. Ctrl+T groups dependent changes into one assignment. Use Ctrl+E to [select read-only references](discovery.md#select-read-only-references). Press Down to edit the objective.
 5. **Budget**. Set the request limit, including retries. The default is 24. Use Ctrl+B for spending and Ctrl+L for [HTTPS limits](#set-spending-limits). The project deadline is four hours from setup. Before importing, Ctrl+P cycles through economy, balanced, quality, sustained and the original policy defaults. Inspect the revision limits and review frequency. Selecting a profile leaves the request cap unchanged.
@@ -39,6 +39,7 @@ In a new checkout draft, press Enter on a role. Use the arrows, **j** and **k**,
 | Codex or Claude Code | Model, absolute executable path and lowercase SHA-256 |
 | Gemini CLI on Linux | Model, path to `bundle/gemini.js`, SHA-256 and absolute path to `.gemini` |
 | GitHub Copilot CLI on Linux | Model, executable path, SHA-256 and absolute path to `.copilot` or a loopback server port |
+| [Additional Linux clients](../PROVIDERS.md#additional-linux-clients) | Model, executable path, SHA-256 and the supported vendor directory or port. OpenCode requires `local/MODEL` and a port. |
 
 For installed clients, use canonical paths without spaces. Sign in with the vendor directly if required. Ctrl+S checks the executable hash before importing. Reusing a client requires the same pin and profile for all roles. The picker cannot verify account access, model availability or subscription terms. Consult the [client requirements](../PROVIDERS.md) before planning.
 

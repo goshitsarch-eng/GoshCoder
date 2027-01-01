@@ -42,6 +42,8 @@ ifeq ($(shell uname -s),Linux)
 	python3 tests/regional.py
 	python3 tests/inference.py
 	python3 tests/installed_box.py
+	python3 tests/headless.py
+	python3 tests/headless_schema.py
 	python3 tests/worktrees.py
 	python3 tests/parallel.py
 	python3 tests/criteria.py

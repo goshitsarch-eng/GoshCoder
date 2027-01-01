@@ -1,0 +1,161 @@
+package gosh.coder
+import std.json
+import std.split
+import std.text
+
+fn kimiAnnouncement(&fields json.Object) bool {
+    if clientText(&fields, "role") != "meta" return false
+    if clientText(&fields, "type") != "system.version" return false
+    const version = versionNumber(clientText(&fields, "version"))
+    text.StartsWith(version, "2.")
+}
+
+fn kimiDone(&fields json.Object) bool {
+    if clientText(&fields, "role") != "meta" return false
+    if clientText(&fields, "type") != "session.resume_hint" return false
+    const session = clientText(&fields, "session_id")
+    // The rendered hint and command are never executed or reused.
+    discard fields.Take("command")
+    discard fields.Take("content")
+    text.Trim(session) != ""
+}
+
+fn kimiEnvelope(&fields json.Object, model String) bool {
+    if const value = fields.Take("model") {
+        match value { Text(name): { if name != model return false } _: { return false } }
+    }
+    fields.Len() == 0
+}
+
+fn kimiMeta(&fields json.Object, step u64) bool {
+    if step == 0 return kimiAnnouncement(&fields)
+    step == 2 && kimiDone(&fields)
+}
+
+// Kimi 2.x writes one version announcement, one assistant message and a
+// resume hint. Hook output, retry frames and calls cannot substitute for a
+// final answer. Kimi does not include token counters in this stream.
+fn kimiResult(raw String, model String, seq u64) String {
+    discard seq
+    var step u64 = 0
+    var answer = ""
+    for line in split.Lines(raw) {
+        if line == "" continue
+        const item = json.Parse(line) else { return "" }
+        var fields = match item { Object(data): data _: { return "" } }
+        if step == 1 {
+            if clientText(&fields, "role") != "assistant" return ""
+            answer = clientText(&fields, "content")
+        } else if !kimiMeta(&fields, step) { return "" }
+        if !kimiEnvelope(&fields, model) return ""
+        step += 1
+    }
+    if step != 3 return ""
+    answer
+}
+
+fn vibeNull(&fields json.Object, key String) bool {
+    const value = fields.Take(key) else { return false }
+    match value { Null: true _: false }
+}
+
+fn vibeMessage(&fields json.Object) String {
+    var blocks = match clientField(&fields, "content") { Array(list): list _: { return "" } }
+    if blocks.Len() != 1 return ""
+    const next = blocks.PopFront() else { return "" }
+    var block = match next { Object(data): data _: { return "" } }
+    if clientText(&block, "type") != "text" || block.Len() != 1 return ""
+    clientText(&block, "text")
+}
+
+fn vibeUsage(&report json.Object, seq u64) bool {
+    var usage = match clientField(&report, "usage") { Object(data): data _: { return false } }
+    const input = clientCount(&usage, "input_tokens") else { return false }
+    const output = clientCount(&usage, "output_tokens") else { return false }
+    const cached = optionalCount(&usage, "cached_input_tokens") else { return false }
+    const total = clientCount(&usage, "total_tokens") else { return false }
+    if total != input + output || cached > input return false
+    if total == 0 return true
+    recordTokens(seq, tokenPair { input = input output = output })
+}
+
+fn vibeCompleted(&fields json.Object, modern bool, user bool, previous String) bool {
+    if clientText(&fields, "generationStatus") != "completed" ||
+        clientText(&fields, "type") != "message" return false
+    if user {
+        if clientText(&fields, "role") != "user" ||
+            clientText(&fields, "source") != "turn_start" || !vibeNull(&fields, "inputEntryId") {
+            return false
+        }
+        if modern && !vibeNull(&fields, "outcome") return false
+    } else {
+        if clientText(&fields, "role") != "assistant" return false
+        if modern {
+            if clientText(&fields, "inputEntryId") != previous ||
+                clientText(&fields, "source") != "harness" return false
+            var status = match clientField(&fields, "outcome") {
+                Object(data): data
+                _: { return false }
+            }
+            if clientText(&status, "type") != "committed" || status.Len() != 0 return false
+        } else if !vibeNull(&fields, "inputEntryId") || !vibeNull(&fields, "source") {
+            return false
+        }
+    }
+    for key in ["createdAt", "updatedAt", "userDisplayContent", "relatedEntryId"] {
+        discard fields.Take(key)
+    }
+    fields.Len() == 0
+}
+
+// Use only the terminal export from this invocation. A completed message by
+// itself does not establish a successful run. Capture valid usage even on
+// a subsequent rejection, leaving the original reservation intact.
+fn vibeResult(raw String, meter String, model String, seq u64) String {
+    const root = json.Parse(meter) else { return "" }
+    var report = match root { Object(data): data _: { return "" } }
+    const schema = clientCount(&report, "schema_version") else { return "" }
+    const version = clientText(&report, "vibe_version")
+    const modern = text.StartsWith(version, "3.")
+    if schema != 1 || versionNumber(version) == "" ||
+        (!modern && !text.StartsWith(version, "2.")) return ""
+    var config = match clientField(&report, "config") { Object(data): data _: { return "" } }
+    if clientText(&config, "active_model") != model || !vibeUsage(&report, seq) return ""
+    const code = clientCount(&report, "exit_code") else { return "" }
+    if code != 0 || clientText(&report, "outcome") != "finished" ||
+        !vibeNull(&report, "stop_reason") || !vibeNull(&report, "error") return ""
+    const session = clientText(&report, "session_id")
+    if session == "" return ""
+    if modern {
+        const steps = clientCount(&report, "steps") else { return "" }
+        if steps != 1 return ""
+    } else if !vibeNull(&report, "steps") { return "" }
+    vibeFrames(raw, session, modern)
+}
+
+fn vibeFrames(raw String, session String, modern bool) String {
+    var turn = ""
+    var previous = ""
+    var answer = ""
+    for line in split.Lines(raw) {
+        if line == "" continue
+        if answer != "" return ""
+        const frame = json.Parse(line) else { return "" }
+        var fields = match frame { Object(data): data _: { return "" } }
+        const id = clientText(&fields, "id")
+        const current = clientText(&fields, "turnId")
+        if clientText(&fields, "sessionId") != session || id == "" || current == "" return ""
+        const message = vibeMessage(&fields)
+        if text.Trim(message) == "" || !vibeCompleted(&fields, modern, previous == "", previous) {
+            return ""
+        }
+        if previous == "" {
+            previous = text.Copy(id)
+            turn = text.Copy(current)
+        } else {
+            if previous == id || turn != current return ""
+            answer = text.Copy(message)
+        }
+    }
+    answer
+}

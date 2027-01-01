@@ -1,0 +1,75 @@
+package gosh.coder
+import std.json
+import std.split
+
+fn schemaRoute(spec String) bool {
+    const route = split.Fields(spec)
+    if len(route) < 2 return false
+    match route[0] {
+        "@openai-local" | "@codex" | "@muse" | "@grok": true
+        _: false
+    }
+}
+
+fn headlessSchema(role String, focus String) String {
+    if role != "coder" || focus == objectionScope || !projectMode() ||
+        !exists("policy/structured") return ""
+    if spliceMode() return spliceSchema()
+    schemaFor(focus)
+}
+
+// All controller proposal schemas have string or nullable string leaves.
+// Validate the complete required set even if the vendor exits successfully.
+fn strictProposal(response String, spec String) bool {
+    const root = json.Parse(response) else { return false }
+    var files = match root { Object(data): data _: { return false } }
+    const request = json.Parse(spec) else { return false }
+    var schema = match request { Object(data): data _: { return false } }
+    var props = match clientField(&schema, "properties") {
+        Object(items): items
+        _: { return false }
+    }
+    if props.Len() == 0 || props.Len() != files.Len() return false
+    while props.Len() > 0 {
+        const path = props.FirstKey() else { return false }
+        const field = files.Take(path) else { return false }
+        var rule = match clientField(&props, path) { Object(data): data _: { return false } }
+        match field {
+            Text(value): { discard value }
+            Null: {
+                match clientField(&rule, "type") {
+                    Array(items): { discard items }
+                    _: { return false }
+                }
+            }
+            _: { return false }
+        }
+    }
+    true
+}
+
+fn matchingProposal(response String, $declared json.Value) bool {
+    const raw = json.Parse(response) else { return false }
+    var fields = match raw { Object(data): data _: { return false } }
+    var other = match declared { Object(data): data _: { return false } }
+    if fields.Len() != other.Len() return false
+    while fields.Len() > 0 {
+        const path = fields.FirstKey() else { return false }
+        const x = other.Take(path) else { return false }
+        const y = fields.Take(path) else { return false }
+        const first = json.Stringify($x) else { return false }
+        const second = json.Stringify($y) else { return false }
+        if first != second return false
+    }
+    true
+}
+
+fn grokSchemaFields(&fields json.Object, response String, strict bool) bool {
+    for key in ["structuredOutput", "structured_output"] {
+        if const value = fields.Take(key) {
+            if !strict || !matchingProposal(response, $value) return false
+        } else if strict { return false }
+    }
+    if const err = fields.Take("structuredOutputError") { discard err return false }
+    true
+}

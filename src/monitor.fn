@@ -131,6 +131,8 @@ fn progressJson(s state, valid bool) String {
 }
 
 fn showProgress(s state) void {
+    const received = clientProgress(s)
+    if received != "" { print("Installed client stream   " + received + " bytes received") }
     const detail = assignmentText(s)
     if detail != "" { print(detail) }
 }

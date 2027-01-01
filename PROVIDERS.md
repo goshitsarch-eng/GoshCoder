@@ -328,9 +328,9 @@ The inventory looks for Codex (`codex`), Claude Code (`claude`), Muse Code
 (`muse`), Gemini CLI (`gemini`), GitHub Copilot CLI (`copilot`), Antigravity
 (`agy`), OpenCode (`opencode`), Kimi Code CLI (`kimi`), Mistral Vibe (`vibe`),
 Kiro CLI (`kiro-cli`), Devin CLI (`devin`) and Grok Build (`grok`).
-This build can dispatch Codex and Claude Code, plus Gemini CLI and
-GitHub Copilot CLI on Linux.
-Other entries show `no-adapter` even when installed. Authentication remains
+Linux supports all twelve dispatch routes. macOS supports Codex and
+Claude Code. On Windows, PATH discovery reports local launchers as
+`unsupported-host` and leaves them unavailable for dispatch. Authentication remains
 unknown for all clients. Neither inventory nor inspection checks sign-in.
 
 Review the client **and the policy in a trusted workspace** before
@@ -343,6 +343,11 @@ Append `--json` for machine-readable results.
 | `goshcoder clients probe claude` | `policy/claude` | `--version`, `--help` |
 | `goshcoder clients probe gemini` | `policy/gemini` | `--version`, `--help` |
 | `goshcoder clients probe copilot` | `policy/copilot` | `--version`, `--help` |
+
+For the [additional Linux clients](#additional-linux-clients), use
+`goshcoder clients probe COMMAND` with a pin in `policy/COMMAND`.
+The probe uses `--version` and help for `muse exec`, `opencode run`,
+`kiro-cli chat` or the top-level executable. Each has a 20-second limit.
 
 Only the selected row uses the pin. Other rows show passive PATH matches.
 Codex and Claude probes allow three seconds per invocation. Gemini and
@@ -362,13 +367,13 @@ Choose a trusted installation that others cannot modify.
 
 The probe exits with status 1 if it cannot establish base flag support.
 Help text cannot verify runtime behavior or read-only enforcement.
-All four adapters have a 120-second invocation deadline. Pausing or cancelling
+The four adapters in the inspection table have a 120-second invocation deadline. Pausing or cancelling
 a mission can wait for the current call. Each call starts fresh.
 
 ## Use an installed client
 
 Set each explicit installed role to `@codex MODEL`, `@claude MODEL`,
-`@gemini-cli MODEL` or `@copilot MODEL`.
+`@gemini-cli MODEL` or `@copilot MODEL`. The [additional Linux clients](#additional-linux-clients) use `@COMMAND MODEL`.
 For example, put `@claude CLAUDE_MODEL_ID` in `policy/lead` and
 `@codex CODEX_MODEL_ID` in `policy/coder`, substituting exact model IDs.
 Swap the routes to reverse the roles. Leave `policy/advisor` absent
@@ -553,6 +558,111 @@ serves synthetic replies over loopback. Gemini CLI 0.74.1 planned and
 reviewed, and GitHub Copilot CLI 1.0.129 supplied the replacement.
 No tools were offered to the fixture. Live subscription sessions, actual
 model reasoning and account charges remain unverified.
+
+### Additional Linux clients
+
+These adapters require Linux user and mount namespaces, a merged `/usr`,
+`/usr/bin/bwrap`, GNU `/usr/bin/timeout` and a trusted installation.
+The controller supplies an empty working directory. Neither the checkout
+nor mission files are mounted. Each client sees the system runtime under
+`/usr`. Keep private data, profiles and projects outside system directories.
+
+Set a role to `@COMMAND MODEL` and use an exact model ID. For example, to
+configure OpenCode as Coder in an existing, uninitialized workspace with
+a different Lead, substitute the trusted binary path, reviewed lowercase
+digest, model name and unmetered server port in these commands.
+
+```sh
+printf '%s %s\n' /absolute/path/to/opencode REVIEWED_SHA256 >policy/opencode
+printf '%s\n' 18151 >policy/opencode-local
+printf '%s\n' '@opencode local/worker' >policy/coder
+goshcoder clients probe opencode --json
+goshcoder team --json
+```
+
+For each command, write **one** connection file. A profile requires
+`policy/COMMAND-home` containing the canonical absolute vendor directory
+ending in the suffix shown below. Sign in through the vendor on the host.
+The overlay discards changes, including refreshed tokens, on exit.
+OS keyrings and browser sign-in prompts may be unavailable. No environment
+credentials, arbitrary home directory or account content enter the controller.
+The vendor process can read its selected profile. Use a dedicated account
+directory without plugins, hooks or automatic tools.
+
+For a supported local route, write only a decimal port from 1024 through
+65535 in `policy/COMMAND-local`. This supplies a temporary configuration
+without the account mount. Use a trusted loopback service. Dispatch shares
+the host network, including for local routes. Endpoint configuration does
+not restrict network access. Only the help and version probes run without
+a network. The optional contract tests below isolate the entire network.
+
+| Command and exercised version | Profile suffix | Local service | Input and accepted response | Usage |
+| --- | --- | --- | --- | --- |
+| `muse` 1.5.5 | `/.config/muse` | None | Read-only prompt file, exec JSONL with matching deltas and final answer | Required for a model answer |
+| `agy` 1.6.7 | `/.gemini/antigravity-cli` | Gemini API | One JSONL user message, matching completed steps and final response | Required |
+| `opencode` 1.19.6 | None | Chat Completions | Standard input, JSON events with matching session and message IDs | Required |
+| `kimi` 2.12.0 | `/.kimi-code` | Chat Completions | Standard input, version, assistant and resume hint | Unknown |
+| `vibe` 3.2.10 and 2.26.1 | `/.vibe` on 3.x | Chat Completions | Standard input, streaming JSON and matching private export | Unknown if counters are all zero |
+| `kiro-cli` 3.14.0 | `/.local/share/kiro-cli` | None | V3 non-interactive chat, plain text | Unknown |
+| `devin` 3000.18.13 | `/.local/share/devin` | None | Standard input and print mode, plain text | Unknown |
+| `grok` 1.0.122 | `/.grok` | Chat Completions | Read-only prompt file, one JSON result with model and turn counts | Aggregate unknown |
+
+Use the standalone binaries. For Vibe use an isolated virtual environment
+with a system Python, pin its canonical `bin/vibe` entry point and keep
+the whole environment private. The entry point digest does not cover the
+interpreter or dependencies. The sandbox mounts the virtual environment
+read-only. Vibe 2 uses the legacy harness and requires a local port.
+
+**Capabilities and costs.** The probe distinguishes vendor switches
+(`vendorSchemaFlag`, `vendorResumeFlag`) from controller behavior
+(`structured`, `continuation`). Fresh sessions prevent inherited tools,
+old permissions or earlier reasoning from affecting a different assignment.
+Resume a mission with the controller journal. Vendor sessions are never
+resumed. A CLI flag alone cannot prove authentication, exact model routing
+or tool exclusion. Kiro and Devin return plain text. Kimi and OpenCode can
+omit the model in the answer. Antigravity can map a requested alias to
+a preview model. Antigravity and Vibe 3 still advertise tools in some
+versions. The sandbox prevents direct project writes, and observed tool
+events in supported structured streams are rejected.
+
+For project Coders, `policy/structured` requests a proposal schema with
+Grok or Muse when the corresponding flag is advertised. Muse requires
+the Meta provider. The controller checks the required fields and types.
+Grok must also return matching structured and text results. Antigravity's
+schema mode can initiate extra turns and is disabled here.
+
+OpenCode requires `local/MODEL`. Its local HTTP relay accepts one bounded
+Chat Completions POST for that model. A repeated request fails the call.
+Direct profiles are disabled because a malformed stream triggered repeated
+model calls even with SDK retries disabled. Grok generates a separate
+session title. Reserve for that extra call. One reservation counts a client
+invocation and can include multiple internal service calls. Choose vendor
+limits separately and treat missing usage as unknown.
+
+The controller drains stdout and stderr concurrently with a 1 MiB cap on
+each, exposes only byte counts during the call in `status --json`, and
+validates the answer before use. A stop request aborts an active process
+group. Allow time for a probe or digest check already in progress. A stable
+supervisor limits a request to 120 seconds even after an abrupt controller
+exit. A provider may still process an interrupted request.
+
+**Verification.** The Linux suite exercises all eight with executable
+fixtures and real isolation. These optional checks use real vendor binaries
+and a scripted local responder or an empty profile. Run from the source
+root with trusted binaries. No paid service or signed-in profile is used.
+
+```sh
+python3 tests/headless_contract.py kimi=/path/kimi opencode=/path/opencode
+python3 tests/headless_contract.py --fault malformed opencode=/path/opencode
+python3 tests/headless_contract.py --fault limit opencode=/path/opencode
+python3 tests/headless_contract.py --structured agy=/path/agy grok=/path/grok
+python3 tests/headless_contract.py grok=/path/grok vibe=/path/venv/bin/vibe
+python3 tests/headless_contract.py devin=/path/devin
+python3 tests/headless_contract.py kiro-cli=/path/kiro-cli
+python3 tests/headless_contract.py muse=/path/muse
+```
+
+Hosted model execution and account refresh have not been verified.
 
 ## Set limits and reconcile charges
 

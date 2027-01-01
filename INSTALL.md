@@ -4,7 +4,7 @@ The current preview has been built and exercised on Debian 13 x86-64 as a non-ro
 
 ## Build from source
 
-On Linux, install Git, Bash, GNU Make, GCC, Python 3.13, curl, shasum, diff, grep and bubblewrap. On Debian the packages include `build-essential git python3 curl libdigest-sha-perl diffutils grep bubblewrap`. For CMake workers use CMake 3.22 or newer. Install [Foundation SDK 1.7.11](https://github.com/mirkobrombin/foundation-lang/releases/tag/v1.7.11) for your host. Verify the release checksum and put the extracted SDK's `bin` directory on PATH. Keep the rest of the SDK beside it.
+On Linux, install Git, Bash, GNU Make, GCC, Python 3.13, curl, shasum, diff, grep, coreutils, CA certificates and bubblewrap. On Debian the packages include `build-essential git python3 curl libdigest-sha-perl diffutils grep coreutils ca-certificates bubblewrap`. For CMake workers use CMake 3.22 or newer. Install [Foundation SDK 1.7.11](https://github.com/mirkobrombin/foundation-lang/releases/tag/v1.7.11) for your host. Verify the release checksum and put the extracted SDK's `bin` directory on PATH. Keep the rest of the SDK beside it.
 
 ```sh
 foundationc --version

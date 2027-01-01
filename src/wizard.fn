@@ -129,7 +129,7 @@ fn shownRole(value String) String {
     if spec == "@native" return "Native executable"
     if routeValid(spec) return spec
     const parts = split.Fields(spec)
-    if len(parts) == 2 && installedAdapter(parts[0]) && validSegment(parts[1]) return spec
+    if len(parts) == 2 && installedAdapter(parts[0]) && clientModel(parts[0], parts[1]) return spec
     if len(parts) == 3 && approvedOrigin(parts[0], parts[2]) &&
         validName(text.Replace(parts[1], ":", "_")) {
         return parts[0] + " " + parts[1] + " " + parts[2]
@@ -149,9 +149,8 @@ fn reviewDraft(d draft) String {
     if d.previous == "" return "Read only / active mission or advanced policy"
     if d.base == "" return "Open a bare repository with a local main branch"
     if d.source != "" && d.workspace == "" return "Step 6 / choose a new workspace"
-    if d.source != "" && d.strictOutput && !text.StartsWith(d.coder, "@openai-local ") &&
-        !text.StartsWith(d.coder, "@codex ") {
-        return "Step 2 / structured output needs local Chat or Codex"
+    if d.source != "" && d.strictOutput && !schemaRoute(d.coder) {
+        return "Step 2 / choose a schema-capable Coder"
     }
     if !validName(d.file) return "Step 4 / choose a valid file path"
     if text.Trim(d.objective) == "" return "Step 4 / enter the objective"

@@ -14,7 +14,7 @@ fn help() i32 {
     print("  Recheck   reconcile /ABSOLUTE/NEW/WORKSPACE  (after source changes)")
     print("  Combine   parallel WORKERS /ABSOLUTE/CHILD1 /ABSOLUTE/CHILD2 ...")
     print("  Routes    doctor  team  providers  models")
-    print("            clients [probe [codex|claude|gemini|copilot]] [--json]")
+    print("            clients [probe [COMMAND]] [--json]")
     print("  Start     wizard  setup  step  plan  config  authorize")
     print("  Profile   profile economy|balanced|quality|sustained|custom   (before setup)")
     print("  Discuss   ask QUESTION | ask - | ask @FILE   conversation [--json]")
@@ -71,7 +71,7 @@ fn statusJson() i32 {
         ",\"verificationCurrent\":" + tested + ",\"approvalCurrent\":" + approved +
         ",\"actualMicrousd\":" + charges.actual +
         ",\"reservedMicrousd\":" + reservedJson(s) +
-        progressJson(s, valid == "true") +
+        progressJson(s, valid == "true") + clientProgressJson(s) +
         ",\"cost\":null,\"policyMatches\":" + valid + "}"
     print(data)
     0

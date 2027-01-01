@@ -26,8 +26,9 @@ fn optionalName(value String) String {
 }
 
 fn usageEndpoint(i u64, parts [String]) String {
-    if len(parts) == 2 && parts[0] == "@copilot" && exists("policy/copilot-local") {
-        const port = copilotPort(read("policy/copilot-local"))
+    if len(parts) == 2 && localClient(parts[0]) && exists(clientPolicy(parts[0]) + "-local") {
+        const port = copilotPort(read(clientPolicy(parts[0]) + "-local"))
+        if port != "" && parts[0] == "@agy" return "http://127.0.0.1:" + port + "/v1beta"
         if port != "" return "http://127.0.0.1:" + port + "/v1"
     }
     if len(parts) != 3 || !transportKnown(parts[0]) return ""

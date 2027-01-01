@@ -62,7 +62,10 @@ fn transferPolicy(dest String, goal String) bool {
         "structured", "single-task", "context", "library", "attachments", "stream",
         "revisions", "arbitrations", "review-every", "profile", "resolve-first", "splice",
         "codex", "claude", "gemini", "gemini-home", "gemini-node", "copilot", "copilot-home",
-        "copilot-local", "apple-project", "inference"] {
+        "copilot-local", "muse", "muse-home", "agy", "agy-home", "agy-local", "opencode",
+        "opencode-home", "kimi", "kimi-home", "vibe", "vibe-home", "kiro-cli", "kiro-cli-home",
+        "devin", "devin-home", "grok", "grok-home", "grok-local", "kimi-local", "vibe-local",
+        "opencode-local", "apple-project", "inference"] {
         const path = "policy/" + name
         if !exists(path) continue
         const kind = fs.Kind(path) else { return false }

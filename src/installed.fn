@@ -13,6 +13,10 @@ fn installedAdapter(adapter String) bool {
 }
 
 fn clientPolicy(adapter String) String {
+    if headless(adapter) {
+        const name = text.Cut(adapter, "@") else { return "" }
+        return "policy/" + name.After
+    }
     if adapter == "@copilot" return "policy/copilot"
     if adapter == "@gemini-cli" return "policy/gemini"
     if adapter == "@claude" return "policy/claude"
@@ -33,7 +37,9 @@ fn verifyInstalledPin(line String) String {
     match kind { File: {} _: { return "" } }
     const executable = fs.IsExecutable(actual) else { return "" }
     if !executable return ""
-    const result = execute("/usr/bin/shasum", ["-a", "256", text.Copy(actual)], 15000)
+    const result = if hostPlatform() == 2 && exists("/usr/bin/sha256sum") {
+        execute("/usr/bin/sha256sum", ["--", text.Copy(actual)], 15000)
+    } else { execute("/usr/bin/shasum", ["-a", "256", text.Copy(actual)], 15000) }
     if result.code != 0 || !text.StartsWith(result.body, config[1] + " ") return ""
     actual
 }
@@ -108,7 +114,8 @@ fn runCodex(client String, model String, dir String, role String, seq u64, focus
 
 fn installedCall(role String, input String, config String, seq u64, focus String) outcome {
     const parts = split.Fields(config)
-    if len(parts) != 2 || !validSegment(parts[1]) || instruction(role) == "" return failed()
+    if len(parts) != 2 || !clientModel(parts[0], parts[1]) ||
+        instruction(role) == "" return failed()
     const binary = installedProgram(clientPolicy(parts[0]))
     if binary == "" {
         print("Check the installed client path and SHA-256 pin in " + clientPolicy(parts[0]))
@@ -118,7 +125,9 @@ fn installedCall(role String, input String, config String, seq u64, focus String
     const path = dir + "/prompt"
     const request = assignmentGuide(role, focus) + "\nDo not use tools.\n" + input
     const result = if !write(path, request) { failed() }
-    else if boxedAdapter(parts[0]) {
+    else if headless(parts[0]) {
+        runHeadless(parts[0], binary, parts[1], dir, seq, request, headlessSchema(role, focus))
+    } else if boxedAdapter(parts[0]) {
         invokeBoxed(parts[0], binary, parts[1], dir, seq)
     } else if parts[0] == "@claude" { runClaude(binary, parts[1], dir, seq) }
     else { runCodex(binary, parts[1], dir, role, seq, focus) }

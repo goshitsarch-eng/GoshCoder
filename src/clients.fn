@@ -16,6 +16,10 @@ struct clientInfo {
     structured String = "unknown"
     readOnly String = "unknown"
     usage String = "unknown"
+    format String = "unknown"
+    input String = "unknown"
+    resumeFlag String = "unknown"
+    schemaFlag String = "unknown"
     cancellation String = "unknown"
     continuation String = "unknown"
 }
@@ -179,6 +183,12 @@ fn pinnedInspection(command String) clientInfo {
     info.path = text.Copy(path)
     info.available = true
     info.compatibility = "probe-failed"
+    if headless("@" + command) {
+        if lockWorkspace() != 1 return info
+        inspectHeadless(&info, "@" + command)
+        if !finishChildren() { info.compatibility = "cleanup-failed" }
+        return info
+    }
     if command == "copilot" || command == "gemini" {
         if lockWorkspace() != 1 return info
         inspectBoxed(&info, command)
@@ -201,15 +211,23 @@ fn clientRow(command String, c clientInfo) String {
         ",\"authentication\":\"unknown\",\"structured\":" + quote(c.structured) +
         ",\"readOnly\":" + quote(c.readOnly) + ",\"usage\":" + quote(c.usage) +
         ",\"cancellation\":" + quote(c.cancellation) + ",\"continuation\":" +
-        quote(c.continuation) + "}"
+        quote(c.continuation) + ",\"input\":" + quote(c.input) +
+        ",\"responseFormat\":" + quote(c.format) +
+        ",\"vendorResumeFlag\":" + quote(c.resumeFlag) +
+        ",\"vendorSchemaFlag\":" + quote(c.schemaFlag) + "}"
 }
 
 fn describeClient(command String, c clientInfo) void {
-    const state = if c.available { "executable" } else if c.path != "" { "not executable" }
+    const state = if c.compatibility == "unsupported-host" && c.path != "" { "launcher found" }
+    else if c.available { "executable" } else if c.path != "" { "not executable" }
     else { "not found" }
     print(cell(clientName(command), 20) + cell(command, 11) + cell(state, 16) + c.compatibility)
     if c.path != "" { print("  " + safe(c.path, 256)) }
     if c.source == "PATH" return
+    if headless("@" + command) {
+        print("  Input " + c.input + "  Output " + c.format +
+            "  Vendor resume " + c.resumeFlag + "  Vendor schema " + c.schemaFlag)
+    }
     print("  Version " + c.version + "  Schema " + c.structured + "  Usage " + c.usage)
     print("  Read-only " + c.readOnly + "  Cancellation " + c.cancellation +
         "  Continuation " + c.continuation)
@@ -233,13 +251,14 @@ fn clientReport(args [String]) i32 {
     if !machine && len(args) != count return 2
     const path = clientPath()
     if text.ByteLen(path) > 32768 return 2
-    const dirs = split.Split(path, ":")
+    const dirs = split.Split(path, if hostPlatform() == 3 { ";" } else { ":" })
     if len(dirs) > 256 return 2
     var rows = ""
     var code i32 = 0
     for name in ["codex", "claude", "muse", "gemini", "copilot", "agy", "opencode", "kimi",
         "vibe", "kiro-cli", "devin", "grok"] {
-        const info = if probe && name == selected { pinnedInspection(name) }
+        const info = if hostPlatform() == 3 { windowsClient(name, dirs) }
+        else if probe && name == selected { pinnedInspection(name) }
         else { locateClient(name, dirs) }
         if probe && name == selected && info.compatibility != "flags-advertised" { code = 1 }
         if !machine { describeClient(name, info) continue }
@@ -247,8 +266,8 @@ fn clientReport(args [String]) i32 {
         rows += clientRow(name, info)
     }
     if machine { print("{\"clients\":[" + rows + "]}") return code }
-    print("Authentication unknown. Dispatch for Codex, Claude Code, Gemini and Copilot (Linux).")
-    if !probe { print("Review pins first. Use clients probe [codex|claude|gemini|copilot].") }
+    print("Authentication unknown. Linux supports pinned clients. Probe before setup.")
+    if !probe { print("Review pins first. Use clients probe COMMAND [--json].") }
     else { print("Flags report advertised options only. Read-only enforcement is unverified.") }
     code
 }

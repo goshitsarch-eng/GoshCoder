@@ -113,9 +113,8 @@ fn projectToggle(&ui screen, key u64) bool {
         return true
     }
     if ui.stepNo != 1 || key != 7 return false
-    if !ui.form.strictOutput && !text.StartsWith(ui.form.coder, "@openai-local ") &&
-        !text.StartsWith(ui.form.coder, "@codex ") {
-        ui.notice = "Choose local Chat or Codex first."
+    if !ui.form.strictOutput && !schemaRoute(ui.form.coder) {
+        ui.notice = "Choose a schema-capable Coder first."
         return true
     }
     ui.form.strictOutput = !ui.form.strictOutput

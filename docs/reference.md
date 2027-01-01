@@ -13,7 +13,7 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `discover instructions`, `discover attach PATH...`, `discover clear` | Choose [read-only context](discovery.md) before setup. |
 | `attach NAME [ABSOLUTE_FILE]` | Copy a small operator-supplied text document into private policy before setup. Without a path, read standard input. |
 | `context7 NAME PORT /OWNER/LIBRARY QUESTION` | [Query a local Context7 server](discovery.md#query-a-local-context7-server) and attach the text before setup. |
-| `clients [probe [NAME]] [--json]` | List client executables on absolute PATH entries. The [explicit probe](../PROVIDERS.md#inspect-installed-clients) checks flags for `codex` (default), `claude`, `gemini` or `copilot`. |
+| `clients [probe [NAME]] [--json]` | List client executables on absolute PATH entries. The [explicit probe](../PROVIDERS.md#inspect-installed-clients) checks flags for a pinned client. The default is `codex`. See [Linux adapters](../PROVIDERS.md#additional-linux-clients) for the additional commands. |
 | `ask QUESTION` | Send a [plan question](guide.md#discuss-the-plan-before-authorization) to the Lead before authorization. Accepts text, `@FILE` or `-` for standard input. |
 | `conversation [--json]` | Read exchanges for the current plan without sending anything. |
 | `amend OBJECTIVE` | Add a requirement to a project, then replan and authorize again. Accepts text, `@FILE` or `-`. |
