@@ -113,11 +113,8 @@ fn delegateTask(s state, refs String) bool {
     const pending = replay(false) else { return false }
     const result = dispatch("coder", context + previous + goal, s.seq + 1)
     if result.code != 0 || result.body == "" {
-        const seed = random.FromSystem() else { return false }
-        var rng = seed
-        const delay = s.failures + rng.Next() % 2 + 1
-        discard execute("/bin/sleep", [f"${delay}"], 12000)
-        return correction(pending, "Coder unavailable. Retry the same task.", "coder-unavailable")
+        if !write("mission/feedback", "Coder unavailable. Retry the same task.") return false
+        return retryRole("coding", "revision", result.code)
     }
     if text.StartsWith(result.body, "OBJECT ") {
         return correction(pending, result.body, "coder-objection")

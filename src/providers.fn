@@ -76,8 +76,13 @@ fn localSeconds() u64 {
     n
 }
 
-fn loopbackCall(role String, parts [String], path String) outcome {
-    const port = parse.U64(parts[2]) else { return failed() }
+fn loopbackCall(role String, parts [String], path String, seq u64) outcome {
+    const first = parse.U64(parts[2]) else { return failed() }
+    const port = alternatePort(role, seq, first)
+    if port != first {
+        print(f"Using authorized standby on loopback port ${port}.")
+        if !write(f"mission/standby-${seq}", f"${port}") return failed()
+    }
     if port < 1024 || port > 65535 return failed()
     const endpoint = transportPath(parts[0], parts[1])
     if endpoint == "" return failed()
@@ -105,7 +110,7 @@ fn modelCall(role String, config String, input String, seq u64) outcome {
     const path = f"mission/request-${seq}"
     if request == "" || !write(path, request) return failed()
     const result = if remote { httpsCall(role, parts, path) }
-    else { loopbackCall(role, parts, path) }
+    else { loopbackCall(role, parts, path, seq) }
     if result.code != 0 return outcome { code = result.code body = "" }
     if remote {
         if !remoteModel(parts[0], parts[1], result.body) return failed()

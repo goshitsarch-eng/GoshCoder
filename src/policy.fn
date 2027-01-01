@@ -57,6 +57,11 @@ fn additionalGates(before String) String {
 
 fn providerPolicy(before String) String {
     var data = text.Copy(before)
+    if exists("policy/standby") {
+        const standby = standbyDigest()
+        if standby == "" return ""
+        data = digest(data + "standby" + standby)
+    }
     if exists("policy/structured") { data = digest(data + "structured") }
     if exists("policy/codex") { data = digest(data + digest(read("policy/codex"))) }
     if exists("policy/finance") {

@@ -91,6 +91,9 @@ fn usageText(s state) String {
         const role = roleOf(fields[1])
         if role == "" continue
         const adapter = if len(fields) >= 8 { text.Copy(fields[7]) } else { "legacy" }
+        if exists(f"mission/standby-${i}") {
+            body += f"Event ${i} used the approved standby endpoint.\n"
+        }
         const raw = read(f"mission/tokens-${i}")
         const count = parse.U64(raw) else {
             missing += 1

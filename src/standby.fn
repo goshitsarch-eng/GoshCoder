@@ -1,0 +1,60 @@
+package gosh.coder
+import std.parse
+import std.split
+import std.text
+
+// A second address for the same pinned model and billing terms. The
+// controller always records another reservation before using the replica.
+fn standbyDigest() String {
+    const data = read("policy/standby")
+    if !projectMode() || !exists("policy/models") || text.Trim(data) == "" return ""
+    var seen = " "
+    for line in split.Lines(data) {
+        if text.Trim(line) == "" continue
+        const pair = split.Fields(line)
+        if len(pair) != 2 || text.Contains(seen, " " + pair[0] + " ") return ""
+        match pair[0] {
+            "lead" | "coder" | "advisor": {}
+            _: { return "" }
+        }
+        const parts = split.Fields(read("policy/" + pair[0]))
+        if len(parts) != 3 || !transportKnown(parts[0]) || origin(parts[0]) != "" return ""
+        const a = parse.U64(parts[2]) else { return "" }
+        const b = parse.U64(pair[1]) else { return "" }
+        if a == b || a < 1024 || a > 65535 || b < 1024 || b > 65535 return ""
+        if !pinned(pair[0], parts[0], parts[1]) return ""
+        seen += pair[0] + " "
+    }
+    digest(data)
+}
+
+fn transient(code i32) bool {
+    match code {
+        7 | 18 | 28 | 52 | 55 | 56 | 408 | 429 | 500 | 502 | 503 | 504: true
+        _: false
+    }
+}
+
+fn alternatePort(role String, seq u64, primary u64) u64 {
+    if !exists("policy/standby") || seq < 4 return primary
+    var index = seq - 1
+    while index > 1 {
+        const event = split.Fields(read(f"mission/events/${index}"))
+        if len(event) < 7 return primary
+        if event[1] == "allowance" { index -= 1 continue }
+        if !text.StartsWith(event[6], "retry-provider-") return primary
+        const code = text.Slice(event[6], 15, text.ByteLen(event[6])) else { return primary }
+        const status = parse.I32(code) else { return primary }
+        if !transient(status) return primary
+        const prior = split.Fields(read(f"mission/events/${index - 1}"))
+        if len(prior) < 7 || roleOf(prior[1]) != role return primary
+        break
+    }
+    for line in split.Lines(read("policy/standby")) {
+        const pair = split.Fields(line)
+        if len(pair) != 2 || pair[0] != physicalRole(role) continue
+        const port = parse.U64(pair[1]) else { return primary }
+        return port
+    }
+    primary
+}
