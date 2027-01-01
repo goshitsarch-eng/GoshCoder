@@ -59,7 +59,7 @@ def stage(root):
             raise RuntimeError('Expected regular package input ' + member)
         if member == PACKAGE:
             path = root/EXECUTABLE
-        elif member.startswith('data/'):
+        elif member.startswith('data/') and member.endswith('.json'):
             path = root/DATA/source.name
         else:
             path = root/DOCS/member

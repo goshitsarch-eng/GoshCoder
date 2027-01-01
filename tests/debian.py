@@ -12,6 +12,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
 import debian_package as deb
+from package import check_manual
 
 
 class DebianPackage(unittest.TestCase):
@@ -54,6 +55,7 @@ class DebianPackage(unittest.TestCase):
             prefix = folder/'unpacked'
             control = folder/'metadata'
             deb.run('dpkg-deb', '--extract', first, prefix)
+            check_manual(prefix.resolve())
             deb.run('dpkg-deb', '--control', first, control)
             self.assertEqual({p.name for p in control.iterdir()}, {'control', 'md5sums'})
             deb.run('md5sum', '--strict', '--check', control/'md5sums', cwd=prefix)
@@ -74,7 +76,7 @@ class DebianPackage(unittest.TestCase):
         for member in deb.FILES:
             if member == 'goshcoder':
                 files.add('usr/bin/goshcoder')
-            elif member.startswith('data/'):
+            elif member.startswith('data/') and member.endswith('.json'):
                 files.add('usr/share/goshcoder/' + Path(member).name)
             else:
                 files.add('usr/share/doc/goshcoder/' + member)
