@@ -19,7 +19,9 @@ fn chargeKey(key String) bool {
 fn validRow(row [String]) bool {
     if len(row) < 2 return false
     const first = money(row[1]) else { return false }
-    if row[0] == "warn" return len(row) == 2 && first > 0 && first <= 100
+    if row[0] == "warn" || warningTarget(row[0]) != "" {
+        return len(row) == 2 && first > 0 && first <= 100
+    }
     if chargeKey(row[0]) return len(row) == 2
     if len(row) != 3 return false
     const ceiling = money(row[2]) else { return false }
@@ -39,6 +41,8 @@ fn financialPolicy() String {
     }
     if !text.Contains(keys, " mission ") return ""
     for field in split.Fields(keys) {
+        const targetKey = warningTarget(field)
+        if targetKey != "" && !text.Contains(keys, " " + targetKey + " ") return ""
         const account = rateAccount(field)
         if account != "" && !validEstimate(account) return ""
     }
@@ -111,6 +115,7 @@ fn reservation(s state, role String) allocationCheck {
     if token != "" return allocationCheck { issue = "token-limit" message = token }
     const account = allocation(role)
     const price = term(account, 1) else { return invalidLedger() }
+    var warning = tokenWarning(s)
     const keys = ["mission", text.Copy(account), text.Copy(label),
         providerKey(role), modelKey(role)]
     for key in keys {
@@ -126,13 +131,15 @@ fn reservation(s state, role String) allocationCheck {
                 issue = "financial-cap" message = "Financial limit reached for " + key
             }
         }
+        warning += crossed(key, spent, price, cap)
     }
-    allocationCheck { detail = detail + f" ${price}" }
+    allocationCheck { detail = detail + f" ${price}" message = text.Trim(warning) }
 }
 
 fn financePlan() String {
-    if !exists("policy/finance") return ""
-    "\nReservation limits (micro-USD)\n" + read("policy/finance")
+    const settings = inferencePlan()
+    if !exists("policy/finance") return settings
+    "\nReservation limits (micro-USD)\n" + read("policy/finance") + settings
 }
 
 fn reservedJson(s state) String {
@@ -150,9 +157,7 @@ fn financeReport(s state) String {
     const amount = money(used) else { return "\nInvalid reservation" }
     const report = f"\nReserved ${used} / ${cap} micro-USD\n" + charges.summary +
         pricingReport(s)
-    const warn = term("warn", 1) else { return report }
-    if amount * 100 >= cap * warn return report + f"\nWarning threshold reached (${warn}%)"
-    report
+    report + remainingReport(s, amount, cap)
 }
 
 fn providerId(role String) String {

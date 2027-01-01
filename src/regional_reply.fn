@@ -1,7 +1,6 @@
 package gosh.coder
 import std.json
 import std.parse
-import std.split
 import std.text
 
 // Vertex reports the candidate and thinking counts separately. The request
@@ -13,15 +12,9 @@ fn optionalCount(&fields json.Object, name String) Option<u64> {
 
 fn regionalBreakdown(adapter String, raw String) Option<tokenPair> {
     const pair = tokenBreakdown(protocol(adapter), raw) else { return .None }
+    if adapter == "@vertex" return .Some(pair)
     const root = json.Parse(raw) else { return .None }
-    const key = if adapter == "@vertex" { "usageMetadata" } else { "usage" }
-    var fields = match property($root, key) { Object(data): data _: { return .None } }
-    if adapter == "@vertex" {
-        const tools = optionalCount(&fields, "toolUsePromptTokenCount") else { return .None }
-        const extra = optionalCount(&fields, "thoughtsTokenCount") else { return .None }
-        if tools != 0 || pair.output + extra > 1000000000 return .None
-        return .Some(tokenPair { input = pair.input output = pair.output + extra })
-    }
+    var fields = match property($root, "usage") { Object(data): data _: { return .None } }
     const reads = optionalCount(&fields, "cacheReadInputTokens") else { return .None }
     const writes = optionalCount(&fields, "cacheWriteInputTokens") else { return .None }
     if reads != 0 || writes != 0 return .None
@@ -30,7 +23,7 @@ fn regionalBreakdown(adapter String, raw String) Option<tokenPair> {
 
 // Capture token evidence before interpreting the answer. A contradictory
 // total cannot supply a price estimate or a valid implementation or review.
-fn regionalMeter(adapter String, raw String, seq u64) bool {
+fn regionalMeter(adapter String, raw String, seq u64, limit u64) bool {
     const total = wireUsage(protocol(adapter), raw)
     const path = f"mission/tokens-${seq}"
     const pair = regionalBreakdown(adapter, raw) else {
@@ -48,9 +41,6 @@ fn regionalMeter(adapter String, raw String, seq u64) bool {
         return false
     }
     if !recordTokens(seq, pair) return false
-    const terms = split.Fields(read("policy/tokens"))
-    if len(terms) != 2 return false
-    const limit = parse.U64(terms[1]) else { return false }
     pair.output > 0 && pair.output <= limit
 }
 
@@ -81,6 +71,7 @@ fn regionalText($message json.Value, vertex bool) String {
     match identity { Text(name): { if name != role return "" } _: { return "" } }
     const key = if vertex { "parts" } else { "content" }
     const blocks = fields.Take(key) else { return "" }
+    if fields.Len() != 0 return ""
     var block = match one($blocks) { Object(data): data _: { return "" } }
     if vertex {
         if const thought = block.Take("thought") {
@@ -106,8 +97,8 @@ fn regionalReply(adapter String, raw String) String {
     regionalText(property($output, "message"), false)
 }
 
-fn regionalResult(adapter String, model String, raw String, seq u64) outcome {
-    if !regionalMeter(adapter, raw, seq) return failed()
+fn regionalResult(adapter String, model String, raw String, seq u64, limit u64) outcome {
+    if !regionalMeter(adapter, raw, seq, limit) return failed()
     if !regionalIdentity(adapter, model, raw) return failed()
     const answer = regionalReply(adapter, raw)
     if text.Trim(answer) == "" return failed()

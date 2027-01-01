@@ -50,7 +50,9 @@ fn reserve(s state, phase String) bool {
         print(check.message)
         return false
     }
-    record(s, phase, s.object, check.detail)
+    if !record(s, phase, s.object, check.detail) return false
+    if check.message != "" { print(check.message) }
+    true
 }
 
 fn plan(s state) bool {

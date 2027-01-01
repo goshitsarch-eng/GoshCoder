@@ -27,7 +27,7 @@ fn optionalPolicy() String {
     const seed = routeDigest(digest(root + digest(read("policy/caps"))))
     const limited = correctionPolicy(seed)
     if limited == "" return ""
-    criteriaPolicy(extraPolicy(limited))
+    splicePolicy(criteriaPolicy(extraPolicy(limited)))
 }
 
 fn extraPolicy(seed String) String {
@@ -93,6 +93,10 @@ fn providerPolicy(before String) String {
         const names = contextNames()
         if names == "" return ""
         data = digest(data + "context" + digest(names))
+    }
+    if exists("policy/inference") {
+        const opts = inferencePolicy() else { return "" }
+        data = digest(data + "inference" + digest(opts))
     }
     credentials(data)
 }
@@ -188,6 +192,7 @@ fn setup() bool {
     if base == "" || policy == "" || !transferBase(base) || !validLibrary(base) return false
     const references = contextFor(base) else { return false }
     discard references
+    if spliceMode() && !canSplice(base) return false
     const source = originals(base) else { return false }
     beginJournal(source, base, policy)
 }

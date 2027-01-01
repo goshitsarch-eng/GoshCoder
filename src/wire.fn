@@ -140,9 +140,8 @@ fn wireCount(raw String, parent String, field String) Option<u64> {
 
 fn wireUsage(provider String, raw String) String {
     if provider == "@anthropic-local" {
-        const a = wireCount(raw, "usage", "input_tokens") else { return "unknown" }
-        const b = wireCount(raw, "usage", "output_tokens") else { return "unknown" }
-        return f"${a + b}"
+        const pair = tokenBreakdown(provider, raw) else { return "unknown" }
+        return f"${pair.input + pair.output}"
     }
     const total = match provider {
         "@google-local" | "@vertex-local": wireCount(raw, "usageMetadata", "totalTokenCount")

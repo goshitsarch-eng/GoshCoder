@@ -127,6 +127,7 @@ fn boundedBody(adapter String, request String, maxOutput u64, slug String) Strin
     match adapter {
         "@anthropic": text.Replace(request, "\"max_tokens\":4096,", "\"max_tokens\":" + n + ",")
         "@responses" | "@azure": "{\"max_output_tokens\":" + n + "," + tail
+        "@ollama": "{\"options\":{\"num_predict\":" + n + "}," + tail
         "@bedrock": "{\"inferenceConfig\":{\"maxTokens\":" + n + "}," + tail
         "@gemini" | "@vertex": "{\"generationConfig\":{\"maxOutputTokens\":" + n + "}," + tail
         "@mistral": "{\"max_tokens\":" + n + "," + tail
@@ -135,17 +136,6 @@ fn boundedBody(adapter String, request String, maxOutput u64, slug String) Strin
         "@chat": "{\"max_completion_tokens\":" + n + "," + tail
         _: ""
     }
-}
-
-fn remoteRequest(role String, adapter String, body String) String {
-    if !validTokens() return ""
-    const terms = split.Fields(read("policy/tokens"))
-    if len(terms) != 2 return ""
-    const bytes = parse.U64(terms[0]) else { return "" }
-    const output = parse.U64(terms[1]) else { return "" }
-    const request = boundedBody(adapter, body, output, providerId(role))
-    if text.ByteLen(request) > bytes return ""
-    request
 }
 
 fn remoteModel(adapter String, name String, raw String) bool {
@@ -176,7 +166,7 @@ fn httpOutcome(result outcome) outcome {
     outcome { code = 0 body = body }
 }
 
-fn httpsCall(role String, parts [String], path String) outcome {
+fn httpsCall(role String, parts [String], path String, seq u64, cfg requestLimits) outcome {
     if !paidRoute(role, parts) return failed()
     const project = vertexProject(role)
     const variable = headerVariable(role, parts[0], parts[2], project)
@@ -189,11 +179,20 @@ fn httpsCall(role String, parts [String], path String) outcome {
     if url == "" return failed()
     const version = if parts[0] == "@anthropic" { "anthropic-version: 2023-06-01" }
     else { "Accept: application/json" }
+    const seconds = cfg.seconds
+    if cfg.streaming {
+        if parts[0] != "@chat" return failed()
+        return streamCall(role, parts[1], ["-q", "--noproxy", "*", "--silent", "--fail",
+                "--proto", "=https", "--max-time", f"${seconds}", "--connect-timeout", "10",
+                "--no-buffer", "--write-out", "%{response_code}", "--max-filesize", "1048576",
+                "-H", "Content-Type: application/json", "-H", "Accept: text/event-stream",
+                "-H", text.Copy(headers), "--data-binary", "@" + path, text.Copy(url)], seq, cfg)
+    }
     const result = execute("/usr/bin/curl", ["-q", "--noproxy", "*", "--silent",
-            "--proto", "=https", "--max-time", "60", "--connect-timeout", "10",
+            "--proto", "=https", "--max-time", f"${seconds}", "--connect-timeout", "10",
             "--write-out", "\n%{response_code}", "-H", "Content-Type: application/json",
             "-H", text.Copy(version), "-H", text.Copy(headers), "--data-binary", "@" + path,
-            text.Copy(url)], 61000)
+            text.Copy(url)], seconds * 1000 + 1000)
     httpOutcome(result)
 }
 

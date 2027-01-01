@@ -78,7 +78,7 @@ fn localSeconds() u64 {
     n
 }
 
-fn loopbackCall(role String, parts [String], path String, seq u64, streaming bool) outcome {
+fn loopbackCall(role String, parts [String], path String, seq u64, cfg requestLimits) outcome {
     const first = parse.U64(parts[2]) else { return failed() }
     const port = alternatePort(role, seq, first)
     if port != first {
@@ -88,16 +88,16 @@ fn loopbackCall(role String, parts [String], path String, seq u64, streaming boo
     if port < 1024 || port > 65535 return failed()
     const endpoint = transportPath(parts[0], parts[1])
     if endpoint == "" return failed()
-    const seconds = localSeconds()
+    const seconds = cfg.seconds
     if seconds == 0 return failed()
     const url = f"http://127.0.0.1:${port}" + endpoint
-    if streaming {
+    if cfg.streaming {
         return streamCall(role, parts[1], ["-q", "--noproxy", "*", "--silent", "--fail",
                 "--no-buffer", "--write-out", "%{response_code}", "--max-time", f"${seconds}",
                 "--max-filesize", "1048576", "-H", "Accept: text/event-stream",
                 "-H", "Content-Type: application/json", "--data-binary", "@" + path,
                 "-H", "X-GoshCoder-Provider: " + providerId(role), "-H", limitHeader(role),
-                text.Copy(url)], seq)
+                text.Copy(url)], seq, cfg)
     }
     const result = execute("/usr/bin/curl", ["-q", "--noproxy", "*", "--silent",
             "--write-out", "\n%{response_code}", "--max-time", f"${seconds}",
@@ -113,36 +113,34 @@ fn modelCall(role String, config String, input String, seq u64, focus String) ou
     if !pinned(role, parts[0], parts[1]) return failed()
     const wire = protocol(parts[0])
     const remote = directAdapter(parts[0])
-    const streaming = parts[0] == "@openai-local" && exists("policy/stream")
+    const cfg = inferenceFor(role, parts[0]) else { return failed() }
     const model = if parts[0] == "@azure" { azureDeployment(role, parts[1], parts[2]) }
     else { text.Copy(parts[1]) }
     if model == "" return failed()
     const raw = wireBody(wire, model, assignmentGuide(role, focus), input)
-    const body = if streaming { streamRequest(raw) } else { text.Copy(raw) }
-    const request = if remote { remoteRequest(role, parts[0], body) } else {
-        structuredRequest(role, parts[0], body, focus)
-    }
+    const body = if cfg.streaming { streamRequest(raw) } else { text.Copy(raw) }
+    const request = encodeCall(role, parts[0], body, focus, cfg)
     const path = f"mission/request-${seq}"
     if request == "" || !write(path, request) return failed()
-    const result = if remote { httpsCall(role, parts, path) }
-    else { loopbackCall(role, parts, path, seq, streaming) }
+    const result = if remote { httpsCall(role, parts, path, seq, cfg) }
+    else { loopbackCall(role, parts, path, seq, cfg) }
     if result.code != 0 return outcome { code = result.code body = "" }
-    if streaming return result
-    modelResult(role, parts, result.body, seq)
+    if cfg.streaming return result
+    modelResult(role, parts, result.body, seq, cfg)
 }
 
-fn modelResult(role String, parts [String], raw String, seq u64) outcome {
+fn modelResult(role String, parts [String], raw String, seq u64, cfg requestLimits) outcome {
     const wire = protocol(parts[0])
     const remote = directAdapter(parts[0])
-    if regional(parts[0]) return regionalResult(parts[0], parts[1], raw, seq)
-    if parts[0] == "@azure" return azureResult(parts[1], raw, seq)
+    if regional(parts[0]) return regionalResult(parts[0], parts[1], raw, seq, cfg.output)
+    if parts[0] == "@azure" return azureResult(parts[1], raw, seq, cfg.output)
     if remote {
         if !remoteModel(parts[0], parts[1], raw) return failed()
     } else {
         if !responseBound(role, raw) return failed()
-        if !confirmsModel(raw, parts[1], exists("policy/models")) return failed()
+        if !confirmsModel(raw, parts[1], cfg.strict || exists("policy/models")) return failed()
     }
-    if !meterHttp(wire, raw, seq) return failed()
+    if !meterHttp(wire, raw, seq) || !countedWithin(wire, raw, cfg) return failed()
     const response = decode(parts[0], raw)
     if response == "" return failed()
     outcome { code = 0 body = text.Copy(response) }

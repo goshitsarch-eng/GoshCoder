@@ -73,11 +73,56 @@ For a project with `policy/models`, you may list a second loopback port for the 
 
 A retry after a transient connection or transfer failure, HTTP 408, 429, 500, 502, 503 or 504 can use this port. Each attempt reserves another request. Access denial, malformed results and model mismatches never authorize a route change. Keep account and cost terms identical on both ports.
 
-## Stream local Chat Completions
+## Set limits by role
+
+An optional `policy/inference` file gives each HTTP role a request byte
+limit, output token limit and timeout in seconds. Add `stream` as the
+last field to request streaming Chat Completions. For a local Chat
+Completions Lead and an Ollama Coder, an example is
+
+```text
+lead 262144 2048 120
+coder 131072 8192 180
+advisor 65536 512 45 stream
+```
+
+The Reviewer still uses the Lead's connection when `policy/advisor` is
+absent. Its explicit `advisor` row gives it a smaller response budget.
+Omit that row to inherit the Lead's settings. The same rule applies to
+the shared Arbitrator. Roles with their own connection and no row keep
+their normal defaults. Configure these settings before setup.
+
+- Request sizes range from 1 to 1,048,576 bytes. The check covers the
+  final JSON body, including instructions, escaping and any schema.
+  Set a conservative limit for the model's context window. This measures
+  bytes, which can differ considerably from the model's token count.
+- Output limits range from 16 to 131,072 tokens. The controller sends the
+  protocol's generation limit, such as `max_completion_tokens` for Chat
+  Completions or `options.num_predict` for Ollama. It requires the selected
+  model identity, successful completion and consistent usage from roles
+  with an explicit or inherited row. Missing counts, an overrun or a
+  partial response cannot become a patch or approval.
+- Timeouts range from 1 to 600 seconds and replace the connection's normal
+  request deadline. A paid role cannot exceed either global size limit in
+  `policy/tokens`. A rejected request can consume its reservation even
+  when a size check prevented network access.
+- Rows are supported for HTTP adapters except `@mistral-local` Conversations.
+  Do not add rows for installed clients or shell commands. The optional
+  `stream` field is supported only by `@openai-local` and direct `@chat`.
+  Use a server that implements the corresponding protocol fields.
+
+The controls follow the [OpenAI Chat Completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+and [Ollama API](https://github.com/ollama/ollama/blob/main/docs/api.md),
+checked via Context7 libraries `/websites/developers_openai_api` and
+`/ollama/ollama`.
+
+## Stream Chat Completions
 
 Create an empty `policy/stream` file before setup to enable server-sent
 events for every `@openai-local` call, including retries on authorized
-standbys. Other adapters retain their existing request format.
+standbys. To enable only one role or stream a paid OpenAI Chat
+Completions request, use the `stream` field in `policy/inference`. The
+local flag alone cannot enable streaming for a paid connection.
 GoshCoder requests `stream: true` and `stream_options.include_usage: true`.
 Check that your server implements this subset before opting in.
 
@@ -85,7 +130,7 @@ Check that your server implements this subset before opting in.
   CRLF and comment lines are supported. The limits are 64 KiB per line,
   16,382 response lines and 1 MiB of response data per request.
 - Include a stable, nonempty completion `id`, the requested `model` and
-  any configured `provider` pin in every JSON event. Send one text choice
+  any local gateway `provider` pin in every JSON event. Send one text choice
   at index zero, with assistant deltas and a final `finish_reason` of `stop`.
 - Then send an event with empty `choices` and `usage` containing integer
   `prompt_tokens`, `completion_tokens` and their sum in `total_tokens`.
@@ -96,7 +141,9 @@ privately. A complete response, HTTP 200 and a clean transport exit are
 required before any text can become a plan, patch or review. Interrupted
 streams, tool requests, refusals and identity changes fail the attempt.
 A failed attempt still consumes its reservation and can lack usage data.
-There is no live display of partial tokens.
+There is no live display of partial tokens. The controller checks for a
+stop request between stream lines. A stalled connection can still take
+until the configured deadline to close.
 
 ## Opt in to direct HTTPS
 
@@ -146,9 +193,10 @@ coder @openai-local builder
    the header contents. Keep that file private and unchanged during a mission.
 
 The controller runs system curl without proxies, user configuration or
-redirects. It accepts one complete text reply, with a 60-second HTTP deadline
-and bounded capture. It does not stream, execute model tool calls or change
-providers automatically. A stop request may wait for the in-flight call.
+redirects. It accepts one complete text reply, with a default 60-second
+HTTP deadline and bounded capture. Direct streaming is opt-in for `@chat`.
+The controller never executes model tool calls or changes providers
+automatically. A stop request may wait for the in-flight call.
 Use a model ID that the provider returns unchanged. Aliases that resolve to a
 different snapshot and Gemini replies with a different `modelVersion` fail
 validation. An HTTP 401 or 403 means the service denied access. A 429 means
@@ -438,6 +486,15 @@ Inherited roles share the Lead's allocation unless given a separate row.
 Add optional cumulative limits such as `provider.api.openai.com 150000`,
 `model.planner 100000` or `@responses 150000` when those routes exist.
 
+`warn 75` prints a warning when a reservation first reaches 75% of the
+mission ceiling. For a scoped warning use `warn.KEY PERCENT` with a matching
+ceiling in the same file. For example, add `warn.lead 80` to the policy
+above. Other supported targets include `warn.tokens`, `warn.@responses`,
+`warn.model.planner` and `warn.provider.api.openai.com`. Use a whole
+percentage from 1 through 100. `goshcoder usage` displays remaining
+allocations and keeps reached warnings visible. These warnings track
+reservations. Reconciled charges can differ.
+
 GoshCoder checks the reservation ledger before dispatch. Vendor rates,
 cache billing, prompt size and additional account charges can differ from
 your estimate. **An inaccurate reservation can understate actual spend.**
@@ -469,6 +526,16 @@ shows how many events had enough data for an estimate. Missing or inconsistent
 breakdowns stay unpriced. Codex usage comes from its completed turn and
 includes cached input in the input count. Rates do not model discounts,
 subscription pricing or separate charges for other services.
+
+Anthropic Messages adds reported cache writes and reads to ordinary
+input. Gemini and Vertex include cached input in the prompt count and
+billable thinking in generated output. The controller counts each once
+and uses the configured input and output rates. It omits estimates if
+additional tool use makes the breakdown incomplete. See
+[Anthropic Messages](https://platform.claude.com/docs/en/api/messages/create)
+and [Google usage metadata](https://aistudio.google.com/api-reference/batch-api/batch-generate-content),
+checked via Context7 `/websites/platform_claude_en_api` and
+`/websites/aistudio_google_api-reference`.
 
 ### Record confirmed charges
 

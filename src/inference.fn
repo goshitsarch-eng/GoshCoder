@@ -1,0 +1,133 @@
+package gosh.coder
+import std.json
+import std.parse
+import std.split
+import std.text
+
+struct requestLimits {
+    bytes u64 = 1048576
+    output u64 = 0
+    seconds u64 = 60
+    streaming bool = false
+    strict bool = false
+}
+
+fn inferenceRow(row [String], adapter String) Option<requestLimits> {
+    if len(row) != 4 && len(row) != 5 return .None
+    if adapter == "@mistral-local" || !transportKnown(adapter) return .None
+    if len(row) == 5 {
+        if row[4] != "stream" || adapter != "@chat" && adapter != "@openai-local" return .None
+    }
+    const bytes = parse.U64(row[1]) else { return .None }
+    const output = parse.U64(row[2]) else { return .None }
+    const seconds = parse.U64(row[3]) else { return .None }
+    if bytes < 1 || bytes > 1048576 || output < 16 || output > 131072 return .None
+    if seconds < 1 || seconds > 600 return .None
+    const stream = len(row) == 5 || adapter == "@openai-local" && exists("policy/stream")
+    .Some(requestLimits {
+        bytes = bytes output = output seconds = seconds streaming = stream strict = true
+    })
+}
+
+fn httpDefaults(adapter String) Option<requestLimits> {
+    if directAdapter(adapter) {
+        if !validTokens() return .None
+        const terms = split.Fields(read("policy/tokens"))
+        if len(terms) != 2 return .None
+        const bytes = parse.U64(terms[0]) else { return .None }
+        const output = parse.U64(terms[1]) else { return .None }
+        return .Some(requestLimits { bytes = bytes output = output })
+    }
+    const seconds = localSeconds()
+    if seconds == 0 return .None
+    const stream = adapter == "@openai-local" && exists("policy/stream")
+    .Some(requestLimits { seconds = seconds streaming = stream })
+}
+
+fn inferencePolicy() Option<String> {
+    const raw = read("policy/inference")
+    if text.Trim(raw) == "" || text.ByteLen(raw) > 1024 return .None
+    var seen = " "
+    for line in split.Lines(raw) {
+        const row = split.Fields(line)
+        if len(row) == 0 continue
+        const role = text.Copy(row[0])
+        if instruction(role) == "" || text.Contains(seen, " " + role + " ") return .None
+        if role == "specialist" && !paired() return .None
+        seen += role + " "
+        const parts = split.Fields(roleSettings(role))
+        if len(parts) != 3 return .None
+        const settings = inferenceRow(row, parts[0]) else { return .None }
+        const caps = httpDefaults(parts[0]) else { return .None }
+        if directAdapter(parts[0]) {
+            if settings.bytes > caps.bytes || settings.output > caps.output return .None
+        }
+    }
+    .Some(raw)
+}
+
+// A Reviewer may use a smaller response limit than the Lead while sharing
+// its account. Absent overrides inherit the physical route's settings.
+fn inferenceFor(role String, adapter String) Option<requestLimits> {
+    if !exists("policy/inference") return httpDefaults(adapter)
+    const raw = inferencePolicy() else { return .None }
+    for name in [text.Copy(role), physicalRole(role)] {
+        for line in split.Lines(raw) {
+            const row = split.Fields(line)
+            if len(row) > 0 && row[0] == name return inferenceRow(row, adapter)
+        }
+    }
+    httpDefaults(adapter)
+}
+
+fn localBound(adapter String, body String, output u64) String {
+    if output == 0 return text.Copy(body)
+    const kind = match adapter {
+        "@openai-local": "@chat"
+        "@responses-local" | "@azure-local": "@responses"
+        "@anthropic-local": "@anthropic"
+        "@google-local" | "@vertex-local": "@gemini"
+        "@bedrock-local": "@bedrock"
+        "@ollama": "@ollama"
+        _: ""
+    }
+    boundedBody(kind, body, output, "")
+}
+
+fn encodeCall(role String, adapter String, body String, focus String, cfg requestLimits) String {
+    const request = if directAdapter(adapter) {
+        boundedBody(adapter, body, cfg.output, providerId(role))
+    } else {
+        const shaped = structuredRequest(role, adapter, body, focus)
+        localBound(adapter, shaped, cfg.output)
+    }
+    if text.ByteLen(request) > cfg.bytes {
+        print("Request exceeds the configured byte limit for " + role + ".")
+        return ""
+    }
+    request
+}
+
+// Verify reported output against the same bound sent to the provider. An
+// estimate based solely on input bytes cannot stand in for the token report.
+fn countedWithin(wire String, raw String, cfg requestLimits) bool {
+    if !cfg.strict return true
+    const pair = tokenBreakdown(wire, raw) else { return false }
+    if pair.output == 0 || pair.output > cfg.output return false
+    if reportedTokens(wire, raw) != f"${pair.input + pair.output}" return false
+    if wire == "@openai-local" {
+        const root = json.Parse(raw) else { return false }
+        return stringField(firstBlock($root, "choices"), "finish_reason") == "stop"
+    }
+    if wire == "@ollama" {
+        const root = json.Parse(raw) else { return false }
+        return stringField($root, "done_reason") == "stop"
+    }
+    true
+}
+
+fn inferencePlan() String {
+    if !exists("policy/inference") return ""
+    "\nInference limits (role, request bytes, output tokens, seconds, optional stream)\n" +
+        read("policy/inference")
+}

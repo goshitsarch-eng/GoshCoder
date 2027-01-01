@@ -121,7 +121,27 @@ struct tokenPair {
     output u64
 }
 
+// Gemini already includes cached content in its prompt count. Thinking is
+// extra output. Reject tool accounting in this tool-free request format.
+fn geminiTokens(raw String) Option<tokenPair> {
+    const root = json.Parse(raw) else { return .None }
+    var fields = match property($root, "usageMetadata") { Object(data): data _: { return .None } }
+    const input = fields.Take("promptTokenCount") else { return .None }
+    const output = fields.Take("candidatesTokenCount") else { return .None }
+    const a = countValue($input) else { return .None }
+    const b = countValue($output) else { return .None }
+    const tools = optionalCount(&fields, "toolUsePromptTokenCount") else { return .None }
+    const extra = optionalCount(&fields, "thoughtsTokenCount") else { return .None }
+    if tools != 0 || b + extra > 1000000000 return .None
+    .Some(tokenPair { input = a output = b + extra })
+}
+
 fn tokenBreakdown(wire String, raw String) Option<tokenPair> {
+    if wire == "@google-local" || wire == "@vertex-local" return geminiTokens(raw)
+    if wire == "@anthropic-local" {
+        const root = json.Parse(raw) else { return .None }
+        return claudeTokens(property($root, "usage"))
+    }
     if wire == "@ollama" {
         const root = json.Parse(raw) else { return .None }
         const other = json.Parse(raw) else { return .None }
@@ -130,8 +150,6 @@ fn tokenBreakdown(wire String, raw String) Option<tokenPair> {
         return .Some(tokenPair { input = a output = b })
     }
     const keys = match wire {
-        "@google-local" | "@vertex-local": ["usageMetadata", "promptTokenCount",
-            "candidatesTokenCount"]
         "@bedrock-local": ["usage", "inputTokens", "outputTokens"]
         "@openai-local" | "@mistral-local": ["usage", "prompt_tokens", "completion_tokens"]
         _: ["usage", "input_tokens", "output_tokens"]

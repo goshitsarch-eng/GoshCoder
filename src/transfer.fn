@@ -58,8 +58,8 @@ fn transferPolicy(dest String, goal String) bool {
         "deadline",
         "finance", "tokens", "models", "caps", "decisions", "local-timeout", "standby",
         "structured", "single-task", "context", "library", "attachments", "stream",
-        "revisions", "arbitrations", "review-every", "profile", "resolve-first",
-        "codex", "claude", "apple-project"] {
+        "revisions", "arbitrations", "review-every", "profile", "resolve-first", "splice",
+        "codex", "claude", "apple-project", "inference"] {
         const path = "policy/" + name
         if !exists(path) continue
         const kind = fs.Kind(path) else { return false }

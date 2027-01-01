@@ -124,6 +124,7 @@ fn readStream($input own process.Reader, &s chatStream, &body text.Builder) bool
     var reader = input
     var size u64 = 0
     for i in 0..16384 {
+        if exists("mission/stop") return false
         const pending = spawn process.ReadLine($reader, 65536)
         const result = $pending.wait()
         const process.ReadLineOutcome { Reader as nextReader Value } = result
@@ -136,7 +137,7 @@ fn readStream($input own process.Reader, &s chatStream, &body text.Builder) bool
     false
 }
 
-fn streamCall(role String, model String, args [String], seq u64) outcome {
+fn streamCall(role String, model String, args [String], seq u64, cfg requestLimits) outcome {
     const options = process.Options {
         WorkingDirectory = .None
         InheritEnvironment = false
@@ -151,13 +152,15 @@ fn streamCall(role String, model String, args [String], seq u64) outcome {
     discard Stdin
     discard Stderr
     var control = Controller
-    var s = chatStream { model = text.Copy(model) provider = providerId(role) }
+    const tag = if billingGroup(role) == "@chat" { "" } else { providerId(role) }
+    var s = chatStream { model = text.Copy(model) provider = tag }
     var body = text.NewBuilder()
     const valid = readStream($Stdout, &s, &body)
     if !valid { discard control.Abort() }
     const exit = spawn process.Wait($Waiter)
     const code = $exit.wait() else { return failed() }
     if !valid {
+        if exists("mission/stop") { print("Stopped during provider stream.") return failed() }
         if transient(code) return httpOutcome(outcome { code = code body = "" })
         print("Rejected incomplete or invalid Chat Completions stream.")
         return failed()
@@ -170,5 +173,9 @@ fn streamCall(role String, model String, args [String], seq u64) outcome {
     if !s.done || code != 0 return failed()
     const value = body.Finish() else { return failed() }
     if value == "" || !meterHttp("@openai-local", s.usage, seq) return failed()
+    if cfg.strict {
+        const pair = tokenBreakdown("@openai-local", s.usage) else { return failed() }
+        if pair.output == 0 || pair.output > cfg.output return failed()
+    }
     outcome { code = 0 body = value }
 }

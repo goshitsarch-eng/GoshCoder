@@ -1,0 +1,64 @@
+package gosh.coder
+import std.split
+import std.text
+
+// Warning rows reference actual allocations, never another warning or rate.
+// Use exact integer cross-products to avoid rounding below the threshold.
+fn warningTarget(key String) String {
+    if !text.StartsWith(key, "warn.") return ""
+    const suffix = text.Slice(key, 5, text.ByteLen(key)) else { return "" }
+    if suffix == "mission" return ""
+    if suffix == "tokens" || instruction(suffix) != "" || chargeKey(suffix) return suffix
+    ""
+}
+
+fn warnLevel(key String) Option<u64> {
+    if key == "mission" return term("warn", 1)
+    term("warn." + key, 1)
+}
+
+fn crossed(key String, used u64, addition u64, cap u64) String {
+    if cap == 0 || addition == 0 return ""
+    const percent = warnLevel(key) else { return "" }
+    const point = cap * percent
+    if used * 100 >= point || (used + addition) * 100 < point return ""
+    const left = cap - used - addition
+    const unit = if key == "tokens" { "tokens" } else { "micro-USD" }
+    f"Warning threshold reached for ${key} (${percent}%). ${left} ${unit} remaining.\n"
+}
+
+fn tokenWarning(s state) String {
+    const price = term("tokens", 1) else { return "" }
+    const cap = term("tokens", 2) else { return "" }
+    crossed("tokens", s.attempts * price, price, cap)
+}
+
+fn remainingLine(key String, spent u64, cap u64) String {
+    if cap < spent return "\nReservation exceeds " + key
+    const left = cap - spent
+    const unit = if key == "tokens" { "tokens" } else { "micro-USD" }
+    const line = f"\nRemaining ${key}  ${left} ${unit}"
+    const threshold = warnLevel(key) else { return line }
+    if cap == 0 || spent * 100 < cap * threshold return line
+    line + f"  Warning threshold reached (${threshold}%)"
+}
+
+fn remainingReport(s state, used u64, cap u64) String {
+    var report = remainingLine("mission", used, cap)
+    for line in split.Lines(read("policy/finance")) {
+        const row = split.Fields(line)
+        if len(row) < 2 || row[0] == "mission" continue
+        if row[0] == "tokens" {
+            const price = term("tokens", 1) else { return "" }
+            const limit = term("tokens", 2) else { return "" }
+            report += remainingLine("tokens", s.attempts * price, limit)
+            continue
+        }
+        if !chargeKey(row[0]) && instruction(row[0]) == "" continue
+        const column usize = if instruction(row[0]) != "" { 2 } else { 1 }
+        const ceiling = term(row[0], column) else { return "" }
+        const spent = reserved(s, row[0]) else { return "" }
+        report += remainingLine(row[0], spent, ceiling)
+    }
+    report
+}

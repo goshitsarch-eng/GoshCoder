@@ -1,6 +1,5 @@
 package gosh.coder
 import std.json
-import std.parse
 import std.split
 import std.text
 
@@ -58,15 +57,12 @@ fn azureReply(raw String) String {
 
 // A rejected answer can still consume the reservation and report usage.
 // Keep token evidence for such a turn without forwarding its text.
-fn azureResult(model String, raw String, seq u64) outcome {
+fn azureResult(model String, raw String, seq u64, limit u64) outcome {
     if !meterHttp("@azure-local", raw, seq) return failed()
     if !remoteModel("@azure", model, raw) return failed()
     const pair = tokenBreakdown("@azure-local", raw) else { return failed() }
     const total = wireCount(raw, "usage", "total_tokens") else { return failed() }
     if total != pair.input + pair.output return failed()
-    const terms = split.Fields(read("policy/tokens"))
-    if len(terms) != 2 return failed()
-    const limit = parse.U64(terms[1]) else { return failed() }
     if pair.output > limit return failed()
     const reply = azureReply(raw)
     if text.Trim(reply) == "" return failed()
