@@ -23,7 +23,7 @@ fn participant(role String) String {
     if settings == "@native" return programDigest(physicalRole(role))
     if text.StartsWith(settings, "@") {
         const tokens = split.Fields(settings)
-        if len(tokens) == 2 && tokens[0] == "@codex" return digest(tokens[1])
+        if len(tokens) == 2 && installedAdapter(tokens[0]) return digest(tokens[1])
         if len(tokens) != 3 return ""
         return digest(tokens[1])
     }

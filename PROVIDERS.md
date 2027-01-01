@@ -164,22 +164,28 @@ The inventory looks for Codex (`codex`), Claude Code (`claude`), Muse Code
 (`muse`), Gemini CLI (`gemini`), GitHub Copilot CLI (`copilot`), Antigravity
 (`agy`), OpenCode (`opencode`), Kimi Code CLI (`kimi`), Mistral Vibe (`vibe`),
 Kiro CLI (`kiro-cli`), Devin CLI (`devin`) and Grok Build (`grok`).
-Only Codex has a dispatch adapter in this build.
+This build can dispatch Codex and Claude Code.
 Other entries show `no-adapter` even when installed. Authentication remains
 unknown for all clients. Neither inventory nor inspection checks sign-in.
 
-After reviewing the client **and the policy in a trusted workspace**,
-use `goshcoder clients probe` or `goshcoder clients probe --json`.
-This replaces the Codex row with an inspection of the program pinned
-in `policy/codex`, even if another executable appears first on PATH.
-The probe runs only `--version` and `exec --help`, each with a three-second
-timeout and 64 KiB capture limit. It supplies an empty temporary home
-and a system PATH. The pinned program runs as your user. Use a trusted
-installation that others cannot modify.
+Review the client **and the policy in a trusted workspace** before
+checking the pinned executable. Use the appropriate command below.
+Append `--json` for machine-readable results.
+
+| Command | Executable pin | Inspection arguments |
+| --- | --- | --- |
+| `goshcoder clients probe` | `policy/codex` | `--version`, `exec --help` |
+| `goshcoder clients probe claude` | `policy/claude` | `--version`, `--help` |
+
+Only the selected row uses the pin. Other rows show passive PATH matches.
+Each invocation has a three-second timeout, a 64 KiB capture limit,
+a temporary home and a system PATH. The program runs as your user.
+Choose a trusted installation that others cannot modify.
 
 - `invalid-pin` means the executable or digest could not be verified.
 - `probe-failed` means inspection failed or the version did not match
-  `codex-cli MAJOR.MINOR.PATCH`. Numbered prereleases such as
+  `codex-cli MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH (Claude Code)`.
+  Numbered prereleases such as
   `0.172.0-alpha.2`, `-beta.1` or `-rc.1` are also recognized.
 - `unsupported-version` means the advertised options lack a required flag.
 - `flags-advertised` means the help lists the base options. Schema support
@@ -188,17 +194,35 @@ installation that others cannot modify.
 
 The probe exits with status 1 if it cannot establish base flag support.
 Help text cannot verify runtime behavior or read-only enforcement.
-The adapter requests read-only execution, uses ephemeral sessions, has a
-deadline without immediate cancellation and counts usage when reported.
+Both adapters have a 120-second invocation deadline. Pausing or cancelling
+a mission can wait for the current call. Neither adapter continues sessions.
 
 ## Use an installed client
 
-For Codex, use `@codex MODEL`. Supply the canonical absolute executable
-path and its 64-character SHA-256 digest, separated by a space, in
-`policy/codex`. Use a path without whitespace. Review and pin the installed
-client before use. Sign in using the client's own supported login. Omit
-installed clients from `policy/models`. The dashboard forwards `HOME`
-and a configured `CODEX_HOME` to the pinned client. Use absolute paths.
+Set each explicit installed role to `@codex MODEL` or `@claude MODEL`.
+For example, put `@claude CLAUDE_MODEL_ID` in `policy/lead` and
+`@codex CODEX_MODEL_ID` in `policy/coder`, substituting exact model IDs.
+Swap the routes to reverse the roles. Leave `policy/advisor` absent
+to have the Lead review the Coder, or assign a separate reviewer.
+You can also pair one installed client with an HTTP role.
+
+For each selected client, create the pin file from the table above.
+Write its canonical absolute executable path and 64-character SHA-256
+digest on one line, separated by a space. Use a path without whitespace.
+Review the binary and its dependencies before pinning it. Keep the
+installation and workspace private. The controller checks the executable
+digest before dispatch and refuses a changed policy. Omit installed
+clients from `policy/models`.
+
+Sign in through the unmodified vendor application. The controller forwards
+`HOME` and, if set, the matching absolute `CODEX_HOME` or `CLAUDE_CONFIG_DIR`.
+It passes the role instructions and context through standard input in a
+temporary directory. It does not read account files or forward API keys,
+OAuth tokens or the general shell environment. The temporary prompt and
+response files are removed after the call. The controller reads at most
+1 MiB of response data. Redirection itself has no disk quota.
+
+### Codex
 
 The controller asks Codex for an ephemeral, read-only JSON session with
 shell, plugins, web search and delegation disabled. This requires a compatible
@@ -214,6 +238,48 @@ requests for the Coder on `@openai-local` and `@codex`. The latter requires
 a Codex CLI supporting `exec --output-schema`. Every scoped path becomes a
 required field. Only paths authorized for removal can have null values.
 The controller still validates the response before applying changes.
+
+### Claude Code
+
+Use the official, unmodified executable with `--restricted` support
+(version 2.1.248 or later). The client must support the flags shown by
+the probe. Review [Anthropic’s terms and authentication guidance](https://code.claude.com/docs/en/legal-and-compliance)
+before use. An operator authenticates directly with Anthropic and owns
+all resulting charges. Running Claude Code in a product or service has
+additional commercial requirements. Do not offer an intermediary sign-in
+or route other users’ requests through personal subscription credentials.
+
+The adapter requests one turn with `--print --output-format json`,
+`--permission-mode dontAsk`, an empty built-in tool list, denial of
+`mcp__*`, strict empty MCP configuration and disabled artifacts, hooks
+and slash commands. It requests no session persistence and disables
+nonessential traffic. The client can still retain some local state or
+apply managed settings. This is a **trusted process**, with no independent
+OS sandbox. Verify the client, its settings and the account it uses.
+
+Only a single successful `end_turn` result with no permission denials and
+an exact, single `modelUsage` key matching the selected model is accepted.
+Aliases or additional models may prevent acceptance. The controller counts
+reported input, cache reads, cache writes and output, including valid usage
+on rejected turns. Estimates price all three input categories at the
+configured input rate. A client cost field is not a verified bill.
+Reservations and caps apply to `@claude` and `model.MODEL` as usual.
+
+Project Coders return the normal text JSON proposal. Leave
+`policy/structured` absent for a Claude Coder. Claude's schema option
+adds a `StructuredOutput` tool, which conflicts with this one-turn
+tool-free contract.
+
+The implementation follows Anthropic’s [CLI reference](https://code.claude.com/docs/en/cli-reference),
+[noninteractive mode](https://code.claude.com/docs/en/headless),
+[result messages](https://code.claude.com/docs/en/agent-sdk/typescript#sdkresultmessage),
+[hooks](https://code.claude.com/docs/en/hooks) and
+[structured outputs](https://code.claude.com/docs/en/agent-sdk/structured-outputs).
+These references were checked through Context7 library `/websites/code_claude`
+and the official site. The [environment](https://code.claude.com/docs/en/env-vars)
+and [artifacts](https://code.claude.com/docs/en/artifacts) references
+describe the additional controls. Offline tests use simulated clients.
+A live Claude session and account billing have not been verified.
 
 ## Set limits and reconcile charges
 

@@ -30,8 +30,11 @@ fn validRoutes() bool {
     if exists("policy/tokens") && !validTokens() return false
     for role in ["lead", "coder", "advisor", "specialist", "arbitrator"] {
         const parts = split.Fields(roleSettings(role))
-        if len(parts) > 0 && parts[0] == "@codex" {
-            if len(parts) != 2 || !validSegment(parts[1]) || !exists("policy/codex") return false
+        if len(parts) > 0 && installedAdapter(parts[0]) {
+            if len(parts) != 2 || !validSegment(parts[1]) return false
+            if !exists(clientPolicy(parts[0])) return false
+            if role == "coder" && projectMode() && parts[0] == "@claude" &&
+                exists("policy/structured") return false
             continue
         }
         if len(parts) > 0 && origin(parts[0]) != "" {

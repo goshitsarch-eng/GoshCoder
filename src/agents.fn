@@ -1,6 +1,7 @@
 package gosh.coder
 import std.process
 import std.text
+import std.split
 
 // Deny by default. Each process can read only its input and system runtime.
 fn confinement() String {
@@ -20,11 +21,12 @@ fn dispatch(role String, input String, seq u64) outcome {
     if !write(path, input) return failed()
     const program = roleSettings(role)
     if program == "" return failed()
+    const route = split.Fields(program)
     const result = if text.StartsWith(text.Trim(program), "@foundation-check ") {
         checkFoundation(program, path, role, input)
     } else if text.Trim(program) == "@native" {
         nativeCall(physicalRole(role), path)
-    } else if text.StartsWith(text.Trim(program), "@codex ") {
+    } else if len(route) > 0 && installedAdapter(route[0]) {
         installedCall(role, input, program, seq)
     } else if text.StartsWith(text.Trim(program), "@") {
         modelCall(role, program, input, seq)
@@ -41,7 +43,7 @@ fn reserve(s state, phase String) bool {
     }
     const group = billingGroup(roleOf(phase))
     const label = match group {
-        "@ollama" | "@openai-local" | "@native" | "@codex" | "sandbox": text.Copy(group)
+        "@ollama" | "@openai-local" | "@native" | "@codex" | "@claude" | "sandbox": text.Copy(group)
         _: if transportKnown(group) { text.Copy(group) } else { "unsupported" }
     }
     const detail = reservation(s, roleOf(phase), label) else { return false }

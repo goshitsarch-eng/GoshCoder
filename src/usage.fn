@@ -146,6 +146,12 @@ fn meterHttp(wire String, raw String, seq u64) bool {
         if declared > pair.input + pair.output return write(path, total)
         return write(path, counted)
     }
+    recordTokens(seq, pair)
+}
+
+fn recordTokens(seq u64, pair tokenPair) bool {
+    const path = f"mission/tokens-${seq}"
+    const counted = f"${pair.input + pair.output}"
     if !write(f"mission/breakdown-${seq}", f"${pair.input} ${pair.output}") return false
     write(path, counted)
 }

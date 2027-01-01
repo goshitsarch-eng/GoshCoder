@@ -1,0 +1,98 @@
+package gosh.coder
+import std.json
+import std.process
+import std.text
+
+// Aggregate the main loop token counts. Claude reports cache writes and
+// reads separately from ordinary input. Rate estimates count them as input.
+fn claudeCache(&usage json.Object, key String) Option<u64> {
+    const value = usage.Take(key) else { return .Some(0) }
+    countValue($value)
+}
+
+fn claudeTokens($value json.Value) Option<tokenPair> {
+    var usage = match value { Object(data): data _: { return .None } }
+    const input = usage.Take("input_tokens") else { return .None }
+    const output = usage.Take("output_tokens") else { return .None }
+    const a = countValue($input) else { return .None }
+    const b = countValue($output) else { return .None }
+    const writes = claudeCache(&usage, "cache_creation_input_tokens") else { return .None }
+    const reads = claudeCache(&usage, "cache_read_input_tokens") else { return .None }
+    if a + writes + reads > 1000000000 return .None
+    .Some(tokenPair { input = a + writes + reads output = b })
+}
+
+fn claudeModel(&fields json.Object, expected String) bool {
+    const raw = fields.Take("modelUsage") else { return false }
+    var models = match raw { Object(data): data _: { return false } }
+    if models.Len() != 1 return false
+    const value = models.Take(expected) else { return false }
+    match value { Object(detail): detail.Len() > 0 _: false }
+}
+
+fn claudeSuccess(&fields json.Object) bool {
+    const kind = fields.Take("type") else { return false }
+    match kind { Text(name): { if name != "result" return false } _: { return false } }
+    const status = fields.Take("subtype") else { return false }
+    match status { Text(name): { if name != "success" return false } _: { return false } }
+    const error = fields.Take("is_error") else { return false }
+    match error { Bool(flag): { if flag return false } _: { return false } }
+    const stop = fields.Take("stop_reason") else { return false }
+    match stop { Text(reason): { if reason != "end_turn" return false } _: { return false } }
+    const turns = fields.Take("num_turns") else { return false }
+    const n = countValue($turns) else { return false }
+    if n != 1 return false
+    const denied = fields.Take("permission_denials") else { return false }
+    match denied { Array(list): list.Len() == 0 _: false }
+}
+
+fn claudeAnswer(raw String, model String, seq u64) String {
+    const root = json.Parse(raw) else { return "" }
+    var fields = match root { Object(data): data _: { return "" } }
+    // A failed turn can still consume tokens. Keep this fact independent
+    // of whether the answer can be used for the mission.
+    const usage = fields.Take("usage") else { return "" }
+    const pair = claudeTokens($usage) else { return "" }
+    if !recordTokens(seq, pair) return ""
+    if !claudeModel(&fields, model) || !claudeSuccess(&fields) return ""
+    for key in ["deferred_tool_use", "structured_output", "earlier_results", "tool_calls",
+        "local_command", "error", "errors", "api_error_status"] {
+        if const extra = fields.Take(key) {
+            match extra { Null: {} _: { return "" } }
+        }
+    }
+    const result = fields.Take("result") else { return "" }
+    match result { Text(message): message _: "" }
+}
+
+// The unmodified, operator-pinned client owns all authentication. Requests
+// disable built-in and MCP tools. This does not sandbox the client process.
+fn runClaude(client String, model String, dir String, seq u64) outcome {
+    const options = process.Options {
+        WorkingDirectory = .Some(text.Copy(dir))
+        InheritEnvironment = false
+        OutputLimit = 1048576
+    }
+    const created = process.Open(client, $options) else { return failed() }
+    var cmd = created
+    for arg in ["--print", "--output-format", "json", "--model", text.Copy(model),
+        "--restricted", "--max-turns", "1", "--no-session-persistence",
+        "--permission-mode", "dontAsk", "--tools", "", "--disallowedTools", "mcp__*",
+        "--disable-slash-commands", "--strict-mcp-config", "--mcp-config",
+        "{\"mcpServers\":{}}", "--settings",
+        "{\"disableAllHooks\":true,\"enableArtifact\":false}"] {
+        cmd.AddArgument(arg) else { return failed() }
+    }
+    if !accountHome(&cmd) || !clientDirectory(&cmd, "CLAUDE_CONFIG_DIR") return failed()
+    cmd.AddEnvironment("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1") else { return failed() }
+    cmd.AddEnvironment("PATH=/usr/bin:/bin") else { return failed() }
+    cmd.AddEnvironment("CLAUDE_CODE_DISABLE_ARTIFACT=1") else { return failed() }
+    cmd.SetTimeout(120000) else { return failed() }
+    const out = dir + "/events"
+    const code = cmd.RunRedirected(dir + "/prompt", out, "/dev/null", false) else {
+        return failed()
+    }
+    const answer = claudeAnswer(read(out), model, seq)
+    if code != 0 || text.Trim(answer) == "" return failed()
+    outcome { code = 0 body = text.Copy(answer) }
+}

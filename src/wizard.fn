@@ -67,7 +67,7 @@ fn policyVersion() String {
 
 fn newDraft() draft {
     const bare = git(["rev-parse", "--is-bare-repository"]) == "true"
-    if !bare && hostPlatform() == 2 {
+    if !bare && projectHost() {
         const root = git(["rev-parse", "--show-toplevel"])
         if root != "" return checkoutDraft(root)
     }
@@ -120,7 +120,7 @@ fn shownRole(value String) String {
     if spec == "@native" return "Native executable"
     if routeValid(spec) return spec
     const parts = split.Fields(spec)
-    if len(parts) == 2 && parts[0] == "@codex" && validSegment(parts[1]) return spec
+    if len(parts) == 2 && installedAdapter(parts[0]) && validSegment(parts[1]) return spec
     if len(parts) == 3 && origin(parts[0]) != "" && parts[2] == origin(parts[0]) &&
         validName(parts[1]) return parts[0] + " " + parts[1] + " " + parts[2]
     if text.StartsWith(spec, "@") return "Check model policy"

@@ -17,7 +17,8 @@ fn roleLines(ui screen) String {
     } else { "" }
     const role = if optional && value == "" { "lead" } else { roleTitle(ui.stepNo) }
     const program = if routeValid(value) { "Loopback model" }
-    else if value == "" { "Local default" } else if text.StartsWith(value, "@codex ") {
+    else if value == "" { "Local default" } else if text.StartsWith(value, "@codex ") ||
+        text.StartsWith(value, "@claude ") {
         "Installed agent"
     } else if text.StartsWith(value, "@") && text.Contains(value, "https://") {
         "HTTPS provider"

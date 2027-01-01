@@ -13,7 +13,7 @@ fn money(raw String) Option<u64> {
 
 fn chargeKey(key String) bool {
     key == "mission" || key == "sandbox" || key == "@native" ||
-        key == "@codex" || transportKnown(key) || providerCap(key) || modelCap(key)
+        installedAdapter(key) || transportKnown(key) || providerCap(key) || modelCap(key)
 }
 
 fn validRow(row [String]) bool {
@@ -153,7 +153,7 @@ fn providerKey(role String) String {
 fn modelKey(role String) String {
     const parts = split.Fields(roleSettings(role))
     if len(parts) < 2 return ""
-    if parts[0] != "@codex" && !transportKnown(parts[0]) return ""
+    if !installedAdapter(parts[0]) && !transportKnown(parts[0]) return ""
     "model." + parts[1]
 }
 

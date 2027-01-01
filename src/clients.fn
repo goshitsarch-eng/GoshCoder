@@ -54,7 +54,7 @@ fn launcherPath(candidate String) String {
 // symlink can identify a program but cannot serve as a policy pin.
 fn locateClient(command String, dirs [String]) clientInfo {
     var info = clientInfo {}
-    if command == "codex" { info.compatibility = "unverified" }
+    if installedAdapter("@" + command) { info.compatibility = "unverified" }
     for dir in dirs {
         if !text.StartsWith(dir, "/") || text.ByteLen(dir) > 4000 continue
         const path = launcherPath(dir + "/" + command)
@@ -83,6 +83,7 @@ fn inspectCommand(path String, dir String, args [String]) String {
     for entry in ["HOME=" + dir, "CODEX_HOME=" + dir, "PATH=/usr/bin:/bin"] {
         cmd.AddEnvironment(entry) else { return "" }
     }
+    cmd.AddEnvironment("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1") else { return "" }
     cmd.SetTimeout(3000) else { return "" }
     const result = cmd.Capture() else { return "" }
     if result.ExitCode != 0 return ""
@@ -93,8 +94,13 @@ fn inspectCommand(path String, dir String, args [String]) String {
 fn codexVersion(raw String) String {
     const parts = split.Fields(raw)
     if len(parts) != 2 || parts[0] != "codex-cli" || text.ByteLen(parts[1]) > 32 return ""
-    var base = text.Copy(parts[1])
-    if const suffix = text.Cut(parts[1], "-") {
+    versionNumber(parts[1])
+}
+
+fn versionNumber(value String) String {
+    if text.ByteLen(value) > 32 return ""
+    var base = text.Copy(value)
+    if const suffix = text.Cut(value, "-") {
         const label = text.Cut(suffix.After, ".") else { return "" }
         if label.Before != "alpha" && label.Before != "beta" && label.Before != "rc" return ""
         const index = parse.U64(label.After) else { return "" }
@@ -104,10 +110,10 @@ fn codexVersion(raw String) String {
     const numbers = split.Split(base, ".")
     if len(numbers) != 3 return ""
     for part in numbers {
-        const value = parse.U64(part) else { return "" }
-        discard value
+        const number = parse.U64(part) else { return "" }
+        discard number
     }
-    text.Copy(parts[1])
+    text.Copy(value)
 }
 
 fn advertised(tokens [String], flag String) bool {
@@ -117,10 +123,33 @@ fn advertised(tokens [String], flag String) bool {
     false
 }
 
+fn inspectClaude(&info clientInfo, dir String) void {
+    const version = split.Fields(inspectCommand(info.path, dir, ["--version"]))
+    if len(version) != 3 || version[1] != "(Claude" || version[2] != "Code)" return
+    info.version = versionNumber(version[0])
+    if info.version == "" || installedProgram(info.source) != info.path return
+    const raw = inspectCommand(info.path, dir, ["--help"])
+    if text.Trim(raw) == "" return
+    const tokens = split.Fields(text.Replace(raw, ",", " "))
+    info.compatibility = "unsupported-version"
+    info.structured = "disabled"
+    for flag in ["--print", "--model", "--output-format", "--restricted",
+        "--disable-slash-commands", "--max-turns", "--no-session-persistence",
+        "--permission-mode", "--tools", "--strict-mcp-config", "--mcp-config", "--settings"] {
+        if !advertised(tokens, flag) return
+    }
+    if !advertised(tokens, "--disallowedTools") && !advertised(tokens, "--disallowed-tools") return
+    info.compatibility = "flags-advertised"
+    info.readOnly = "tools-disabled-by-request"
+    info.cancellation = "deadline-only"
+    info.continuation = "disabled"
+    info.usage = "required"
+}
+
 fn inspectFlags(&info clientInfo, dir String) void {
     info.version = codexVersion(inspectCommand(info.path, dir, ["--version"]))
     if info.version == "" return
-    if installedProgram() != info.path return
+    if installedProgram(info.source) != info.path return
     const raw = inspectCommand(info.path, dir, ["exec", "--help"])
     if text.Trim(raw) == "" return
     const tokens = split.Fields(text.Replace(raw, ",", " "))
@@ -137,21 +166,21 @@ fn inspectFlags(&info clientInfo, dir String) void {
     info.usage = "when-reported"
 }
 
-fn pinnedInspection() clientInfo {
-    var info = clientInfo { source = "policy/codex" compatibility = "invalid-pin" }
-    const kind = fs.Kind("policy/codex") else { return info }
+fn pinnedInspection(command String) clientInfo {
+    var info = clientInfo { source = "policy/" + command compatibility = "invalid-pin" }
+    const kind = fs.Kind(info.source) else { return info }
     match kind { File: {} _: { return info } }
-    const config = split.Fields(read("policy/codex"))
+    const config = split.Fields(read(info.source))
     if len(config) != 2 return info
     const file = fs.Kind(config[0]) else { return info }
     match file { File: {} _: { return info } }
-    const path = installedProgram()
+    const path = installedProgram(info.source)
     if path == "" return info
     info.path = text.Copy(path)
     info.available = true
     info.compatibility = "probe-failed"
     const dir = fs.CreateTempDirectory("/tmp", "gosh-probe") else { return info }
-    inspectFlags(&info, dir)
+    if command == "claude" { inspectClaude(&info, dir) } else { inspectFlags(&info, dir) }
     fs.RemoveTree(dir, 1024, 16) else { info.compatibility = "cleanup-failed" return info }
     info
 }
@@ -174,7 +203,7 @@ fn describeClient(command String, c clientInfo) void {
     else { "not found" }
     print(cell(clientName(command), 20) + cell(command, 11) + cell(state, 16) + c.compatibility)
     if c.path != "" { print("  " + safe(c.path, 256)) }
-    if c.source != "policy/codex" return
+    if c.source == "PATH" return
     print("  Version " + c.version + "  Schema " + c.structured + "  Usage " + c.usage)
     print("  Read-only " + c.readOnly + "  Cancellation " + c.cancellation +
         "  Continuation " + c.continuation)
@@ -188,7 +217,9 @@ fn clientPath() String {
 
 fn clientReport(args [String]) i32 {
     const probe = len(args) > 1 && args[1] == "probe"
-    const count usize = if probe { 2 } else { 1 }
+    const claude = probe && len(args) > 2 && args[2] == "claude"
+    const selected = if claude { "claude" } else { "codex" }
+    const count usize = if claude { 3 } else if probe { 2 } else { 1 }
     const machine = len(args) == count + 1 && args[count] == "--json"
     if !machine && len(args) != count return 2
     const path = clientPath()
@@ -199,16 +230,16 @@ fn clientReport(args [String]) i32 {
     var code i32 = 0
     for name in ["codex", "claude", "muse", "gemini", "copilot", "agy", "opencode", "kimi",
         "vibe", "kiro-cli", "devin", "grok"] {
-        const info = if probe && name == "codex" { pinnedInspection() }
+        const info = if probe && name == selected { pinnedInspection(name) }
         else { locateClient(name, dirs) }
-        if probe && name == "codex" && info.compatibility != "flags-advertised" { code = 1 }
+        if probe && name == selected && info.compatibility != "flags-advertised" { code = 1 }
         if !machine { describeClient(name, info) continue }
         if rows != "" { rows += "," }
         rows += clientRow(name, info)
     }
     if machine { print("{\"clients\":[" + rows + "]}") return code }
-    print("Authentication unknown. Only Codex has a dispatch adapter.")
-    if !probe { print("Review policy/codex before running clients probe to check CLI flags.") }
+    print("Authentication unknown. Only Codex and Claude Code have dispatch adapters.")
+    if !probe { print("Review pins before running clients probe (Codex) or clients probe claude.") }
     else { print("Flags report advertised options only. Read-only enforcement is unverified.") }
     code
 }
