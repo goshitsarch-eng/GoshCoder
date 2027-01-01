@@ -16,6 +16,22 @@ class Decisions(unittest.TestCase):
     snapshot = projects.Project.snapshot
     start = projects.Project.start
 
+    def test_stale_amendment_guard(self):
+        self.init()
+        self.start()
+        def head():
+            return (self.journal/'head').read_text().split()[1]
+        previous = head()
+        self.cli('step')
+        self.cli('step')
+        now = head()
+        self.cli('amend', '--at', previous, stdin='Rejected change', code=6)
+        self.cli('amend', '--at', '', stdin='Invalid change', code=2)
+        self.assertEqual(head(), now)
+        self.cli('amend', '--at', now, stdin='Bound change')
+        self.assertIn('Bound change', json.loads(self.cli('report'))['amendments'])
+        self.assertNotIn('Rejected change', json.loads(self.cli('report'))['amendments'])
+
     def test_amend_is_additive_and_requires_fresh_authorization(self):
         self.init()
         self.start()
