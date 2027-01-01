@@ -59,7 +59,7 @@ Read the generated files in `policy/` before setup. They specify the objective, 
 | `check-timeout` | Per-check deadline in seconds, 1–3600. Default 120. |
 | `revisions`, `arbitrations` | Optional integer correction limit per assignment (0–100) and dispute call limit per mission (0–1000). |
 | `review-every` | Number of assignments between reviews (1–256). Use 0 for final review only. |
-| `decisions` | Require structured technical guidance when resolving a dispute. |
+| `decisions` | Require structured arbitration from an operator-defined program. Built-in project model routes already require it. |
 | `resolve-first` | Require a Coder objection and structured decision before edits. See [conflict handling](VERIFICATION.md#resolving-conflicting-instructions-before-edits). |
 | `splice` | Make one exact replacement in a single existing file. Preserves surrounding source. |
 | `criteria` | Additional named requirements checked separately on the baseline and final tree. |
@@ -118,7 +118,7 @@ When the combined report exceeds 32 KiB, the controller shares that prompt space
 
 A bare rejection such as `REVISE` triggers one clarification request to the same reviewer if corrections are enabled. It consumes another request and the usual budget reservation. The controller rechecks the evidence first. A second vague rejection blocks the mission. If the Coder resubmits an unchanged rejected tree, the controller retests it and asks the reviewer to trace the proposed behavior. A repeated finding against that tree can go to arbitration even if the wording changes. The arbitrator can direct a correction. Approval still requires a fresh review. A further rejection of the same disputed tree stops the loop.
 
-When `policy/decisions` exists, the decision maker must return a JSON object with exactly five nonempty string fields. The field `decision` takes `confirm`, `alternative`, `modify` or `investigate`. The other fields are `reasoning`, `action`, `acceptance` and `uncertainty`. A technical opinion can direct a correction. It cannot approve a merge.
+Built-in project model routes require a JSON object with exactly five nonempty string fields for every arbitration, including when the Lead serves as arbitrator. Set `policy/decisions` to require the same from a custom script or native program. The field `decision` takes `confirm`, `alternative`, `modify` or `investigate`. The other fields are `reasoning`, `action`, `acceptance` and `uncertainty`. An investigation allows one follow-up decision on new evidence. Another investigation request blocks the dispute. A technical opinion can direct a correction. It cannot approve a merge.
 
 ## Export the result
 

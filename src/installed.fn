@@ -74,9 +74,13 @@ fn runCodex(client String, model String, dir String, role String, seq u64, focus
         text.Copy(model), "--json"] {
         cmd.AddArgument(arg) else { return failed() }
     }
-    if role == "coder" && focus != objectionScope && projectMode() && exists("policy/structured") {
-        const schema = dir + "/proposal.json"
-        const spec = if spliceMode() { spliceSchema() } else { schemaFor(focus) }
+    const decide = role == "arbitrator" && structuredDecision()
+    const propose = role == "coder" && focus != objectionScope && exists("policy/structured")
+    if projectMode() && (decide || propose) {
+        const schema = if decide { dir + "/decision.json" } else { dir + "/proposal.json" }
+        const spec = if decide { decisionSchema() }
+        else if spliceMode() { spliceSchema() }
+        else { schemaFor(focus) }
         if !write(schema, spec) return failed()
         cmd.AddArgument("--output-schema") else { return failed() }
         cmd.AddArgument(schema) else { return failed() }

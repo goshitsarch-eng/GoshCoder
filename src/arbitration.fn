@@ -92,15 +92,19 @@ fn arbitrate(s state) bool {
     if structuredDecision() && !validDecision(result.body) {
         return recordNext("arbitrating", "blocked", digest(result.body), "invalid-decision")
     }
-    if dispute(read("mission/source")) != s.object return false
+    const research = projectMode() && structuredDecision() && asksForEvidence(result.body)
+    // A request for more evidence may lead to one follow-up decision. It
+    // cannot start an open-ended chain of model-only investigations.
+    if research && s.investigate {
+        return recordNext("arbitrating", "blocked", digest(result.body), "repeated-investigation")
+    }
+    if !retryCurrent(s) || dispute(read("mission/source")) != s.object return false
     const feedback = read("mission/feedback") + "\nSECOND OPINION\n" + result.body
     if !write(f"mission/decision-${s.seq + 1}", feedback) return false
     // Keep the disputed evidence intact while a decision is pending. A crash
     // before publishing the event can safely re-enter the same dispute.
     if !resolveFirst() && !write("mission/feedback", feedback) return false
-    const reason = if projectMode() && structuredDecision() && asksForEvidence(result.body) {
-        "research-requested"
-    } else { "opinion-recorded" }
+    const reason = if research { "research-requested" } else { "opinion-recorded" }
     recordNext("arbitrating", "revision", digest(feedback), reason)
 }
 

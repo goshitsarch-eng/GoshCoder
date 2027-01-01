@@ -1,4 +1,5 @@
 """A pre-edit dispute must lead to a decision before any implementation."""
+import hashlib
 import json
 import platform
 import unittest
@@ -98,6 +99,73 @@ else echo '{OBJECT}'; fi''')
         self.assertIn('no-progress',log)
         self.assertNotIn(' generated ',log)
         self.assertEqual(log.count(' arbitrating '),1)
+
+    def test_followup_investigation_is_bounded_even_with_new_objection(self):
+        first = projects.emit({**ANSWER, 'decision':'investigate', 'action':'Check zero input'})
+        self.prepare(coder=f"""if grep -q 'Check zero input' "$1"; then
+    echo 'OBJECT A negative amount also gives an incorrect result.'
+else echo '{OBJECT}'; fi""", decision=first)
+        self.start()
+        self.cli('run', code=5)
+        self.assertEqual(self.snapshot()['detail'], 'repeated-investigation')
+        self.assertEqual(self.snapshot()['requests'], 5)
+        self.assertEqual(self.cli('history').count(' arbitrating '), 2)
+        self.assertNotIn(' generated ', self.cli('history'))
+        followup = (self.journal/'input-11').read_text()
+        self.assertIn('Check zero input', followup)
+        self.assertIn('negative amount', followup)
+
+    def test_new_evidence_permits_a_decision_and_correction(self):
+        first = projects.emit({**ANSWER, 'decision':'investigate', 'action':'Check zero input'})
+        decision = f"""if grep -q 'PRIOR INVESTIGATION REQUEST' "$1"; then {projects.emit(ANSWER)}
+else {first}; fi"""
+        coder = f"""if grep -q 'Combine both integer inputs' "$1"; then {projects.emit(self.files)}
+elif grep -q 'Check zero input' "$1"; then
+    echo 'OBJECT With 0 and 1, subtraction returns -1 instead of 1.'
+else echo '{OBJECT}'; fi"""
+        self.prepare(coder=coder, decision=decision)
+        self.start()
+        self.cli('run')
+        self.assertEqual(self.snapshot()['phase'], 'merged')
+        self.assertEqual(self.snapshot()['requests'], 7)
+        self.assertEqual(self.cli('history').count(' reviewing '), 1)
+        self.assertEqual(self.cli('history').count(' arbitrating '), 2)
+        self.assertNotIn('Check zero input', (self.journal/'input-17').read_text())
+
+    def test_pinned_codex_arbitrator_gets_decision_schema_without_opt_in(self):
+        client = self.root/'codex'
+        payload = json.dumps(dict(type='item.completed',
+            item=dict(type='agent_message', text=json.dumps(ANSWER))))
+        client.write_text("""#!/bin/sh
+set -eu
+test "$1" = exec
+while test "$1" != --output-schema; do shift; done
+python3 - "$2" <<'PYTHON'
+import json, sys
+with open(sys.argv[1]) as stream:
+    schema = json.load(stream)
+assert not schema['additionalProperties']
+assert set(schema['required']) == {'decision','action','acceptance','reasoning','uncertainty'}
+assert 'investigate' in schema['properties']['decision']['enum']
+PYTHON
+grep -q 'OBJECTION OR FAILURE'
+printf '%%s\\n' '%s'
+echo '{"type":"turn.completed","usage":{"input_tokens":12,"cached_input_tokens":5,"output_tokens":4}}'
+""" % payload)
+        client.chmod(0o700)
+        self.init(coder=f"""if grep -q 'Combine both integer inputs' "$1"; then
+    {projects.emit(self.files)}
+else echo '{OBJECT}'; fi""")
+        (self.policy/'arbitrator').write_text('@codex judge')
+        digest = hashlib.sha256(client.read_bytes()).hexdigest()
+        (self.policy/'codex').write_text(str(client)+' '+digest)
+        (self.policy/'finance').write_text('mission 500\nlead 50 300\ncoder 10 100\n'
+                                           'arbitrator 100 100\n')
+        self.start()
+        self.cli('run')
+        self.assertEqual(self.snapshot()['phase'], 'merged')
+        self.assertEqual(self.snapshot()['reservedMicrousd'], 220)
+        self.assertIn('opinion-recorded', self.cli('history'))
 
     def test_unavailable_decision_retries_without_authorizing_edits(self):
         self.prepare(decision='exit 1')

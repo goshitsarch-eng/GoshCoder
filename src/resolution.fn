@@ -18,7 +18,14 @@ fn validResolutionPolicy() bool {
     raw == "" && !exists("policy/library")
 }
 
-fn structuredDecision() bool { resolveFirst() || exists("policy/decisions") }
+// Built-in model routes receive the five-field decision contract even when
+// the Lead arbitrates. Keep operator-defined program protocols opt-in.
+fn structuredDecision() bool {
+    if resolveFirst() || exists("policy/decisions") return true
+    if !projectMode() return false
+    const route = split.Fields(roleSettings("arbitrator"))
+    len(route) > 0 && (transportKnown(route[0]) || installedAdapter(route[0]))
+}
 
 fn awaitingObjection(s state) bool {
     s.investigate || resolveFirst() && s.opinionAt == 0
@@ -53,7 +60,8 @@ fn assignmentGuide(role String, focus String) String {
 
 fn requestObjection(s state, refs String, files String) bool {
     const question = if s.investigate {
-        "\nInvestigate this decision. Bring new evidence before editing.\n" + opinion(s)
+        "\nInvestigate this decision. Bring new evidence before editing.\n" + opinion(s) +
+            "\nLatest proposal\n" + read("mission/source") + "\nChecks\n" + reviewEvidence(s)
     } else { "" }
     const prompt = reviewBrief(s) + refs + question + files + "\nBaseline\n" +
         gateContext(read("mission/baseline"), s.baselineAt, 0) +
@@ -106,7 +114,11 @@ fn resolvedAssignment(s state, refs String, files String, job String) String {
 
 fn resolutionContext(s state) String {
     if !structuredDecision() return activePlan(s)
-    reviewBrief(s) + "\nBASELINE\n" + gateContext(read("mission/baseline"), s.baselineAt, 0)
+    const prior = if s.investigate {
+        "\nPRIOR INVESTIGATION REQUEST\n" + read(f"mission/output-${s.opinionAt}") +
+            "\nResolve the case now using the new evidence. Another investigation is unavailable."
+    } else { "" }
+    reviewBrief(s) + prior + "\nBASELINE\n" + gateContext(read("mission/baseline"), s.baselineAt, 0)
 }
 
 fn asksForEvidence(raw String) bool {

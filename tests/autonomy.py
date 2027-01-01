@@ -22,7 +22,14 @@ class Endpoint(BaseHTTPRequestHandler):
         case = self.server.case
         request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         try:
-            result = case.respond(request['model'], request['messages'][-1]['content'])
+            prompt = request['messages'][-1]['content']
+            if 'OBJECTION OR FAILURE' in prompt:
+                schema = request['response_format']['json_schema']
+                case.assertTrue(schema['strict'])
+                case.assertFalse(schema['schema']['additionalProperties'])
+                case.assertEqual(set(schema['schema']['required']),
+                                 {'decision', 'reasoning', 'action', 'acceptance', 'uncertainty'})
+            result = case.respond(request['model'], prompt)
         except Exception as problem:
             case.errors.append(problem)
             self.send_error(500)
@@ -65,7 +72,6 @@ class Autonomy(unittest.TestCase):
         (self.policy/'finance').write_text('mission 600\nlead 50 300\ncoder 10 300\n')
         (self.policy/'models').write_text(
             'lead @openai-local director\ncoder @openai-local implementer\n')
-        (self.policy/'decisions').touch()
         (self.policy/'final').write_text(f'grep -qx {COUNT} stage.txt')
         for role in ['arbitrator', 'advisor', 'specialist', 'standby']:
             self.assertFalse((self.policy/role).exists())
@@ -127,6 +133,24 @@ class Autonomy(unittest.TestCase):
         self.assertEqual(state['reservedMicrousd'], 60)
         self.assertEqual(state['activeAssignment'], 1)
         self.assertEqual(state['totalAssignments'], COUNT)
+
+    def test_shared_lead_rejects_incomplete_decision_by_default(self):
+        replies = iter(['TASK fix totals', 'OBJECT Need a decision on rounding for negative amounts',
+                        '{"decision":"modify","action":"round up"}'])
+
+        def respond(key, prompt):
+            self.calls.append(key)
+            return next(replies)
+
+        self.respond = respond
+        self.start()
+        self.cli('run', code=5)
+        self.assertEqual(self.errors, [])
+        self.assertEqual(self.calls, ['director', 'implementer', 'director'])
+        self.assertEqual(self.snapshot()['detail'], 'invalid-decision')
+        self.assertEqual(self.snapshot()['reservedMicrousd'], 110)
+        self.assertFalse(self.snapshot()['approvalCurrent'])
+        self.assertEqual(self.snapshot()['head'], self.base)
 
     def test_interrupt_correct_escalate_review_and_export(self):
         self.start()
