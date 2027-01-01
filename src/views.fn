@@ -138,10 +138,15 @@ fn updateScreen(&ui screen, event keyEvent) bool {
 }
 
 fn pauseToken(cmd String, token String) String {
-    if cmd != "run" && cmd != "resume" && cmd != "step" return ""
+    if cmd != "run" && cmd != "resume" && cmd != "step" && cmd != "ask" return ""
     const s = replay(false) else { return "" }
     if s.chain != token return ""
     text.Copy(s.id)
+}
+
+fn clearSentDraft(&ui screen, note String) void {
+    if text.StartsWith(note, "/ask    Done") { ui.question = questionDraft {} }
+    if text.StartsWith(note, "/amend    Done") { ui.amendment = amendmentDraft {} }
 }
 
 task display($keys Receiver<keyEvent>, size terminal.Size, $esc String, wizard bool) screen {
@@ -188,7 +193,7 @@ task display($keys Receiver<keyEvent>, size terminal.Size, $esc String, wizard b
             }
             const note = results.receive(): {
                 ui.busy = false
-                if text.StartsWith(note, "/amend    Done") { ui.amendment = amendmentDraft {} }
+                clearSentDraft(&ui, note)
                 ui.notice = note
                 dirty = true
             }
@@ -254,6 +259,7 @@ fn nextAction(s state) String {
         "review-pending": if s.clarifying {
             "Clarification needed. Use /resume for a fresh review."
         } else { "Review unavailable. Use /resume to retry the same candidate." }
+        "asking": "Waiting for a Lead reply. If interrupted, /step closes the request."
         "planning": "Engineering Lead is planning the mission."
         "coding": "Coder is preparing a proposal."
         "assisting": "Coder and specialist are working in parallel."
@@ -268,7 +274,8 @@ fn nextAction(s state) String {
         "saving": "Controller is recording a local checkpoint."
         "merging": "Controller is integrating locally."
         "setup": "Use /step to request a plan."
-        "planned": "Waiting for operator authorization. Inspect /plan first."
+        "planned": if projectMode() { "Review /plan. Use /ask before /authorize." }
+        else { "Waiting for operator authorization. Inspect /plan first." }
         "authorized": "Use /step to generate a proposal or /run to continue."
         "generated": "Verification required. Use /step to run the check."
         "verified": "Independent review required. Use /step to continue."

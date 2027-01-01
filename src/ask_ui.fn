@@ -1,0 +1,117 @@
+package gosh.coder
+import std.text
+
+const askMenu u64 = 24
+const conversationMenu u64 = 25
+
+struct questionDraft {
+    id String = ""
+    plan u64 = 0
+    note String = ""
+}
+
+fn openConversation(&ui screen) void {
+    ui.mode = "home"
+    if ui.form.source != "" { ui.notice = "Open a private project workspace." return }
+    ui.page = conversationMenu
+    ui.offset = 0
+    ui.follow = false
+}
+
+fn questionHistory(s state) prompts {
+    var p = freshPrompts()
+    // A plan awaiting authorization admits only question pairs. Reading the
+    // private question preserves multiline text without parsing delimiters.
+    for i in 0..s.talk.count {
+        const event = s.talk.planAt + 1 + 2 * i
+        const note = read(f"mission/question-${event}")
+        if validQuestion(note) { rememberPrompt(&p, note) }
+    }
+    p
+}
+
+fn openQuestion(&ui screen) void {
+    ui.mode = "home"
+    if ui.busy { ui.notice = "Controller busy." return }
+    if ui.form.source != "" { ui.notice = "Open a private project workspace." return }
+    const s = replay(false) else { ui.notice = "No active project. Check /overview." return }
+    ui.notice = questionIssue(s)
+    if ui.notice != "" return
+    if ui.question.id != s.id || ui.question.plan != s.talk.planAt {
+        ui.question = questionDraft { id = text.Copy(s.id) plan = s.talk.planAt }
+    }
+    ui.questions = questionHistory(s)
+    ui.token = text.Copy(s.chain)
+    ui.menu = askMenu
+    ui.input = text.Copy(ui.question.note)
+    ui.prompts.cursor = text.ByteLen(ui.input)
+    ui.mode = "ask"
+    ui.offset = 0
+    ui.follow = false
+    ui.lossy = false
+}
+
+fn questionEditorKey(&ui screen, key u64) void {
+    if key == 27 {
+        if !ui.lossy { ui.question.note = text.Copy(ui.input) }
+        ui.input = ""
+        ui.mode = "home"
+        ui.lossy = false
+        return
+    }
+    if key == 21 { ui.lossy = false }
+    if ui.lossy { ui.notice = "Ctrl+U to reset or Esc to exit." return }
+    if key != 13 { promptKey(&ui, key) return }
+    const note = text.Trim(ui.input)
+    if !validQuestion(note) { ui.notice = "Enter a question for the Lead." return }
+    const s = replay(false) else { ui.notice = "Journal unavailable." return }
+    if s.chain != ui.token { ui.notice = "Mission changed. Esc and reopen /ask." return }
+    ui.notice = questionIssue(s)
+    if ui.notice != "" return
+    ui.question.note = text.Copy(note)
+    ui.mode = "action"
+    ui.offset = 0
+}
+
+fn questionReview(ui screen, s state) String {
+    const issue = questionIssue(s)
+    if issue != "" return issue + "\nEsc returns to the editor."
+    const charge = term("lead", 1) else { return questionNotice(ui, s, "Charge unknown") }
+    questionNotice(ui, s, f"Reserve ${charge} micro-USD")
+}
+
+fn questionNotice(ui screen, s state, cost String) String {
+    "ASK ENGINEERING LEAD\n" + identity("lead") + f"\nPlan event ${s.talk.planAt}\n" +
+        f"Send one Lead request   ${s.attempts + 1} of ${requestLimit(s)}\n" + cost +
+        "\nIncludes the plan and earlier replies. Failures count against limits." +
+        "\nNo changes or authorization. Do not send secrets.\n\nQUESTION\n" + ui.question.note
+}
+
+fn confirmQuestion(&ui screen, key u64) void {
+    if key == 27 {
+        ui.mode = "ask"
+        ui.follow = false
+        ui.offset = 0
+        return
+    }
+    if key != 25 return
+    ui.mode = "home"
+    ui.input = ""
+    const s = replay(false) else { ui.notice = "Journal unavailable." return }
+    if s.chain != ui.token || s.id != ui.question.id {
+        ui.notice = "Mission changed. Reopen /ask."
+        return
+    }
+    ui.notice = questionIssue(s)
+    if ui.notice != "" return
+    openConversation(&ui)
+    ui.queued = "ask"
+}
+
+fn submitQuestion(token String, note String) String {
+    const status = sendNote("ask", token, note)
+    if status == 0 return "/ask    Done   See /conversation."
+    if status == 1 return "No answer. Check /conversation and /usage."
+    if status == 2 return "Question or conversation too large."
+    commandResult("ask", status)
+}

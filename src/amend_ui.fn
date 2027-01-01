@@ -123,7 +123,7 @@ fn confirmAmendment(&ui screen, key u64) void {
 
 // Pipe text directly to the CLI. Only the expected journal head is passed in
 // argv. The CLI replays and checks that head again under its workspace lock.
-fn sendAmendment(token String, note String) i32 {
+fn sendNote(command String, token String, note String) i32 {
     const app = process.Executable() else { return -1 }
     const options = process.Options {
         WorkingDirectory = .None
@@ -132,10 +132,11 @@ fn sendAmendment(token String, note String) i32 {
     }
     const created = process.Open(app, $options) else { return -1 }
     var cmd = created
-    for arg in ["amend", "--at", text.Copy(token)] {
+    for arg in [text.Copy(command), "--at", text.Copy(token)] {
         cmd.AddArgument(arg) else { return -1 }
     }
-    cmd.AddEnvironment("PATH=/usr/bin:/bin") else { return -1 }
+    if !processPath(&cmd) return -1
+    if command == "ask" && !forwardHeaders(&cmd) return -1
     cmd.AddEnvironment("GIT_CONFIG_NOSYSTEM=1") else { return -1 }
     cmd.AddEnvironment("GIT_CONFIG_GLOBAL=/dev/null") else { return -1 }
     const launch = spawn process.Start($cmd)
@@ -155,7 +156,7 @@ fn sendAmendment(token String, note String) i32 {
 }
 
 fn submitAmendment(token String, note String) String {
-    const status = sendAmendment(token, note)
+    const status = sendNote("amend", token, note)
     if status == 0 {
         const s = replay(false) else { return "/amend    Done   Check /events." }
         const next = if paused(s) { "/resume" } else { "/step" }

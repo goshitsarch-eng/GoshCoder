@@ -66,6 +66,7 @@ fn archivedPanel(args [String]) i32 {
     const s = archivedState(args[1]) else { return 4 }
     const dir = "archive/" + s.id
     if len(args) == 2 return summaryFor(dir, s)
+    if args[2] == "conversation" && len(args) == 3 return showConversation(s, false)
     if args[2] == "transcript" && len(args) == 4 {
         const n = parse.U64(args[3]) else { return 2 }
         if n < 1 || n > s.seq || !exists(f"${dir}/input-${n}") return 2

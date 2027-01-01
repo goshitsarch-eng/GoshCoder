@@ -14,12 +14,14 @@ const pageUp u64 = 1114120
 const pageDown u64 = 1114121
 const homeButton u64 = 1114122
 const endButton u64 = 1114123
-const commandCount u64 = 24
+const commandCount u64 = 26
 
 struct screen {
     decision decisionCursor = decisionCursor {}
     teamOrigin u64 = 9
     amendment amendmentDraft
+    question questionDraft = questionDraft {}
+    questions prompts
     archive archiveBrowser
     prompts prompts
     amendments prompts
@@ -53,6 +55,7 @@ fn newScreen(width u64, height u64, wizard bool) screen {
         amendment = amendmentDraft {}
         archive = archiveBrowser {}
         amendments = freshPrompts()
+        questions = freshPrompts()
         pasteBuffer = "" prompts = freshPrompts() pasting = false follow = false eventNo = 0
         busy = false queued = "" token = ""
         width = width height = height page = 0 offset = 0 mode = mode
@@ -65,7 +68,7 @@ fn pageName(n u64) String {
     const names = ["overview", "plan", "diff", "verify", "review", "events",
         "config", "activity", "usage", "setup", "help", "start", "step", "authorize",
         "run", "merge", "cancel", "pause", "resume", "export", "archive", "amend",
-        "decisions", "extend-requests"]
+        "decisions", "extend-requests", "ask", "conversation"]
     text.Copy(names[usize.From(n)])
 }
 
@@ -79,7 +82,8 @@ fn menuHint(n u64) String {
         "Stop at the next controller boundary", "Pause at the next controller boundary",
         "Resume the authorized mission", "Create a local branch in the source project",
         "Archive the finished mission", "Add instructions and require a new plan",
-        "Inspect reviews, arbitration and evidence", "Increase the mission request cap"]
+        "Inspect reviews, arbitration and evidence", "Increase the mission request cap",
+        "Ask the Lead about the plan before authorizing", "Questions and advisory replies"]
     text.Copy(hints[usize.From(n)])
 }
 
@@ -139,19 +143,25 @@ fn openWizard(&ui screen) void {
     ui.input = ""
 }
 
+fn selectCommand(&ui screen) void {
+    if !matches(ui.menu, ui.input) return
+    if ui.menu == askMenu { openQuestion(&ui) return }
+    if ui.menu == conversationMenu { openConversation(&ui) return }
+    if ui.menu == extendMenu { openAllowance(&ui) return }
+    if ui.menu == decisionsMenu { openDecisions(&ui) return }
+    if ui.menu == amendMenu { openAmendment(&ui) return }
+    if ui.menu > 10 { chooseCommand(&ui) return }
+    if ui.menu == 9 { openWizard(&ui) return }
+    if ui.menu == 10 { ui.mode = "help" ui.offset = 0 return }
+    ui.page = ui.menu
+    ui.offset = 0
+    ui.mode = "home"
+}
+
 fn menuKey(&ui screen, key u64) void {
     if key == 27 { ui.mode = "home" return }
     if key == 13 || key == 10 {
-        if !matches(ui.menu, ui.input) return
-        if ui.menu == extendMenu { openAllowance(&ui) return }
-        if ui.menu == decisionsMenu { openDecisions(&ui) return }
-        if ui.menu == amendMenu { openAmendment(&ui) return }
-        if ui.menu > 10 { chooseCommand(&ui) return }
-        if ui.menu == 9 { openWizard(&ui) return }
-        if ui.menu == 10 { ui.mode = "help" ui.offset = 0 return }
-        ui.page = ui.menu
-        ui.offset = 0
-        ui.mode = "home"
+        selectCommand(&ui)
         return
     }
     if key == downKey || key == 9 {
@@ -166,6 +176,13 @@ fn menuKey(&ui screen, key u64) void {
 
 fn homeKey(&ui screen, key u64) void {
     if scrollKey(&ui, key) return
+    if ui.page == conversationMenu && (key == 27 || key == leftKey || key == backTab) {
+        ui.page = if key == 27 { 0 } else { 1 }
+        ui.offset = 0
+        ui.follow = false
+        return
+    }
+    if ui.page == conversationMenu && (key == 9 || key == rightKey) { ui.page = 0 }
     if ui.page == decisionsMenu && decisionNavigation(&ui, key) return
     if ui.page == 7 && (key == 91 || key == 93) {
         if ui.form.source == "" { browseHistory(&ui, key == 91) }
@@ -370,6 +387,7 @@ fn handleKey(&ui screen, key u64) bool {
     match ui.mode {
         "archives" | "record" | "restore": { archiveKey(&ui, key) }
         "extra": { allowanceKey(&ui, key) }
+        "ask": { questionEditorKey(&ui, key) }
         "amend": { amendEditorKey(&ui, key) }
         "action": { actionKey(&ui, key) }
         "menu": { menuKey(&ui, key) }

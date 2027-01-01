@@ -10,7 +10,7 @@ fn visibleAssignments(s state) u64 {
 }
 
 fn activeAssignment(s state) u64 {
-    if s.phase == "planned" || terminalPhase(s.phase) return 0
+    if s.phase == "planned" || s.phase == "asking" || terminalPhase(s.phase) return 0
     if s.taskCount <= s.completedTasks return 0
     s.completedTasks + 1
 }

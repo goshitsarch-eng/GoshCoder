@@ -54,7 +54,7 @@ fn pasteText(&ui screen, content String) void {
         ui.input += content
         return
     }
-    if !objectiveEditor(ui) && ui.mode != "amend" || ui.lossy {
+    if !objectiveEditor(ui) && ui.mode != "amend" && ui.mode != "ask" || ui.lossy {
         ui.notice = "Paste into the mission objective editor."
         return
     }

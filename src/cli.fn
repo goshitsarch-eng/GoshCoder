@@ -17,6 +17,7 @@ fn help() i32 {
     print("            clients [probe [codex|claude|gemini|copilot]] [--json]")
     print("  Start     wizard  setup  step  plan  config  authorize")
     print("  Profile   profile economy|balanced|quality|sustained|custom   (before setup)")
+    print("  Discuss   ask QUESTION | ask - | ask @FILE   conversation [--json]")
     print("  Amend     amend OBJECTIVE   Then replan and authorize again")
     print("  Control   run  step  pause  resume  cancel  recover  merge  export  archive")
     print("  Checkout  worktree /ABSOLUTE/NEW/PATH  integrate BRANCH  (after export)")
@@ -91,6 +92,7 @@ fn recordsQuery(args [String]) i32 {
 }
 
 fn query(args [String]) i32 {
+    if args[0] == "conversation" return conversationCommand(args)
     if args[0] == "criteria" return criteriaCommand(args)
     const monitor = monitorQuery(args)
     if monitor >= 0 return monitor

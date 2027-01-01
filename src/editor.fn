@@ -25,11 +25,13 @@ fn freshPrompts() prompts {
 fn objectiveEditor(ui screen) bool { ui.mode == "edit" && ui.stepNo == 3 && ui.field == 1 }
 
 fn promptLimit(ui screen) u64 {
+    if ui.mode == "ask" return questionLimit
     if ui.mode == "amend" return amendmentMax
     promptMax
 }
 
 fn limitNotice(ui screen) String {
+    if ui.mode == "ask" return "4 KiB limit. Ctrl+U to reset."
     if ui.mode == "amend" return "16 KiB limit. Ctrl+U to reset."
     "Prompt limit 32 KiB. Ctrl+U to reset."
 }
@@ -56,7 +58,10 @@ fn storePrompt(&ui screen) void {
 
 fn recallPrompt(&ui screen, older bool) void {
     const current = text.Copy(ui.input)
-    if ui.mode == "amend" {
+    if ui.mode == "ask" {
+        ui.input = historyItem(&ui.questions, current, older)
+        ui.notice = historyPosition(ui.questions)
+    } else if ui.mode == "amend" {
         ui.input = historyItem(&ui.amendments, current, older)
         ui.notice = historyPosition(ui.amendments)
     } else {
@@ -126,9 +131,13 @@ fn promptPanel(ui screen, c String, width u64) String {
     const currentLine = u64.From(len(before))
     const rows = ui.height - 7
     const top = if currentLine > rows { currentLine - rows } else { 0 }
-    const title = if ui.mode == "amend" { "   AMEND OBJECTIVE" } else { "   MISSION OBJECTIVE" }
+    const title = if ui.mode == "ask" { "   ASK ENGINEERING LEAD" }
+    else if ui.mode == "amend" { "   AMEND OBJECTIVE" } else { "   MISSION OBJECTIVE" }
     var frame = brand(c) + paint(c, aqua) + title
-    if ui.mode == "amend" {
+    if ui.mode == "ask" {
+        frame += pos(c, 2) + paint(c, faint) +
+            cell("  Discuss the plan. One request. Review before sending.", width)
+    } else if ui.mode == "amend" {
         frame += pos(c, 2) + paint(c, faint) +
             cell("  Add instructions. A new plan and authorization will be required.", width)
     }
@@ -141,7 +150,9 @@ fn promptPanel(ui screen, c String, width u64) String {
             cell("  " + lines[usize.From(row)], width)
     }
     const hint = if ui.lossy { "Cannot apply. Ctrl+U to reset." }
-    else if ui.mode == "amend" { "Enter review   Ctrl+J newline   Esc keep draft" }
+    else if ui.mode == "amend" || ui.mode == "ask" {
+        "Enter review   Ctrl+J newline   Esc keep draft"
+    }
     else { "Enter apply   Ctrl+J newline   Esc keep draft" }
     const keys = "  Ctrl+P/N history   Ctrl+U clear   Ctrl+A/E start/end"
     frame + pos(c, ui.height - 2) + paint(c, panelBg) + paint(c, aqua) +

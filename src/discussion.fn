@@ -1,0 +1,124 @@
+package gosh.coder
+import std.text
+import std.split
+
+const questionLimit u64 = 4096
+const answerLimit u64 = 16384
+const turnLimit u64 = 6
+const questionScope String = ":plan-question:"
+
+// Reconstructed from the same journal in active and archived workspaces.
+// An amendment starts a fresh context. No answer becomes an instruction,
+// decision, task, verification result or authorization.
+struct discussion {
+    planAt u64 = 0
+    planHash String = ""
+    count u64 = 0
+    pending String = ""
+    display String = ""
+    rows String = ""
+    context String = ""
+}
+
+fn validQuestion(note String) bool {
+    text.Trim(note) != "" && text.ByteLen(note) <= questionLimit && validPrompt(note)
+}
+
+fn validAnswer(reply String) bool {
+    text.Trim(reply) != "" && text.ByteLen(reply) <= answerLimit &&
+        validPrompt(text.Replace(reply, "\t", " "))
+}
+
+fn discussionEvent(&s state, dir String, fields [String]) bool {
+    const event = s.seq + 1
+    match fields[1] {
+        "amended": { s.talk = discussion {} }
+        "planned": {
+            s.talk = discussion { planAt = event planHash = text.Copy(fields[4]) }
+        }
+        "asking": {
+            if len(fields) != 8 && len(fields) != 9 || fields[6] != "reserved" return false
+            if s.talk.planHash != s.object || s.talk.count >= turnLimit return false
+            const note = read(f"${dir}/question-${event}")
+            if !validQuestion(note) || digest(note) != fields[4] return false
+            s.talk.pending = text.Copy(note)
+            s.talk.count += 1
+        }
+        "answered": {
+            if len(fields) != 8 || s.talk.pending == "" || fields[4] != s.talk.planHash {
+                return false
+            }
+            if fields[6] == "reply" {
+                const reply = read(f"${dir}/output-${s.seq}")
+                if !validAnswer(reply) || digest(reply) != fields[7] return false
+                rememberReply(&s.talk, event - 1, "reply", reply)
+            } else {
+                if fields[7] != "-" || !questionFailure(fields[6]) return false
+                rememberReply(&s.talk, event - 1, fields[6], "")
+            }
+        }
+        "cancelled": {
+            if s.phase == "asking" { rememberReply(&s.talk, event - 1, "cancelled", "") }
+        }
+        _: {}
+    }
+    true
+}
+
+fn questionFailure(reason String) bool {
+    reason == "interrupted" || reason == "unavailable" || reason == "invalid-answer"
+}
+
+fn questionRow(event u64, note String, status String, reply String) String {
+    f"{\"event\":${event}," + "\"status\":" + quote(status) + ",\"question\":" + quote(note) +
+        ",\"answer\":" + optionalName(reply) + "}"
+}
+
+fn appendTurn(list String, row String) String {
+    if list == "" return text.Copy(row)
+    list + "," + row
+}
+
+fn turnText(event u64, note String, status String, reply String) String {
+    const answer = if reply == "" { "No published reply / " + status } else { text.Copy(reply) }
+    f"QUESTION   ${event}\n" + note + "\n\nENGINEERING LEAD\n" + answer + "\n\n"
+}
+
+fn rememberReply(&talk discussion, event u64, status String, reply String) void {
+    const row = questionRow(event, talk.pending, status, reply)
+    talk.rows = appendTurn(talk.rows, row)
+    if reply != "" { talk.context = appendTurn(talk.context, row) }
+    talk.display = turnText(event, talk.pending, status, reply) + talk.display
+    talk.pending = ""
+}
+
+fn conversationText(s state) String {
+    if s.talk.planAt == 0 return "No current plan. Use /step to plan first."
+    const latest = if s.talk.pending == "" { "" }
+    else { turnText(s.seq, s.talk.pending, "pending", "") }
+    const tip = if s.phase == "planned" {
+        "/ask to discuss   /amend to change the goal   /authorize to proceed"
+    } else { "Questions are available only before authorizing a plan." }
+    f"PLAN ${s.talk.planAt}   ${s.talk.count}/${turnLimit} questions   Newest first\n" +
+        tip + "\nReplies are advisory. The plan stays unchanged.\n\n" + latest + s.talk.display
+}
+
+fn showConversation(s state, machine bool) i32 {
+    if machine {
+        const rows = if s.talk.pending == "" { text.Copy(s.talk.rows) } else {
+            appendTurn(s.talk.rows, questionRow(s.seq, s.talk.pending, "pending", ""))
+        }
+        const plan = if s.talk.planAt == 0 { "null" } else { f"${s.talk.planAt}" }
+        print("{\"mission\":" + quote(s.id) + ",\"planEvent\":" + plan +
+            f",\"limit\":${turnLimit}," + "\"turns\":[" + rows + "]}")
+    } else {
+        for line in split.Lines(conversationText(s)) { print(safe(line, 1048576)) }
+    }
+    0
+}
+
+fn conversationCommand(args [String]) i32 {
+    if len(args) != 1 && (len(args) != 2 || args[1] != "--json") return 2
+    const s = replay(false) else { return 4 }
+    showConversation(s, len(args) == 2)
+}

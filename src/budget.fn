@@ -5,7 +5,7 @@ import std.parse
 
 fn roleOf(phase String) String {
     match phase {
-        "planning" | "lead-deciding": "lead"
+        "planning" | "asking" | "lead-deciding": "lead"
         "coding": "coder"
         "assisting": "specialist"
         "reviewing": "advisor"

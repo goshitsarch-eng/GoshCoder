@@ -41,6 +41,7 @@ fn resolutionPlan() String {
 }
 
 fn assignmentGuide(role String, focus String) String {
+    if role == "lead" && focus == questionScope return questionGuide()
     if role == "coder" && focus == objectionScope {
         return "You are the implementation engineer. Analyze the conflict between the two " +
             "specifications. Do not modify files. Answer with one single line: OBJECT " +

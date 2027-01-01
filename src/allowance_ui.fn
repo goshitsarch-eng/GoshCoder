@@ -81,6 +81,7 @@ fn allowancePrompt(ui screen) String {
 
 fn jobInput(ui screen, cmd String) String {
     if cmd == "extend-requests" return text.Copy(ui.input)
+    if cmd == "ask" return text.Copy(ui.question.note)
     if cmd == "amend" return text.Copy(ui.amendment.note)
     ""
 }

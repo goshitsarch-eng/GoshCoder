@@ -159,6 +159,7 @@ fn decisionPanel(item decisionCursor, dir String, s state) String {
 fn liveRole(s state) String {
     if s.id == "" return ""
     const activity = match s.phase {
+        "asking": "Lead answering a plan question"
         "planning": "Lead planning"
         "lead-deciding": "Lead resolving unavailable arbitration"
         "coding": if awaitingObjection(s) { "Coder assessing conflict" }

@@ -1157,6 +1157,41 @@ class Terminal(unittest.TestCase):
         self.quit()
         self.assertFalse((self.root/'mission').exists())
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_ask_send_history_and_approval_gate(self):
+        self.amendment_fixture()
+        self.see(b'ASK ENGINEERING LEAD', b'/ask\r')
+        note = 'What about zero?\nExplain 计算.'
+        self.see(b'Explain', b'\x1b[200~'+note.encode()+b'\x1b[201~')
+        self.see(b'q quit', b'\x1b')
+        self.see(b'What about zero?', b'/ask\r')
+        self.see(b'Ctrl+Y send', b'\r')
+        self.assertFalse((self.journal/'question-4').exists())
+        self.see(b'Enter review', b'\x1b')
+        self.see(b'Send one Lead request', b'\r')
+        self.see(b'/ask    Done', b'\x19')
+        state = json.loads(self.cli_json('status'))
+        self.assertEqual((state['phase'], state['requests']), ('planned', 2))
+        self.assertEqual(json.loads(self.cli_json('conversation'))['turns'][0]['question'], note)
+        self.see(b'QUESTION   4', b'/conversation\r')
+        self.see(b'Enter review', b'/ask\r')
+        self.see(b'What about zero?', b'\x10')
+        self.see(b'q quit', b'\x1b')
+        self.quit()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_stale_ask_and_bundled_confirmation(self):
+        self.amendment_fixture()
+        self.see(b'Enter review', b'/ask\r')
+        self.see(b'Ctrl+Y send', b'Any risk?\r')
+        os.write(self.master, b'x\x19')
+        self.assertEqual(json.loads(self.cli_json('status'))['requests'], 1)
+        sp.check_output([APP, 'amend', 'Change the scope description.'], cwd=self.root)
+        self.see(b'Mission changed', b'\x19')
+        self.assertFalse((self.journal/'question-4').exists())
+        self.assertEqual(json.loads(self.cli_json('status'))['phase'], 'amended')
+        self.quit()
+
     def amendment_fixture(self):
         self.import_project()
         self.cli('setup')

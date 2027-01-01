@@ -40,6 +40,10 @@ fn dispatchScoped(role String, input String, seq u64, focus String) outcome {
 }
 
 fn reserve(s state, phase String) bool {
+    reserveCall(s, phase, "")
+}
+
+fn reserveCall(s state, phase String, question String) bool {
     if expired(s) || exists("mission/stop") || paused(s) || fingerprint() != s.policy return false
     if !withinBudget(s, phase) {
         print("Request budget exhausted")
@@ -50,7 +54,13 @@ fn reserve(s state, phase String) bool {
         print(check.message)
         return false
     }
-    if !record(s, phase, s.object, check.detail) return false
+    if phase == "asking" {
+        if !validQuestion(question) || !write(f"mission/question-${s.seq + 1}", question) {
+            return false
+        }
+    }
+    const object = if phase == "asking" { digest(question) } else { text.Copy(s.object) }
+    if !record(s, phase, object, check.detail) return false
     if check.message != "" { print(check.message) }
     true
 }

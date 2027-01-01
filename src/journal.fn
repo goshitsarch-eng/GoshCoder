@@ -6,6 +6,7 @@ import std.parse
 import std.time
 
 struct state {
+    talk discussion = discussion {}
     id String
     tree String = ""
     anchor String = ""
@@ -74,7 +75,8 @@ fn allowed(before String, after String) bool {
         "empty": after == "setup"
         "setup" | "amended" | "plan-pending": after == "planning"
         "planning": after == "planned" || after == "plan-pending"
-        "planned": after == "authorized"
+        "planned": after == "authorized" || after == "asking"
+        "asking": after == "answered"
         "authorized": after == "coding" || after == "generated"
         "revision" | "milestone": after == "coding"
         "coding": after == "disputed" || after == "generated" || after == "assisting" ||
@@ -99,7 +101,7 @@ fn allowed(before String, after String) bool {
 }
 
 fn reserves(phase String) bool {
-    phase == "planning" || phase == "coding" ||
+    phase == "planning" || phase == "asking" || phase == "coding" ||
         phase == "assisting" || phase == "reviewing" || deciding(phase)
 }
 
@@ -184,14 +186,14 @@ fn foldEntry(&s state, dir String, entry String, history bool) bool {
     if s.seq > 0 && (fields[2] != s.base || fields[3] != s.policy) return false
     if fields[1] == "setup" && !validOriginal(dir, fields) return false
     const number = s.seq + 1
-    if !loadTerms(&s, dir, fields, number) return false
+    if !loadTerms(&s, dir, fields, number) || !discussionEvent(&s, dir, fields) return false
     if fields[1] == "authorized" && fields[4] != s.object return false
     rememberEvidence(&s, fields[1], fields[4])
     if history { print(pair[0]) }
     if !progress(&s, fields, pair[1]) return false
     s.seq += 1
     if fields[1] != "allowance" {
-        s.phase = text.Copy(fields[1])
+        s.phase = if fields[1] == "answered" { "planned" } else { text.Copy(fields[1]) }
         s.detail = text.Copy(fields[6])
     }
     s.base = text.Copy(fields[2])

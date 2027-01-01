@@ -82,6 +82,7 @@ fn actionText(ui screen, s state) String {
     const cmd = operationLabel(ui.menu)
     const heading = "Confirm /" + pageName(ui.menu) + "\n" + menuHint(ui.menu) + "\n\n"
     if ui.token != commandToken(cmd) return "Workspace changed. Press Esc and review again."
+    if cmd == "ask" return questionReview(ui, s)
     if cmd == "amend" return amendmentReview(ui, s)
     if cmd == "extend-requests" return "INCREASE REQUEST CAP\n" + allowanceText(ui, s)
     if cmd == "export" {
@@ -105,6 +106,7 @@ fn actionText(ui screen, s state) String {
 
 fn actionKey(&ui screen, key u64) void {
     if scrollKey(&ui, key) return
+    if ui.menu == askMenu { confirmQuestion(&ui, key) return }
     if ui.menu == amendMenu { confirmAmendment(&ui, key) return }
     ui.mode = "home"
     ui.follow = false
@@ -150,6 +152,7 @@ fn invokeCli(cmd String, token String) String {
 
 task commandJob($cmd String, $token String, $change String, $done Sender<String>) void {
     const note = if cmd == "amend" { submitAmendment(token, change) }
+    else if cmd == "ask" { submitQuestion(token, change) }
     else if cmd == "extend-requests" { submitAllowance(token, change) }
     else { invokeCli(cmd, token) }
     const delivered = done.send($note)

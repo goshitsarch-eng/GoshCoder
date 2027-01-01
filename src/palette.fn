@@ -126,7 +126,8 @@ fn menuRow(c String, n u64, width u64, selected bool) String {
         "Initialize workspace", "Advance one operation", "Approve local work",
         "Run until next gate", "Integrate checkpoint", "Request a stop",
         "Pause after operation", "Resume mission", "Export to new branch", "Archive mission",
-        "Amend objective", "Review and arbitration", "Increase request cap"]
+        "Amend objective", "Review and arbitration", "Increase request cap",
+        "Ask about the plan", "Plan discussion"]
     const hint = if width < 55 { text.Copy(brief[usize.From(n)]) } else { menuHint(n) }
     paint(c, bg) + paint(c, fg) + cell(marker + pageName(n), 18) +
         paint(c, light) + cell(hint, width - 18)
@@ -169,6 +170,7 @@ fn helpText() String {
         "m Amend goal    a Archived missions\n" +
         "d Decisions     [ ] earlier/later\n" +
         "e Evidence      l Latest decision\n" +
+        "/ask   /conversation   Discuss plan\n" +
         "/extend-requests    Increase cap\n" +
         "/export  /archive\n\n" +
         "Use /start, /step, /authorize and /run.\n" +
@@ -220,6 +222,7 @@ fn panelText(ui screen, s state) String {
 }
 
 fn missionBody(ui screen, s state) String {
+    if ui.page == conversationMenu return conversationText(s)
     if ui.page == decisionsMenu return decisionPanel(ui.decision, "mission", s)
     if ui.page == 0 return overviewText(s)
     if ui.page == 1 return planPanel(s)
@@ -336,7 +339,7 @@ fn redraw(&ui screen, esc String) void {
                     mainPanel(&ui, c, initial(), width) + paint(c, "0")) return }
             mainPanel(&ui, c, s, width)
         }
-        "amend": promptPanel(ui, c, width)
+        "amend" | "ask": promptPanel(ui, c, width)
         "archives" | "record" | "restore": archivePanel(&ui, c, width)
         _: wizardPanel(&ui, c, width)
     }
@@ -344,12 +347,17 @@ fn redraw(&ui screen, esc String) void {
 }
 
 
+fn confirmationKeys(menu u64) String {
+    if menu == askMenu return "  Ctrl+Y send   Esc edit"
+    if menu == amendMenu return "  Ctrl+Y confirm    Esc edit"
+    "  Ctrl+Y confirm    Esc cancel"
+}
+
 fn promptText(ui screen) String {
     if ui.mode == "extra" return allowancePrompt(ui)
     if ui.mode == "help" return "  Keyboard shortcuts"
     if ui.mode == "menu" return "  /" + ui.input + "_"
-    if ui.mode == "action" && ui.menu == amendMenu return "  Ctrl+Y confirm    Esc edit"
-    if ui.mode == "action" return "  Ctrl+Y confirm    Esc cancel"
+    if ui.mode == "action" return confirmationKeys(ui.menu)
     if ui.notice != "" return "  " + ui.notice
     if ui.page == decisionsMenu return "  e Evidence / reply   Esc overview"
     if ui.busy return "  Running    /pause    /cancel"
