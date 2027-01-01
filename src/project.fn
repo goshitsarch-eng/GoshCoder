@@ -9,6 +9,11 @@ import std.time
 fn projectMode() bool { exists("policy/files") }
 
 fn projectInstruction() String {
+    if exists("policy/structured") {
+        return "Write the complete implementation. Return a JSON object with one field " +
+            "per listed path. Each value is the full source text with escaped newlines. " +
+            "No commentary or fences. For new files write the entire file from scratch."
+    }
     "Return only a JSON object mapping authorized paths to full new UTF-8 text. " +
         "Omit unchanged files. Use null only for explicitly removable paths. " +
         "Escape newlines. No markdown. If blocked by conflicting directions, " +

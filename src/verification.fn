@@ -1,5 +1,6 @@
 package gosh.coder
 import std.text
+import std.split
 import std.time
 
 fn evidence(source String) String {
@@ -39,12 +40,23 @@ fn testSource(s state) bool {
     recordNext("testing", "verified", evidence(source), "exit-0")
 }
 
+// A fresh reviewer sees the approved task list, not the planning exchange.
+fn reviewBrief() String {
+    if !projectMode() return read("mission/plan")
+    var prompt = "OBJECTIVE\n" + read("policy/objective") + "\nASSIGNMENTS\n"
+    for line in split.Lines(read("mission/plan")) {
+        if !text.StartsWith(line, "TASK ") { break }
+        prompt += line + "\n"
+    }
+    prompt + "SCOPE\n" + fileList() + "\nREQUIRED CHECK\n" + read("policy/verify")
+}
+
 fn review(s state) bool {
     const source = read("mission/source")
     if evidence(source) != s.object return false
     const refs = contextFor(s.base) else { return false }
     if !reserve(s, "reviewing") return false
-    const context = read("mission/plan") + refs + "\nBEFORE\n" + read("mission/original") +
+    const context = reviewBrief() + refs + "\nBEFORE\n" + read("mission/original") +
         "\nAFTER\n" + source + "\nEVIDENCE\n" + excerpt(read("mission/test"))
     const extra = if projectMode() {
         "\nActual Git diff\n" + projectDiff(s) +

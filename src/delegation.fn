@@ -1,5 +1,6 @@
 package gosh.coder
 import std.split
+import std.json
 import std.text
 import std.random
 
@@ -67,6 +68,24 @@ fn correction(s state, reason String, detail String) bool {
     recordNext(s.phase, "revision", key, detail)
 }
 
+// Do not offer an absent file as an example answer. Keep the original
+// canonical manifest for the verifier, including its distinction from empty text.
+fn workFiles(snapshot String) String {
+    var prompt = ""
+    const root = json.Parse(snapshot) else { return "" }
+    var fields = match root { Object(items): items _: { return "" } }
+    for row in split.Lines(fileList()) {
+        const path = fileKey(row)
+        const item = fields.Take(path) else { return "" }
+        match item {
+            Null: { prompt += "\nCREATE " + quote(path) + " from scratch" }
+            Text(body): { prompt += "\nEXISTING " + quote(path) + "\n" + quote(body) }
+            _: { return "" }
+        }
+    }
+    prompt
+}
+
 // Stateless dispatch deliberately reconstructs only the current task and its
 // evidence. The full parent plan stays bound by the journal across restarts.
 fn delegateTask(s state, refs String) bool {
@@ -74,17 +93,22 @@ fn delegateTask(s state, refs String) bool {
     const job = taskAt(s.completedTasks)
     if job == "" return false
     const number = s.completedTasks + 1
+    const files = workFiles(snapshot)
+    if files == "" || s.attempts > requestLimit(s) return false
     const remaining = requestLimit(s) - s.attempts
     const context = read("mission/plan") + refs + f"\nAssignment ${number}: " + job +
-        f"\nRequests left ${remaining}. Current files (null means absent)\n" + snapshot +
+        f"\nRequests left ${remaining}. Files for this assignment" + files +
         "\n" + projectInstruction()
     const previous = if s.phase == "revision" {
         "\nRejected proposal\n" + read("mission/source") + "\nCorrection\n" +
             read("mission/feedback")
     } else { "" }
+    const goal = if exists("policy/structured") {
+        "\nImplement now: " + read("policy/objective")
+    } else { "" }
     if !reserve(s, "coding") return false
     const pending = replay(false) else { return false }
-    const result = dispatch("coder", context + previous, s.seq + 1)
+    const result = dispatch("coder", context + previous + goal, s.seq + 1)
     if result.code != 0 || result.body == "" {
         const seed = random.FromSystem() else { return false }
         var rng = seed
