@@ -81,7 +81,7 @@ class AppleMission(unittest.TestCase):
             for args in [['init', '-qb', 'main'], ['add', 'answer.txt'],
                          ['-c', 'user.name=Test', '-c', 'user.email=t@example.invalid',
                           'commit', '-qm', 'fixture']]:
-                subprocess.run(['/usr/bin/git', *args], cwd=repo, check=True)
+                subprocess.run(['/usr/bin/git', '-c', 'maintenance.auto=false', *args], cwd=repo, check=True)
             lead = """if grep -q 'Actual Git diff' "$1"; then echo APPROVE
                       else echo 'TASK Replace the value with 42.'; fi"""
             coder = """echo '{"answer.txt":"42"}'"""

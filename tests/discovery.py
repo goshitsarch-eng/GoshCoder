@@ -56,7 +56,7 @@ class Discovery(unittest.TestCase):
         (self.repo/'bin/tool').chmod(0o755)
         (self.repo/'docs/link').symlink_to('../.hidden')
         self.git('add', '.')
-        self.git('-c', 'maintenance.auto=false', '-c', 'user.name=Tester',
+        self.git('-c', 'user.name=Tester',
                  '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'base')
         self.base = self.git('rev-parse', 'HEAD')
         (self.repo/SKILL).write_text('local dirty edit')
@@ -86,7 +86,7 @@ class Discovery(unittest.TestCase):
         self.assertNotIn('make test',self.cli('discover','checks'))
 
     def git(self, *args, cwd=None):
-        return subprocess.check_output(['git', *args], cwd=cwd or self.repo, text=True).strip()
+        return subprocess.check_output(['git', '-c', 'maintenance.auto=false', *args], cwd=cwd or self.repo, text=True).strip()
 
     def cli(self, *args, code=0, cwd=None):
         result = subprocess.run([APP, *args], cwd=cwd or self.work, capture_output=True,
@@ -96,7 +96,7 @@ class Discovery(unittest.TestCase):
 
     def refreshed_snapshot(self, *paths):
         self.git('add', '-A', '--', *paths)
-        self.git('-c', 'maintenance.auto=false', '-c', 'user.name=Tester',
+        self.git('-c', 'user.name=Tester',
                  '-c', 'user.email=t@example.invalid', 'commit', '-qm', 'guide fixtures')
         self.work = self.work.with_name(self.work.name + '-next')
         self.context = self.work/'policy/context'

@@ -56,7 +56,7 @@ else
 fi"""
 
     def git(self, *args, cwd=None):
-        return subprocess.check_output(['git', *args], cwd=cwd or self.repo, text=True).strip()
+        return subprocess.check_output(['git', '-c', 'maintenance.auto=false', *args], cwd=cwd or self.repo, text=True).strip()
 
     def commit(self, message):
         self.git('-c', 'user.name=Tester', '-c', 'user.email=test@example.invalid',

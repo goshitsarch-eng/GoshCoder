@@ -17,7 +17,7 @@ class Mission(unittest.TestCase):
         self.base = self.git('rev-parse','main')
 
     def git(self,*args):
-        return sp.check_output(['git',*args],cwd=self.root,text=True).strip()
+        return sp.check_output(['git','-c','maintenance.auto=false',*args],cwd=self.root,text=True).strip()
 
     def call(self,command,ok=True):
         r=sp.run([APP,command],cwd=self.root,text=True,capture_output=True,timeout=15)

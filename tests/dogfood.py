@@ -88,7 +88,7 @@ def snapshot(dest):
         shutil.copyfile(ROOT/name, dest/name)
     run(dest, 'git', 'init', '-qb', 'packaging')
     run(dest, 'git', 'add', '.')
-    run(dest, 'git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost',
+    run(dest, 'git', '-c', 'maintenance.auto=false', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@localhost',
         'commit', '-qm', 'GoshCoder source snapshot')
     return run(dest, 'git', 'rev-parse', 'HEAD')
 
