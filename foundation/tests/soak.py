@@ -1,6 +1,6 @@
 """Keep one TUI open across repeated offline missions and CLI restarts."""
 import argparse, fcntl, hashlib, json, os, pathlib, pty, resource, select, shutil
-import struct, subprocess as sp, termios, time
+import struct, subprocess as sp, sys, termios, time
 
 def soak(seconds):
     app=pathlib.Path('goshcoder').resolve()
@@ -19,7 +19,7 @@ def soak(seconds):
             if not select.select([master],[],[],.2)[0]: continue
             data+=os.read(master,32768)
             for frame in data.split(b'\x1b[2J'):
-                if (b'FOUNDATION' in frame and panel.upper() in frame and
+                if (b'ENGINEERING' in frame and panel.upper() in frame and
                     b'  '+phase+b'   |' in frame and b'q quit' in frame):
                     return
         raise RuntimeError('missing complete terminal panel '+panel.decode())
@@ -74,7 +74,8 @@ def soak(seconds):
         sp.run(['git','fsck','--no-progress'],cwd=root,check=True,stdout=sp.DEVNULL)
         print(json.dumps(dict(passed=True,missions=len(missions),elapsed=round(time.monotonic()-start,3),
               frames=frames,max_refresh_ms=round(1000*max_ui,3),peak_ui_kib=peak,
-              peak_child_bytes=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)),flush=True)
+              peak_child_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss //
+              (1024 if sys.platform == "darwin" else 1))),flush=True)
     finally:
         if ui and ui.poll() is None: ui.kill(); ui.wait()
         os.close(master); os.close(slave)

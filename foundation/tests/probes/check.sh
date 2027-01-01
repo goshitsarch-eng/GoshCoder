@@ -3,10 +3,27 @@ set -eu
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/probes/native.c native.c -o "$dir/probe"
-cp tests/probes/platform.fn src/gates.fn "$dir"
+cp tests/probes/transitions.fn tests/probes/platform.fn src/gates.fn "$dir"
 cd "$dir"
 printf ab | ./probe
 foundationc run platform.fn
+# A well-formed transition can still be invalid at runtime.
+foundationc run transitions.fn
+sed 's/from Verified to Accepted/from Unknown to Accepted/' transitions.fn > invalid.fn
+if foundationc check invalid.fn >result 2>&1; then exit 1; fi
+grep 'FDN1210.*unknown state Unknown' result
+cp gates.fn moved.fn
+cat >>moved.fn <<'MOVE'
+fn submit($change candidate) void { discard change }
+fn main() i32 {
+    const change = candidate { oid = "abc" }
+    submit($change)
+    print(change.oid)
+    0
+}
+MOVE
+if foundationc check moved.fn >result 2>&1; then exit 1; fi
+grep 'FDN2065.*moved binding change' result
 probe(){
     cat gates.fn > case.fn
     echo "fn main() i32 { const work = candidate { oid = \"abc\" }

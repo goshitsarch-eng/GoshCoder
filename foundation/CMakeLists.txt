@@ -40,7 +40,7 @@ file(WRITE "${stage}/foundation.lock" "${lock}")
 add_custom_target(foundation_cli ALL
   COMMAND "${CMAKE_COMMAND}" -E copy_if_different
           VERSION Makefile foundation.package native.c LICENSE NOTICE FOUNDATION-LICENSE
-          INSTALL.md SECURITY-REVIEW.md CONFIGURATION.md "${stage}"
+          INSTALL.md SECURITY-REVIEW.md CONFIGURATION.md PROVIDERS.md "${stage}"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory src "${stage}/src"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory unit "${stage}/unit"
   COMMAND "${CMAKE_COMMAND}" -E copy_directory tests "${stage}/tests"

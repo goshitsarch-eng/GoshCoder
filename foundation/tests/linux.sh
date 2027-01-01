@@ -11,7 +11,7 @@ umask 077
 dir=$(mktemp -d)
 trap 'rm -rf "$dir"' EXIT
 cp -R VERSION Makefile foundation.package foundation.lock src unit native.c tests tools \
-    LICENSE NOTICE FOUNDATION-LICENSE INSTALL.md SECURITY-REVIEW.md CONFIGURATION.md "$dir/"
+    LICENSE NOTICE FOUNDATION-LICENSE INSTALL.md SECURITY-REVIEW.md CONFIGURATION.md PROVIDERS.md "$dir/"
 cd "$dir"
 make test
 python3 tests/package.py

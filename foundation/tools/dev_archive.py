@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 FILES = ('goshcoder', 'LICENSE', 'NOTICE', 'FOUNDATION-LICENSE', 'INSTALL.md',
-         'SECURITY-REVIEW.md', 'CONFIGURATION.md')
+         'SECURITY-REVIEW.md', 'CONFIGURATION.md', 'PROVIDERS.md')
 
 
 def target():

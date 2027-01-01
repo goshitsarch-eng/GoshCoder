@@ -1,0 +1,29 @@
+package probes.transitions
+
+state_machine Gate {
+    state Proposed
+    state Verified
+    state Accepted
+    on Check from Proposed to Verified
+    on Approve from Verified to Accepted
+}
+
+fn rejected(&gate Gate) bool {
+    gate.Approve() else problem {
+        discard problem
+        return true
+    }
+    false
+}
+
+fn main() i32 {
+    var gate Gate = .Proposed
+    if !rejected(&gate) return 1
+    gate.Check() else problem { discard problem return 2 }
+    gate.Approve() else problem { discard problem return 3 }
+    if !rejected(&gate) return 4
+    match gate {
+        Accepted: 0
+        _: 5
+    }
+}
