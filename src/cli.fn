@@ -8,14 +8,15 @@ fn help() i32 {
     print("  mission /ABSOLUTE/NEW/WORKSPACE REF OBJECTIVE CHECK LEAD CODER PATH...")
     print("  Use - for stdin or @FILE for an objective. Prefix removable paths with -.")
     print("  Context   discover [--json | search TEXT [PATH] | show PATH | attach PATH... | clear]")
-    print("  Routes    doctor  team  providers  models")
+    print("            attach NAME [ABSOLUTE_FILE]  (default stdin)")
+    print("  Routes    doctor  team  providers  models  clients [probe] [--json]")
     print("  Start     wizard  setup  step  plan  config  authorize")
     print("  Amend     amend OBJECTIVE   Then replan and authorize again")
     print("  Control   run  step  pause  resume  cancel  recover  merge  export  archive")
     print("  Inspect   tui  overview  status [--json]  history  events")
     print("            diff  verify  review  usage  activity  transcript EVENT")
     print("  Catalog   catalog DATA_DIRECTORY PROVIDER MODEL")
-    print("  Records   report  sessions  session ID [PANEL]  restore ID")
+    print("  Records   report [--jsonl]  sessions  session ID [PANEL | --jsonl]  restore ID")
     print("  Charges   settle EVENT MICROUSD   extend-requests COUNT")
     print("  Import    import PATH PROFILE [TOKEN]")
     print("Authorization includes local integration into main. No remote publication.")
@@ -64,11 +65,22 @@ fn statusJson() i32 {
     0
 }
 
-fn query(args [String]) i32 {
+fn recordsQuery(args [String]) i32 {
+    if len(args) == 2 && args[0] == "report" && args[1] == "--jsonl" return exportRecord("")
+    if len(args) == 3 && args[0] == "session" && args[2] == "--jsonl" {
+        if args[1] == "" return 2
+        return exportRecord(args[1])
+    }
     if len(args) == 1 && args[0] == "sessions" return listSessions()
     if len(args) == 1 && args[0] == "report" return missionReport()
     if args[0] == "session" return archivedPanel(args)
     if len(args) == 2 && args[0] == "restore" return restoreSession(args[1])
+    - 1
+}
+
+fn query(args [String]) i32 {
+    const records = recordsQuery(args)
+    if records >= 0 return records
     if len(args) == 4 && args[0] == "catalog" return catalog(args[1], args[2], args[3])
     if len(args) == 2 && args[0] == "transcript" return transcript(args[1])
     if len(args) == 2 && args[0] == "status" && args[1] == "--json" return statusJson()

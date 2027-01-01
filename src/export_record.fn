@@ -1,0 +1,42 @@
+package gosh.coder
+import std.text
+
+// A portable inspection record, not an import format or a transferable grant.
+// Hold the workspace lock until the final event marker has been written.
+fn exportRecord(id String) i32 {
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    if id == "" {
+        const currentRecord = replay(false) else { return 4 }
+        return emitRecord("mission", currentRecord)
+    }
+    const old = archivedState(id) else { return 4 }
+    emitRecord("archive/" + id, old)
+}
+
+fn recordPart(dir String, name String) bool {
+    const path = dir + "/" + name
+    if !exists(path) return true
+    const content = read(path)
+    const encoded = quote(content)
+    if encoded == "" return false
+    print("{\"file\":" + quote(name) + ",\"digest\":" + quote(digest(content)) +
+        ",\"content\":" + encoded + "}")
+    true
+}
+
+fn emitRecord(dir String, s state) i32 {
+    if !terminalPhase(s.phase) return 1
+    if summaryFor(dir, s) != 0 return 4
+    for file in ["objective", "original", "baseline", "plan", "source", "test", "review"] {
+        if !recordPart(dir, file) return 4
+    }
+    for i in 1..s.seq + 1 {
+        if !recordPart(dir, f"events/${i}") return 4
+        for part in ["terms", "plan", "input", "output", "tokens", "breakdown", "receipt",
+            "verify", "final", "confirm", "report"] {
+            if !recordPart(dir, f"${part}-${i}") return 4
+        }
+    }
+    print("{\"end\":" + quote(s.chain) + f",\"events\":${s.seq}}")
+    0
+}

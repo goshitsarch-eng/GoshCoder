@@ -63,6 +63,28 @@ class Archives(unittest.TestCase):
             record.write_bytes(saved)
         self.cmd('restore', key)
 
+    def test_portable_record(self):
+        import base64
+        import hashlib
+        key = self.complete()['mission']
+        archive = self.cmd('session', key, '--jsonl')
+        rows = [json.loads(line) for line in archive.splitlines()]
+        self.assertEqual(rows[0]['mission'], key)
+        parts = {row['file']: row for row in rows[1:-1]}
+        for row in parts.values():
+            digest = hashlib.sha256(row['content'].encode()).digest()
+            self.assertEqual(base64.urlsafe_b64encode(digest).decode().rstrip('='), row['digest'])
+        self.assertIn('42', parts['output-5']['content'])
+        self.assertIn('APPROVE', parts['review']['content'])
+        self.assertEqual(rows[-1]['end'], parts['events/14']['content'].splitlines()[1])
+        self.assertEqual(rows[-1]['events'], 14)
+        self.assertTrue(all('policy/' not in key for key in parts))
+        self.cmd('restore', key)
+        self.assertEqual(archive, self.cmd('report', '--jsonl'))
+        self.cmd('archive')
+        self.cmd('setup')
+        self.cmd('report', '--jsonl', code=1)
+
     def test_refuse_corrupt_journal(self):
         key = self.complete()['mission']
         (self.cwd/'archive'/key/'events'/'2').write_text('corrupt')
