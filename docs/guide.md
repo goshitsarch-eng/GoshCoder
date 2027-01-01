@@ -96,16 +96,39 @@ The objective editor accepts multiline UTF-8 prompts up to 32 KiB. Ctrl+J insert
 
 ### Recall a prompt
 
-Use Up or Ctrl+P for older entries and Down or Ctrl+N for newer ones. Move past the newest entry to return to the draft you were typing. Both editors keep up to 16 entries and combine consecutive duplicates.
+Use Up or Ctrl+P for older entries and Down or Ctrl+N for newer ones. Move past the newest entry to return to the draft you were typing. The objective and amendment editors keep up to 16 entries each. History combines consecutive duplicates.
 
 - The wizard starts with the saved objective, if present, and adds objectives you apply during this session.
 - The amendment editor recalls only recorded changes for the active mission, including those made before restarting the dashboard. Recalling a note leaves the journal unchanged. Confirming it again appends a new amendment.
+- The question editor recalls only questions sent about the current plan.
 
 Unsaved drafts disappear when you close the dashboard. GoshCoder reads saved history from the workspace policy and journal without creating a separate history file.
 
 Use a second dashboard to monitor an active controller. After integration, `/export` creates a new local branch in the source repository without switching the checkout. Confirm the named branch and commit. Use `/archive` only after exporting wanted changes.
 
 ![Editing a two-line objective in a local policy](screenshots/editor.png)
+
+## Discuss the plan before authorization
+
+When a project reaches `planned`, inspect `/plan`. Use `/ask` to ask the Engineering Lead about scope, risks or missing checks. Questions can cost money and use requests you may need for implementation and review. Check `/usage` first.
+
+1. Enter your question. Ctrl+J inserts a newline. Esc keeps a draft for this plan until you exit.
+2. Press Enter to review the question, route and reservation. Esc returns to editing. Press Ctrl+Y separately to send it. If the journal changed, reopen `/ask` and check the plan again.
+3. Read the newest reply at the top of `/conversation`. Use Page Down to inspect older replies. Ask a follow-up with `/ask`. Reopening the conversation costs nothing.
+
+In the private workspace, the CLI sends a question immediately.
+
+```sh
+goshcoder plan
+goshcoder ask "Which check covers zero input?"
+goshcoder ask "What would that check miss?"
+goshcoder conversation
+goshcoder usage
+```
+
+The Lead receives the published plan, the successful exchanges about that plan and your question. Keep secrets out of the conversation. Replies are advisory. A suggested task, command or approval changes nothing and stays out of later Coder and Reviewer prompts. Use [an amendment](#change-the-objective-during-a-project) to change the instructions and start a fresh plan. To proceed with the existing plan, inspect it and use `/authorize` explicitly.
+
+You can send up to six questions per plan. [Question limits and recovery](reference.md#inspect-a-plan-conversation) also apply to interrupted requests.
 
 ## Inspect decisions and evidence
 

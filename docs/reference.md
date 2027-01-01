@@ -14,9 +14,11 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `attach NAME [ABSOLUTE_FILE]` | Copy a small operator-supplied text document into private policy before setup. Without a path, read standard input. |
 | `context7 NAME PORT /OWNER/LIBRARY QUESTION` | [Query a local Context7 server](discovery.md#query-a-local-context7-server) and attach the text before setup. |
 | `clients [probe [NAME]] [--json]` | List client executables on absolute PATH entries. The [explicit probe](../PROVIDERS.md#inspect-installed-clients) checks flags for `codex` (default), `claude`, `gemini` or `copilot`. |
+| `ask QUESTION` | Send a [plan question](guide.md#discuss-the-plan-before-authorization) to the Lead before authorization. Accepts text, `@FILE` or `-` for standard input. |
+| `conversation [--json]` | Read exchanges for the current plan without sending anything. |
 | `amend OBJECTIVE` | Add a requirement to a project, then replan and authorize again. Accepts text, `@FILE` or `-`. |
 | `report`, `sessions`, `session ID` | Read a JSON mission report, list archives or read an archived report. |
-| `session ID PANEL` | Inspect `plan`, `verify`, `review`, `baseline`, `source` or `transcript EVENT`. |
+| `session ID PANEL` | Inspect `plan`, `conversation`, `verify`, `review`, `baseline`, `source` or `transcript EVENT`. |
 | `restore ID` | Move a finished archive back into an empty mission slot. Requires matching policy and target. |
 | `setup`, `step`, `plan`, `authorize` | Initialize the record, advance one operation, show the plan or approve it. |
 | `run`, `resume`, `pause`, `cancel` | Drive the controller, clear pause and continue, request pause or request cancellation. |
@@ -42,6 +44,14 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 `goshcoder team --json` reads the workspace policy. The `providers` and `models` commands are aliases. The result includes `mission` (null before setup), the optional `capMicrousd` and a `roles` object keyed by policy role. For the default two-model team, both `advisor` and `arbitrator` use the `lead` connection.
 
 Each entry includes the adapter, physical connection, configured route, header environment variable name, financial allocation, reservation per call and cumulative cap. Missing fields such as charges on an unpriced connection use null. Shell programs, executable paths and header contents are excluded. Use `usage --json` to inspect the actual endpoint after a retry. The command refuses invalid policy, corrupt journals and active missions whose configuration has changed.
+
+## Inspect a plan conversation
+
+`conversation` and `session ID conversation` show the latest plan's exchanges newest first. `conversation --json` emits one object with `mission`, `planEvent` (null without a current plan), `limit` and chronological `turns`. Each turn has the reservation `event`, `question`, `status` and `answer`. Only `reply` includes answer text. For `pending`, `unavailable`, `invalid-answer`, `interrupted` and `cancelled`, the answer is null.
+
+Questions accept 4,096 UTF-8 bytes each. Replies over 16,384 bytes are unusable. The complete prompt must fit 512 KiB and the route's limits. Each reservation counts toward the six attempts per plan and the ordinary Lead and mission limits, even on failure. Inspect charges and reported tokens with `usage --json`.
+
+If the controller dies during `asking`, run `step` to mark the attempt interrupted and return to `planned` without repeating the call. A normal `run` or `resume` stops for authorization with exit code 7. An amendment clears the current conversation. The [finished record](#export-a-finished-record) retains private `question-EVENT` files and any recorded `input-EVENT` and `output-EVENT` across plans. Raw output can include a response that failed validation.
 
 ## Monitor an unattended run
 

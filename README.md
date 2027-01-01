@@ -48,6 +48,7 @@ Follow the [first project mission](CONFIGURATION.md) to choose two models, pin f
 
 From a second terminal in the private workspace, run `goshcoder tasks` for assignment progress or [follow events](docs/reference.md#monitor-an-unattended-run) with `goshcoder events --follow`. Stopping the observer leaves the controller running.
 
+- [Discuss a plan with the Lead before authorization](docs/guide.md#discuss-the-plan-before-authorization)
 - [Search committed code and attach project guidance](docs/discovery.md)
 - [Choose providers and control spending](PROVIDERS.md)
 - [Use the terminal, inspect evidence and recover work](docs/guide.md)
