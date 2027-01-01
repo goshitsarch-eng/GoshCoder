@@ -30,7 +30,11 @@ fn timeline(s state) String {
 
 fn section(s state, name String) String {
     match name {
-        "plan": activePlan(s)
+        "plan": {
+            if s.hasPlan return activePlan(s)
+            if needsReplan(s) return "Superseded plan. The objective changed.\n\n" + activePlan(s)
+            "No published plan."
+        }
         "verify": {
             const label = reportLabel(verificationCurrent(s), "verification")
             label + "\nLast report\n" + read("mission/test")
