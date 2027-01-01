@@ -68,12 +68,20 @@ else echo '{OBJECT}'; fi'''
         self.assertEqual(json.loads(self.cli('status','--json',cwd=fresh))['phase'],'disputed')
 
     def test_failed_suggestion_does_not_become_a_retry_instruction(self):
+        self.suggestion_retry(False)
+
+    def test_transient_outage_preserves_both_decision_and_failed_check_context(self):
+        self.suggestion_retry(True)
+
+    def suggestion_retry(self, outage):
         suggestion = {**ANSWER, 'action': 'Multiply the operands'}
         wrong = projects.emit(dict(find='a-b', replace='a*b'))
         right = projects.emit(dict(find='a-b', replace='a+b'))
         coder = f"""if grep -q 'Latest failure' "$1"; then {right}
 elif grep -q 'SECOND OPINION' "$1"; then {wrong}
 else echo '{OBJECT}'; fi"""
+        if outage:
+            coder = 'case "$1" in *input-9|*input-15) exit 75;; esac\n' + coder
         lead = f"""if grep -q 'Actual Git diff' "$1"; then echo APPROVE
 elif grep -q 'OBJECTION OR FAILURE' "$1"; then {projects.emit(suggestion)}
 else echo TASK Fix; fi"""
@@ -84,7 +92,13 @@ else echo TASK Fix; fi"""
         self.cli('run')
         self.assertEqual(self.snapshot()['phase'], 'merged')
         self.assertIn(suggestion['action'], (self.journal/'input-9').read_text())
-        retry = (self.journal/'input-13').read_text()
+        if outage:
+            self.assertEqual(self.cli('history').count('retry-provider-'), 2)
+            self.assertEqual((self.journal/'input-9').read_bytes(),
+                             (self.journal/'input-11').read_bytes())
+            self.assertEqual((self.journal/'input-15').read_bytes(),
+                             (self.journal/'input-17').read_bytes())
+        retry = (self.journal/('input-17' if outage else 'input-13')).read_text()
         self.assertIn(suggestion['acceptance'], retry)
         self.assertIn('AssertionError', retry)
         self.assertIn('a*b', retry)
@@ -347,6 +361,12 @@ else {projects.emit(self.files)}; fi"""
             self.cli(cmd)
         self.assertEqual(self.snapshot()['phase'],'disputed')
         self.assertEqual(self.cli('history').count('coder-objection'),2)
+        self.cli('step')
+        self.cli('step')
+        latest = max(self.journal.glob('input-*'),key=lambda f:int(f.name.split('-')[1]))
+        prompt = latest.read_text()
+        self.assertIn((self.journal/'baseline').read_text(), prompt)
+        self.assertNotIn('Previous verification', prompt)
 
     def test_policy_and_allowance_guards(self):
         self.prepare()

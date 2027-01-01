@@ -72,7 +72,7 @@ fn correction(s state, reason String, detail String) bool {
         return recordNext(s.phase, "blocked", key, "no-progress")
     }
     if exists(marker) || review && repeatedReview(s) ||
-        text.StartsWith(reason, "OBJECT ") || s.failures == 2 ||
+        text.StartsWith(reason, "OBJECT ") || s.corrections == 2 ||
         text.StartsWith(reason, "ESCALATE ") {
         if arbitrationExhausted(s) {
             return recordNext(s.phase, "blocked", key, "arbitration-limit")

@@ -107,9 +107,11 @@ fn decisionCheck() String {
 fn resolvedAssignment(s state, refs String, files String, job String) String {
     const ruling = opinion(s)
     if ruling == "" return ""
-    // After an actual failed check, preserve the acceptance criteria without
-    // presenting the same implementation advice as a fresh instruction.
-    const decision = if text.StartsWith(s.retryReason, "verification-exit-") {
+    // Splice actions are literal replacement expressions. Do not reissue a
+    // failed expression. Full-file decisions can cover several obligations
+    // and must survive an unrelated error in one part of the implementation.
+    const rejected = text.StartsWith(s.assignmentReason, "verification-exit-")
+    const decision = if spliceMode() && rejected {
         const raw = read(f"mission/output-${s.opinionAt}")
         if !text.EndsWith(ruling, "\nSECOND OPINION\n" + raw) return ""
         const fields = json.Parse(raw) else { return "" }
@@ -120,8 +122,8 @@ fn resolvedAssignment(s state, refs String, files String, job String) String {
     } else { text.Copy(ruling) }
     // A ruling is advice. Give the implementer the evidence used to reach
     // it, including the rejected proposal on a second arbitration.
-    const repair = if s.retryReason == "opinion-recorded" {
-        if s.testedAt > 0 {
+    const repair = if s.assignmentReason == "opinion-recorded" {
+        if s.testedAt > s.baselineAt {
             "\nPrevious proposal\n" + read("mission/source") +
                 "\nPrevious verification\n" + reviewEvidence(s)
         } else {

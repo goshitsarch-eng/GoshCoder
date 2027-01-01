@@ -26,6 +26,7 @@ struct state {
     opinionAt u64 = 0
     opinionHash String = ""
     retryReason String = ""
+    assignmentReason String = ""
     extra u64 = 0
     terms String = ""
     lastAmendment u64 = 0
@@ -286,7 +287,12 @@ fn countRevision(&s state, fields [String]) bool {
         return s.lookups <= 3
     }
     if reason != "interrupted" && !text.StartsWith(reason, "retry-provider-") &&
-        reason != "arbitrator-unavailable" { s.corrections += 1 }
+        reason != "arbitrator-unavailable" {
+        // A transport failure consumes an attempt but supplies no new
+        // implementation evidence. Reconstruct the same task on replay.
+        s.assignmentReason = text.Copy(reason)
+        s.corrections += 1
+    }
     s.failures += 1
     true
 }

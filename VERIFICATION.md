@@ -43,8 +43,10 @@ The first implementation turn must return one `OBJECT` line. An early edit is di
 
 The Coder receives the baseline check output with the first ruling. If a
 check rejects an edit, the next attempt receives the failed edit, the check
-output and the ruling's acceptance criteria. This keeps a failed suggestion
-from being repeated as an instruction. The journal retains the full ruling.
+output and the ruling's acceptance criteria. For a literal splice, the
+controller omits the suggested expression from those retry instructions.
+Full-file assignments keep the full decision, which may cover several
+requirements. The journal retains the full ruling in both modes.
 A later decision can give new advice. Each edit still needs verification
 and a fresh review.
 
