@@ -10,9 +10,19 @@ fn intrinsicCheck(program String) bool {
 }
 
 fn validContract(program String) bool {
+    contractFor(program, fileList())
+}
+
+// Before import use the draft's manifest, never a checkout policy file.
+fn contractFor(program String, paths String) bool {
     const op = text.Cut(program, " ") else { return false }
     const spec = text.Cut(op.After, " ") else { return false }
-    if !validName(spec.Before) || !inScope(spec.Before, false) return false
+    if !validName(spec.Before) return false
+    var allowed = false
+    for file in split.Lines(paths) {
+        if fileKey(file) == spec.Before { allowed = true break }
+    }
+    if !allowed return false
     if op.Before == "@text" {
         const parsed = json.Parse(spec.After) else { return false }
         return match parsed { Text(_): true _: false }

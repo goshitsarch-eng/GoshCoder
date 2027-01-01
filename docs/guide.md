@@ -4,6 +4,8 @@
 
 On Linux, start `goshcoder wizard` in a Git checkout or use `/setup` in the dashboard. The wizard copies the committed HEAD into a new private workspace. It leaves staged, unstaged and untracked files in the checkout. To start from a different branch or supply a larger scope, use the [project command](../CONFIGURATION.md).
 
+On Windows x64, use local HTTP servers or direct HTTPS. Installed clients are unavailable. Step 6 accepts a drive path such as `C:\Work\private.git` or `C:/Work/private.git`. Enter the path without quotes, even when it contains spaces. In step 7, use a content check without WSL or [configure Debian on WSL 2](../INSTALL.md) for Bash checks. Native console editing still needs validation on Windows hardware.
+
 On macOS the wizard requires `/usr/bin/sandbox-exec`. Project verification is experimental and uses read-only snapshots. Importing a workspace leaves verification disabled. Read the [macOS limitations and consent instructions](../INSTALL.md) before enabling checks. Finish configuring the wizard first. Adding the consent file makes the advanced policy read-only in the wizard.
 
 Use Tab and Shift+Tab to change steps, or jump with a number. Page Up and Page Down move one screen. Home and End jump to the first and last rows, including in the provider picker. Press Enter to edit and Enter again to apply a field. **Two models are the recommended default.** Tab skips the two optional roles at steps 3 and 8. You can press **a** in the wizard to see both in Advanced team.
@@ -14,7 +16,7 @@ Use Tab and Shift+Tab to change steps, or jump with a number. Page Up and Page D
 4. **Mission**. Enter exact writable paths separated by spaces, such as `shapes.py README.md`. A leading minus permits deletion. Ctrl+T groups dependent changes into one assignment. Use Ctrl+E to [select read-only references](discovery.md#select-read-only-references). Press Down to edit the objective.
 5. **Budget**. Set the request limit, including retries. The default is 24. Use Ctrl+B for spending and Ctrl+L for [HTTPS limits](#set-spending-limits). The project deadline is four hours from setup. Before importing, Ctrl+P cycles through economy, balanced, quality, sustained and the original policy defaults. Inspect the revision limits and review frequency. Selecting a profile leaves the request cap unchanged.
 6. **Git permissions**. Enter a new absolute directory outside the checkout. Its parent must exist.
-7. **Verification**. Enter a Bash check such as `python3 check.py && grep -qi area README.md`. It runs from the root of each isolated snapshot. Use nonzero exits for failures. Keep secrets out of commands and diagnostics.
+7. **Verification**. For a writable file, enter an exact content check such as `@text notice.txt "Ready.\n"` or `@json-field settings.json retries 3`. Use forward slashes for Git paths in checks. You can also enter a Bash check such as `python3 check.py && grep -qi area README.md`. It runs from the root of each isolated snapshot. Use nonzero exits for failures. Keep secrets out of commands and diagnostics.
 8. **Advanced arbitrator**. The Lead resolves technical disagreements by default.
 9. **Review and save**. Inspect paths, models, verification and limits. Press Enter, then Ctrl+S separately. Saving makes no model requests and grants no authorization.
 

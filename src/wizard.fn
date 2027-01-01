@@ -82,7 +82,8 @@ fn newDraft() draft {
         const root = git(["rev-parse", "--show-toplevel"])
         if root != "" return checkoutDraft(root)
     }
-    const version = if bare { policyVersion() } else { "" }
+    const editable = bare && (hostPlatform() != 3 || projectMode())
+    const version = if editable { policyVersion() } else { "" }
     const base = if bare { current() } else { "" }
     const amount = if version == "new" { "6" } else { text.Trim(read("policy/requests")) }
     draft {
@@ -157,6 +158,9 @@ fn reviewDraft(d draft) String {
     const amount = parse.U64(d.requests) else { return "Step 5 / enter a request cap" }
     if amount < 3 || amount > 1000 return "Step 5 / choose 3 to 1000 requests"
     if text.Trim(d.verify) == "" return "Step 7 / choose a verification check"
+    if d.source != "" && text.StartsWith(d.verify, "@") && !contractFor(d.verify, d.paths) {
+        return "Step 7 / check the file and expected value"
+    }
     const issue = reviewRoles(d)
     if issue != "" return issue
     budgetProblem(d)
@@ -184,7 +188,9 @@ fn reviewRoles(d draft) String {
             const endpoint = draftEndpoint(spec) else { return "Invalid connection" }
             discard endpoint
         }
-        if roleKey(spec) == roleKey(d.verify) return "Use a separate verifier"
+        if !intrinsicCheck(d.verify) && roleKey(spec) == roleKey(d.verify) {
+            return "Use a separate verifier"
+        }
     }
     ""
 }

@@ -592,6 +592,26 @@ class Terminal(unittest.TestCase):
         self.quit()
         self.assertFalse((self.policy/'context').exists())
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_wizard_content_check_scope(self):
+        self.project_routes()
+        self.see(b'Draft updated', b'1\r\rplanner 18001\r')
+        self.see(b'Draft updated', b'2\r\rworker 18002\r')
+        self.prepare_routes()
+        self.see(b'@json-field settings.json retries 3', b'7')
+        self.see(b'Bash, @text or @json-field', b'\r')
+        for bad in [b'@text solution.txt false', b'@text other.txt "outside"',
+                    b'@json-field solution.txt enabled []', b'@unknown solution.txt 42']:
+            self.see(b'Invalid value', b'\x15'+bad+b'\r')
+        self.see(b'Draft updated', b'\x15@json-field solution.txt enabled true\r')
+        self.see(b'Draft updated', b'4\r\x15other.txt\r')
+        self.see(b'Step 7 / check the file', b'9\r')
+        self.assertFalse(self.destination.exists())
+        self.see(b'Draft updated', b'7\r\x15@text other.txt "42\\n"\r')
+        self.save_routes(False)
+        self.assertEqual((self.policy/'verify').read_text(), r'@text other.txt "42\n"')
+        self.assertEqual(json.loads(self.cli_json('status'))['requests'], 0)
+
     def import_project(self):
         self.source = self.root.parent/'src'
         self.root = self.root.parent/'snapshot.git'

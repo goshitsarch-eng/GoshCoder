@@ -46,7 +46,7 @@ def exercise(options, server, root):
         app.insert(0, str(options.wine.resolve()))
         dest = 'C:/'+work.relative_to(options.drive.resolve()).as_posix()
     else:
-        dest = str(work)
+        dest = work.as_posix()
 
     def cli(*args, cwd=work, expected=0):
         proc = sp.run([*app,*args], cwd=cwd, capture_output=True, timeout=240)
@@ -70,6 +70,15 @@ def exercise(options, server, root):
     before = git('status','--porcelain')
     port = server.server_port
     assert 'GoshCoder' in cli('version',cwd=project)
+    # Exercise the same workspacePath checks used when committing a wizard field.
+    base_dir = dest.rsplit('/', 1)[0].replace('/', '\\')
+    native = base_dir + r'\native path'
+    for target, code in [(base_dir + r'\existing project\inside', 1), (native, 0)]:
+        cli('mission', target, 'trunk', 'Check the current setting.',
+            '@json-field settings.json retries 0', f'@openai-local planner {port}',
+            f'@openai-local worker {port}', 'settings.json', cwd=project, expected=code)
+    assert not (project/'inside').exists()
+    assert (root/'native path'/'policy'/'verify').read_text() == '@json-field settings.json retries 0'
     cli('mission', dest, 'trunk', 'Set retries to 3 and add a short notice.',
         '@json-field settings.json retries 3', f'@openai-local planner {port}',
         f'@openai-local worker {port}', 'settings.json','notice.txt',cwd=project)

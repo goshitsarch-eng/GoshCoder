@@ -261,11 +261,12 @@ fn commitField(&ui screen) bool {
         4: { return budgetCommit(&ui, value) }
         5: {
             if !workspacePath(ui.form.source, value) return false
-            ui.form.workspace = text.Copy(value)
+            ui.form.workspace = portablePath(value)
         }
         6: {
             if ui.form.project {
-                if ui.form.source == "" || text.StartsWith(value, "@") return false
+                if ui.form.source == "" return false
+                if text.StartsWith(value, "@") && !contractFor(value, ui.form.paths) return false
                 ui.form.verify = text.Copy(value)
                 return true
             }

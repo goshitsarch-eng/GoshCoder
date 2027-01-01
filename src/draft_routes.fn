@@ -8,7 +8,8 @@ const localChoices u64 = 9
 const agentStart u64 = 18
 
 fn selectClient(adapter String) bool {
-    installedAdapter(adapter) && (!boxedAdapter(adapter) || hostPlatform() == 2)
+    hostPlatform() != 3 && installedAdapter(adapter) &&
+        (!boxedAdapter(adapter) || hostPlatform() == 2)
 }
 
 fn pickerCount(d draft) u64 {
@@ -64,6 +65,7 @@ fn providerHint(n u64) String {
 
 fn pickerHelp(ui screen) String {
     if ui.form.source == "" return "Loopback protocols only"
+    if hostPlatform() == 3 && ui.provider < localChoices return "l local   h HTTPS"
     if ui.provider < localChoices return "l local   h HTTPS   i installed"
     if adapterAt(ui.provider) == "@gemini-cli" return "Pin bundle/gemini.js and .gemini path."
     if adapterAt(ui.provider) == "@copilot" return "Pin .copilot path or local server port."

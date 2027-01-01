@@ -154,6 +154,8 @@ fn paletteLines(ui screen, c String, width u64, rows u64) String {
 }
 
 fn helpText() String {
+    const providers = if hostPlatform() == 3 { "l Local   h HTTPS\n" }
+    else { "l Local   h HTTPS   i Installed clients\n" }
     "DASHBOARD\n\n1 Overview    2 Plan        3 Diff\n" +
         "4 Tests       5 Review      6 Events\n" +
         "7 Config      8 Activity    9 Usage\n\n" +
@@ -173,7 +175,7 @@ fn helpText() String {
         "The dashboard follows the mission journal.\n\n" +
         "CHECKOUT WIZARD\n" +
         "a Advanced team    Ctrl+R require objection\n" +
-        "l Local   h HTTPS   i Installed clients\n" +
+        providers +
         "Ctrl+E Read-only paths    Ctrl+T Group paths\n" +
         "Ctrl+B Spending    Ctrl+L HTTPS limits\n" +
         "Ctrl+P Profile     Ctrl+G Strict Coder JSON\n" +
@@ -186,10 +188,12 @@ fn panelText(ui screen, s state) String {
     if ui.mode == "action" return actionText(ui, s)
     if ui.mode == "menu" return ""
     if ui.form.source != "" {
+        const routes = if hostPlatform() == 3 { "local APIs or HTTPS." }
+        else { "local APIs, HTTPS or installed clients." }
         return "GET STARTED\n\nOpen /setup to create a private workspace.\n\n" +
             "SOURCE CHECKOUT\n" + ui.form.source + "\nHEAD   " + safe(ui.form.base, 12) +
             "\n\nOnly committed files are copied. Your working tree stays unchanged." +
-            "\nChoose a Lead and Coder using local APIs, HTTPS or installed clients." +
+            "\nChoose a Lead and Coder using " + routes +
             "\nSet paths, an objective, spending limits and a verification command." +
             "\nSave the draft, then open the dashboard in the new workspace."
     }

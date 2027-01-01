@@ -52,7 +52,7 @@ fn referenceEditor(&ui screen) void {
 fn selectDraftRefs(&ui screen, value String) bool {
     var list = ""
     if value != "-" {
-        for name in split.Fields(value) {
+        for name in split.Fields(portablePath(value)) {
             if list != "" { list += "\n" }
             list += name
         }

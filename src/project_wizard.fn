@@ -20,12 +20,12 @@ fn checkoutDraft(root String) draft {
 
 fn workspacePath(root String, value String) bool {
     if root == "/" return false
-    if !localAbsolute(value) || exists(value) return false
-    if portablePath(path.Normalize(value)) != portablePath(value) return false
-    const parent = fs.Canonicalize(path.Parent(value)) else { return false }
-    if pathKey(parent) != pathKey(path.Parent(value)) || withinDirectory(root, parent) {
-        return false
-    }
+    if !localAbsolute(value) return false
+    const dest = portablePath(value)
+    if exists(dest) || portablePath(path.Normalize(dest)) != dest return false
+    const dir = path.Parent(dest)
+    const parent = fs.Canonicalize(dir) else { return false }
+    if pathKey(parent) != pathKey(dir) || withinDirectory(root, parent) return false
     const kind = fs.Kind(parent) else { return false }
     match kind { Directory: true _: false }
 }
@@ -37,15 +37,16 @@ fn scopeDraft(&ui screen, value String) bool {
         return true
     }
     if ui.form.source == "" return false
-    const paths = split.Fields(value)
+    const paths = split.Fields(portablePath(value))
     if len(paths) == 0 || len(paths) > 128 return false
     var seen = "\n"
     var list = ""
     for file in paths {
         const key = fileKey(file)
         if ui.form.customRefs && guideSelected(ui.form.references, key) return false
-        if !validName(key) || text.Contains(seen, "\n" + key + "\n") return false
-        seen += key + "\n"
+        const identity = pathKey(key)
+        if !validName(key) || text.Contains(seen, "\n" + identity + "\n") return false
+        seen += identity + "\n"
         list += file + "\n"
     }
     ui.form.file = fileKey(paths[0])

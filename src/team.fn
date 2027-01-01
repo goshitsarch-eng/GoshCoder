@@ -14,8 +14,8 @@ fn roleLines(ui screen) String {
     else { draftLabel(ui.form, ui.stepNo) }
     const reset = if optional { "\nCtrl+U restores the two-model default." }
     else if ui.stepNo == 1 && ui.form.source != "" {
-        "\nCtrl+G toggles strict JSON for local Chat or Codex.\n" +
-            outputPolicy(ui.form)
+        const adapters = if hostPlatform() == 3 { "local Chat" } else { "local Chat or Codex" }
+        "\nCtrl+G toggles strict JSON for " + adapters + ".\n" + outputPolicy(ui.form)
     } else { "" }
     const role = if optional && value == "" { "lead" } else { roleTitle(ui.stepNo) }
     const parts = split.Fields(value)
@@ -26,6 +26,8 @@ fn roleLines(ui screen) String {
     else { "Local policy" }
     const hint = if ui.form.source == "" {
         "Enter selects a local provider, model and port.\nOnly use trusted unmetered endpoints."
+    } else if hostPlatform() == 3 {
+        "Enter selects local or HTTPS. Use only trusted local servers. Never enter credentials."
     } else {
         "Enter selects a provider. Choose a trusted, unmetered local server, " +
             "a direct HTTPS service or a trusted installed client. Never enter credentials."
@@ -90,15 +92,23 @@ fn wizardLines(ui screen, d draft) String {
                 "\n\nOnly the controller can integrate.\nA changed target stops the operation."
         }
         6: if d.project {
-            fieldLabel("Command", verifyName(d)) + "\n\nEVIDENCE\n" +
-                "Run from the project root under isolated Bash. Failure requires a nonzero exit." +
-                "\nThe models receive diagnostics. Do not include secrets."
+            fieldLabel("Command", verifyName(d)) + projectCheckHelp()
         } else { fieldLabel("Verification", verifyName(d)) +
                 "\n\nEVIDENCE\nCheck the candidate, then\nrequests independent review." +
                 "\n\nEnter sets a literal text check.\nKeep existing checks by skipping this step."
         }
         _: summaryLines(d)
     }
+}
+
+fn projectCheckHelp() String {
+    const shell = if hostPlatform() == 3 {
+        "Bash requires Debian on WSL 2. Content checks run without WSL."
+    } else { "Bash runs from the isolated project root. Use nonzero exits for failures." }
+    "\n\nCONTENT CHECKS\nUse a writable Git path and an exact JSON value. Examples\n" +
+        "@text notice.txt \"Ready.\\n\"\n@json-field settings.json retries 3" +
+        "\n\nSHELL CHECKS\n" + shell + "\nExample   python3 check.py" +
+        "\nThe models receive diagnostics. Do not include secrets."
 }
 
 fn stepRail(ui screen, c String, i u64) String {
@@ -119,8 +129,9 @@ fn editHint(ui screen) String {
         4: if ui.field == 1 { limitHint(ui.form) + " / micro-USD" }
         else if ui.field == 2 { "HTTPS / BYTES OUTPUT" }
         else { "Request cap / 3 to 1000" }
-        5: "New absolute path outside checkout"
-        _: if ui.form.project { "Bash check / e.g. python3 check.py" }
+        5: if hostPlatform() == 3 { "New path / C:\\Work\\private.git" }
+        else { "New absolute path outside checkout" }
+        _: if ui.form.project { "Bash, @text or @json-field" }
         else { "Expected text / no single quotes" }
     }
 }
