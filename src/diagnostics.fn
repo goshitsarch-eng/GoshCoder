@@ -2,16 +2,29 @@ package gosh.coder
 import std.split
 import std.text
 
+// unittest can change ERROR to FAIL when a stub starts returning an
+// incorrect value. Keep the complete test description, including subtests.
+// Its aggregate FAILED (failures=..., errors=...) line names no test.
+fn failureId(line String) String {
+    if text.ByteLen(line) > 256 return ""
+    if text.StartsWith(line, "GOSH_FAIL ") return text.Copy(line)
+    if text.StartsWith(line, "FAIL: ") || text.StartsWith(line, "ERROR: ") {
+        const pair = text.Cut(line, ": ") else { return "" }
+        if text.Trim(pair.After) == "" return ""
+        return "case " + pair.After
+    }
+    if !text.StartsWith(line, "FAILED ") || text.StartsWith(line, "FAILED (") return ""
+    text.Copy(line)
+}
+
 // Diagnostic IDs are evidence for triage. They never waive an exit code.
 fn failureNames(output String) String {
     var keys = "\n"
     var count u64 = 0
     for line in split.Lines(output) {
-        if text.ByteLen(line) > 256 continue
-        if !text.StartsWith(line, "GOSH_FAIL ") && !text.StartsWith(line, "FAIL: ") &&
-            !text.StartsWith(line, "ERROR: ") && !text.StartsWith(line, "FAILED ") continue
-        if text.Contains(keys, "\n" + line + "\n") continue
-        keys += line + "\n"
+        const id = failureId(line)
+        if id == "" || text.Contains(keys, "\n" + id + "\n") continue
+        keys += id + "\n"
         count += 1
         if count == 64 break
     }
