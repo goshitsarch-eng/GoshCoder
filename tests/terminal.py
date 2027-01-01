@@ -850,13 +850,26 @@ class Terminal(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
     def test_four_models_conflict_and_decision_inspection(self):
+        self.four_models_conflict(sparse=False)
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_four_models_reject_incomplete_post_decision_edit(self):
+        self.four_models_conflict(sparse=True)
+
+    def four_models_conflict(self, sparse):
         calls = []
+        packets = []
+        proposal = {'solution.txt':'42', 'new.txt':'Example: 42.'}
+        if not sparse:
+            # A complete response must include unchanged, removable paths too.
+            proposal['other.txt'] = '0\n'
+
         judgment = dict(decision='modify', reasoning='Zero is the old output.',
                         action='Use 42 for the verified result.', acceptance='Verify exact 42.',
                         uncertainty='No additional input.')
         replies = ['TASK Set result to 42 and add example',
                    'OBJECT Zero fails. Use 42 instead.', json.dumps(judgment),
-                   json.dumps({'solution.txt':'42', 'new.txt':'Example: 42.'}), 'APPROVE']
+                   json.dumps(proposal), 'APPROVE']
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
                 pass
@@ -864,6 +877,7 @@ class Terminal(unittest.TestCase):
             def do_POST(self):
                 req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
                 calls.append(req['model'])
+                packets.append(req)
                 answer = replies[len(calls)-1] if len(calls) <= len(replies) else 'UNEXPECTED'
                 self.send_response(200)
                 self.end_headers()
@@ -906,8 +920,25 @@ class Terminal(unittest.TestCase):
         self.see(b'No review or arbitration requests', b'/decisions\r')
         self.command('step')
         self.command('authorize')
-        self.command('run')
+        if sparse:
+            for _ in range(3):
+                self.command('step')
+        else:
+            self.command('run')
+        spec = packets[3]['response_format']['json_schema']
+        self.assertTrue(spec['strict'])
+        self.assertEqual(set(spec['schema']['required']), {'new.txt','solution.txt','other.txt'})
+        if sparse:
+            self.assertEqual(calls, ['lead','dev','judge','dev'])
+            self.assertIn(b'invalid-proposal', self.cli('history'))
+            status = json.loads(sp.check_output([APP, 'status', '--json'], cwd=self.root, timeout=8))
+            self.assertEqual(status['phase'], 'revision')
+            self.assertEqual(status['head'], status['base'])
+            self.assertFalse(status['approvalCurrent'])
+            self.quit()
+            return
         self.assertEqual(calls, ['lead','dev','judge','dev','critic'])
+        self.assertEqual(sp.check_output(['git','show','main:other.txt'],cwd=self.root),b'0\n')
         report = json.loads(self.cli('report'))
         self.assertEqual(report['phase'], 'merged')
         self.assertEqual(len(report['decisions']), 2)
