@@ -11,6 +11,8 @@ struct state {
     anchor String = ""
     completedTasks u64 = 0
     unavailable u64 = 0
+    testedAt u64 = 0
+    confirmedAt u64 = 0
     confirmed bool = false
     extra u64 = 0
     terms String = ""
@@ -222,7 +224,11 @@ fn archive() bool {
 
 fn rememberEvidence(&s state, phase String, object String) void {
     if phase == "generated" { s.confirmed = false }
-    if phase == "confirming" { s.confirmed = true }
+    if phase == "testing" { s.testedAt = s.seq + 1 }
+    if phase == "confirming" {
+        s.confirmed = true
+        s.confirmedAt = s.seq + 1
+    }
     if phase == "verified" { s.verificationHash = text.Copy(object) }
     if phase == "approved" { s.approvalHash = text.Copy(object) }
     if phase == "amended" || phase == "confirming" || phase == "blocked" ||

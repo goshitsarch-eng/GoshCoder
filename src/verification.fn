@@ -11,9 +11,34 @@ fn approval(source String) String {
     digest(evidence(source) + digest(read("mission/review")))
 }
 
+// Rebuild the exact signed-off summary from the complete, retained gate logs.
+// Do not parse untrusted command output for header-like lines.
+fn restoredGate(gate String, seq u64) String {
+    const raw = read(f"mission/${gate}-${seq}")
+    const pair = text.Cut(raw, "\n") else { return "" }
+    pair.Before + " report=" + digest(raw) + "\n" + excerpt(pair.After)
+}
+
+fn retainedReports(s state) bool {
+    if !projectMode() return true
+    var expected = restoredGate("verify", s.testedAt)
+    if expected == "" return false
+    if exists("policy/final") {
+        const last = restoredGate("final", s.testedAt)
+        if last == "" return false
+        expected += "\n" + last
+    }
+    if s.confirmed {
+        const extra = restoredGate("confirm", s.confirmedAt)
+        if extra == "" return false
+        expected += "\n" + extra
+    }
+    expected == read("mission/test")
+}
+
 fn verificationCurrent(s state) bool {
     if s.verificationHash == "" || fingerprint() != s.policy return false
-    s.verificationHash == evidence(read("mission/source"))
+    s.verificationHash == evidence(read("mission/source")) && retainedReports(s)
 }
 
 fn approvalCurrent(s state) bool {
@@ -53,7 +78,7 @@ fn reviewBrief(s state) String {
 
 fn review(s state) bool {
     const source = read("mission/source")
-    if evidence(source) != s.object return false
+    if evidence(source) != s.object || !retainedReports(s) return false
     const refs = contextFor(s.base) else { return false }
     if !reserve(s, "reviewing") return false
     const context = reviewBrief(s) + refs + "\nBEFORE\n" + read("mission/original") +
@@ -66,6 +91,7 @@ fn review(s state) bool {
     } else { "" }
     const result = dispatch("advisor", context + extra, s.seq + 1)
     if evidence(source) != s.object || source != read("mission/source") return false
+    if !retainedReports(s) return false
     if projectMode() && result.code != 0 {
         return retryRole("reviewing", "review-pending", result.code)
     }

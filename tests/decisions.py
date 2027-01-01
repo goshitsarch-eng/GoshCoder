@@ -115,6 +115,52 @@ else echo 'TASK fix'; fi""")
         self.assertIn('independent-evidence', (self.journal/'test').read_text())
         self.assertIn('gate=verify', (self.journal/'test').read_text())
 
+    def test_confirm_reentry_and_complete_logs(self):
+        self.init(lead="""if grep -q 'Actual Git diff' "$1"; then
+  grep -q 'gate=confirm' "$1" && echo APPROVE || echo VERIFY
+else echo 'TASK fix'; fi""")
+        (self.policy/'confirm').write_text('echo final-proof')
+        (self.policy/'final').write_text('echo final-required')
+        self.start()
+        for _ in range(3):
+            self.cli('step')
+        self.assertEqual(self.snapshot()['phase'], 'confirming')
+        # Crash after replacing the combined summary but before the event.
+        (self.journal/'test').write_text('partially published evidence')
+        self.cli('step')
+        self.assertTrue(self.snapshot()['verificationCurrent'])
+        self.cli('step')
+        self.assertTrue(self.snapshot()['approvalCurrent'])
+        for name in ['verify-7', 'final-7', 'confirm-10']:
+            file = self.journal/name
+            original = file.read_bytes()
+            file.write_bytes(original + b'changed')
+            self.assertFalse(self.snapshot()['approvalCurrent'])
+            self.cli('step', code=1)
+            file.write_bytes(original)
+        self.cli('run')
+        (self.journal/'verify-7').unlink()
+        self.cli('export', code=6)
+
+    def test_inconclusive_review(self):
+        self.init(lead="""if grep -q 'Actual Git diff' "$1"; then echo 'UNABLE check units'
+else echo 'TASK fix'; fi""")
+        self.start()
+        self.cli('run', code=5)
+        self.assertIn('review-inconclusive', self.cli('history'))
+        self.assertEqual(self.git('rev-parse', 'main', cwd=self.work), self.base)
+
+    def test_timeout_is_not_a_pass(self):
+        self.init(check='sleep 4')
+        (self.policy/'check-timeout').write_text('0')
+        self.cli('setup', code=1)
+        (self.policy/'check-timeout').write_text('1')
+        self.start()
+        self.cli('step')
+        self.cli('step')
+        self.assertFalse(self.snapshot()['verificationCurrent'])
+        self.assertIn('result=timeout', (self.journal/'test').read_text())
+
     def test_no_unapproved_verifier(self):
         self.init(lead="""if grep -q 'Actual Git diff' "$1"; then echo VERIFY
 else echo 'TASK fix'; fi""")

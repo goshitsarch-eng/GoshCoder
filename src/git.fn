@@ -9,7 +9,7 @@ fn checkpoint(s state) bool {
     const source = read("mission/source")
     if s.phase != "approved" || source == "" || approval(source) != s.object return false
     if current() != s.base || read("mission/original") == source return false
-    if !stageSource(s, source) return false
+    if !retainedReports(s) || !stageSource(s, source) return false
     saveCandidate(s)
 }
 
