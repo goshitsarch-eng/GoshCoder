@@ -4,6 +4,10 @@ import std.bytes
 import std.text
 import std.parse
 
+// Outside the range of a vendor exit code or an HTTP status. Only an
+// explicit sign-in denial blocks repeats. Generic transport errors can retry.
+const clientDenied i32 = -401
+
 // A prompt may exceed a pipe buffer. Feed, drain and reap concurrently.
 // Never publish model text, session handles or stderr before validation.
 task feedClient($input own process.Writer, $prompt String) bool {
@@ -98,7 +102,16 @@ fn runClientStream($cmd own process.Command, prompt String, seq u64, adapter Str
             return failed()
         }
     }
-    if code != 0 { clientFailure(code, text.Lower(errors + raw)) }
+    if code != 0 {
+        const message = text.Lower(errors + raw)
+        clientFailure(code, message)
+        for marker in ["not signed in", "not logged in", "login required", "unauthorized",
+            "authentication required", "sign in required", "please sign in", "please log in",
+            "login canceled", "missing meta credentials"] {
+            if text.Contains(message, marker) return outcome { code = clientDenied body = "" }
+        }
+        return failed()
+    }
     outcome { code = code body = text.Copy(raw) }
 }
 

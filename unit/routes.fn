@@ -87,3 +87,21 @@ test "regional routes build exact public service paths" {
         expect(!validVertexProject(project))
     }
 }
+
+test "explicit errors and contradictory message roles cannot approve" {
+    const reply = "{\"role\":\"assistant\",\"content\":\"APPROVE\"}"
+    const ok = "{\"error\":null,\"choices\":[{\"message\":" + reply + "}]}"
+    const ollama = "{\"error\":null,\"done\":true,\"message\":" + reply + "}"
+    for adapter in ["@openai-local", "@ollama"] {
+        const body = if adapter == "@ollama" { text.Copy(ollama) } else { text.Copy(ok) }
+        expect(decode(adapter, body) == "APPROVE")
+        expect(decode(adapter, text.Replace(body, "assistant", "user")) == "")
+        expect(decode(adapter, text.Replace(body, "null", "{}")) == "")
+    }
+    const start = "{\"candidates\":[{\"finishReason\":\"STOP\","
+    const item = "\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"APPROVE\""
+    const end = "}]}}]}"
+    expect(decode("@vertex-local", start + item + end) == "APPROVE")
+    expect(decode("@vertex-local", start + item + ",\"thought\":true" + end) == "")
+    expect(decode("@google-local", start + item + ",\"functionCall\":{}" + end) == "")
+}

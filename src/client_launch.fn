@@ -129,6 +129,7 @@ fn parsedClient(
     seq u64,
     schema String
 ) outcome {
+    if result.code == clientDenied return outcome { code = clientDenied body = "" }
     if result.code != 0 || result.body == "" return failed()
     const answer = match adapter {
         "@muse": museResult(result.body, model, seq)

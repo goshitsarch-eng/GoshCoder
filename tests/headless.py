@@ -314,6 +314,21 @@ class Headless(unittest.TestCase):
         self.assertEqual([event['role'] for event in events], ['lead', 'coder', 'coder', 'advisor'])
         self.assertEqual([event['reservedMicrousd'] for event in events], [100] * 4)
 
+    def test_sign_in_failure_blocks_without_repeating_coder(self):
+        self.install('devin', 'denied')
+        self.start()
+        self.assertIn('Check vendor sign-in', self.call('step'))
+        state = json.loads(self.call('status --json'))
+        self.assertEqual((state['phase'], state['requests']), ('blocked', 2))
+        self.unchanged()
+
+    def test_opencode_exact_model_cap(self):
+        self.install('opencode')
+        self.start(caps='model.local/worker 0')
+        self.assertIn('budget exhausted', self.call('run', False))
+        self.assertFalse(self.server.calls)
+        self.unchanged()
+
     def test_cap_prevents_retry(self):
         self.install('devin', 'error')
         self.start(caps='@devin 1')

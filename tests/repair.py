@@ -19,6 +19,13 @@ class Repair(unittest.TestCase):
     start = projects.Project.start
 
     def test_sparse_strict_response_cannot_pass_a_green_check(self):
+        self.sparse_strict(False)
+
+    def test_sparse_after_local_decision_requires_full_response(self):
+        self.sparse_strict(True)
+
+    def sparse_strict(self, resolve):
+        from resolution import ANSWER, OBJECT
         requests = []
         fixed = self.files['src/total.py']
 
@@ -28,8 +35,12 @@ class Repair(unittest.TestCase):
 
             def do_POST(self):
                 request = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
-                requests.append(request['response_format']['json_schema']['schema']['required'])
-                answer = json.dumps({'src/total.py': fixed})
+                if resolve and not requests:
+                    requests.append(request.get('response_format'))
+                    answer = OBJECT
+                else:
+                    requests.append(request['response_format']['json_schema']['schema']['required'])
+                    answer = json.dumps({'src/total.py': fixed})
                 data = json.dumps(dict(model='worker',choices=[dict(
                     message=dict(content=answer),finish_reason='stop')])).encode()
                 self.send_response(200)
@@ -41,13 +52,19 @@ class Repair(unittest.TestCase):
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever,args=(.02,),daemon=True).start()
-        self.init(lead="""if grep -q 'Actual Git diff' "$1"; then echo APPROVE; else echo TASK Fix; fi""",
-                  coder=f'@openai-local worker {server.server_port}',check='python3 check.py',
-                  paths=['src/total.py','-obsolete'],requests=3)
-        (self.policy/'structured').touch()
+        lead = f"""if grep -q 'Actual Git diff' "$1"; then echo APPROVE
+elif grep -q 'OBJECTION OR FAILURE' "$1"; then {projects.emit(ANSWER)}
+else echo TASK Fix; fi"""
+        self.init(lead=lead, coder=f'@openai-local worker {server.server_port}',
+                  check='python3 check.py', paths=['src/total.py','-obsolete'],requests=6)
+        (self.policy/('resolve-first' if resolve else 'structured')).touch()
         self.start()
+        if resolve:
+            self.cli('step')
+            self.assertEqual(self.snapshot()['phase'],'disputed')
+            self.cli('step')
         self.cli('step')
-        self.assertEqual(requests, [['src/total.py','obsolete']])
+        self.assertEqual(requests, ([None] if resolve else []) + [['src/total.py','obsolete']])
         self.assertEqual(self.snapshot()['phase'],'revision')
         self.assertEqual(self.git('rev-parse','main',cwd=self.work), self.base)
 

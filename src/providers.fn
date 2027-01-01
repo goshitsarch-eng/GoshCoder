@@ -28,9 +28,24 @@ fn optionalStop(&fields json.Object, key String, required bool) bool {
     match stop { Text(reason): reason == "stop" _: false }
 }
 
+fn replyRole(&fields json.Object, expected String, required bool) bool {
+    const role = fields.Take("role") else { return !required }
+    match role { Text(name): name == expected _: false }
+}
+
+fn cleanReply(&fields json.Object) bool {
+    for key in ["error", "incomplete_details", "refusal", "tool_calls", "function_call"] {
+        if const extra = fields.Take(key) {
+            match extra { Null: {} _: { return false } }
+        }
+    }
+    true
+}
+
 fn messageText($value json.Value, ollama bool, strict bool) String {
     const item = match value { Object(fields): fields _: { return "" } }
     var fields = item
+    if !cleanReply(&fields) return ""
     if ollama {
         if const done = fields.Take("done") {
             match done { Bool(flag): { if !flag return "" } _: { return "" } }
@@ -40,11 +55,7 @@ fn messageText($value json.Value, ollama bool, strict bool) String {
     const message = fields.Take("message") else { return "" }
     const object = match message { Object(data): data _: { return "" } }
     var blocks = object
-    for key in ["refusal", "tool_calls", "function_call"] {
-        if const extra = blocks.Take(key) {
-            match extra { Null: {} _: { return "" } }
-        }
-    }
+    if !replyRole(&blocks, "assistant", false) || !cleanReply(&blocks) return ""
     const content = blocks.Take("content") else { return "" }
     match content { Text(body): body _: "" }
 }
@@ -57,7 +68,10 @@ fn decode(provider String, response String) String {
     const root = json.Parse(response) else { return "" }
     if wire == "@ollama" return messageText($root, true, false)
     if wire != "@openai-local" return ""
-    messageText(firstBlock($root, "choices"), false, origin(provider) != "")
+    var fields = match root { Object(data): data _: { return "" } }
+    if !cleanReply(&fields) return ""
+    const choices = fields.Take("choices") else { return "" }
+    messageText(one($choices), false, origin(provider) != "")
 }
 
 fn instruction(role String) String {

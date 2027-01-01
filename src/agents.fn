@@ -93,6 +93,9 @@ fn code(s state) bool {
         "\nLAST PROPOSAL\n" + read("mission/source") + "\nFEEDBACK\n" + read("mission/feedback")
     if paired() return collaborate(s, context)
     const result = dispatch("coder", context, s.seq + 1)
+    if result.code == clientDenied {
+        return recordNext("coding", "blocked", "-", "client-sign-in-required")
+    }
     if result.code != 0 || result.body == "" {
         return recordNext("coding", "revision", "-", f"coder-exit-${result.code}")
     }

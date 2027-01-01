@@ -44,6 +44,15 @@ gateway must echo that value in `provider` and the model in `model`.
 Without a pin file, nonstreaming Chat Completions and Ollama accept missing model
 metadata but reject an explicit mismatch.
 
+A non-streaming answer with a top-level error or a conflicting message
+role cannot become a proposal or review verdict. Some local gateways omit
+the role. If supplied it must match the adapter, including `model` for
+Gemini and Vertex. Only completed assistant text can supply a verdict.
+
+After a `resolve-first` decision, the local Chat Coder receives a complete
+proposal schema even if `policy/structured` is absent. It must return every
+requested path. A literal splice still uses its own find and replace schema.
+
 The controller posts to `127.0.0.1` on the selected port (1024–65535).
 Use dedicated, unmetered local servers. A loopback server could forward
 requests elsewhere. Check its operator and routing configuration.
@@ -630,6 +639,11 @@ Grok or Muse when the corresponding flag is advertised. Muse requires
 the Meta provider. The controller checks the required fields and types.
 Grok must also return matching structured and text results. Antigravity's
 schema mode can initiate extra turns and is disabled here.
+
+An explicit sign-in denial on a failed command, such as “login required”,
+blocks the project turn. The reservation remains spent. Check the selected
+profile using the vendor's own commands before attempting another mission.
+An unclassified transport error can still trigger a bounded retry.
 
 OpenCode requires `local/MODEL`. Its local HTTP relay accepts one bounded
 Chat Completions POST for that model. A repeated request fails the call.

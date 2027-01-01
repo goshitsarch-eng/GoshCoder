@@ -9,12 +9,23 @@ import std.time
 
 fn projectMode() bool { exists("policy/files") }
 
+// Local Chat requests a complete schema after arbitration even when
+// ordinary assignments allow sparse edits. Keep the prompt, wire request
+// and controller validation on the same contract.
+fn completeProposal() bool {
+    if exists("policy/structured") return true
+    if !resolveFirst() return false
+    const parts = split.Fields(roleSettings("coder"))
+    len(parts) > 0 && parts[0] == "@openai-local"
+}
+
 fn projectInstruction() String {
     if spliceMode() return spliceInstruction()
-    if exists("policy/structured") {
+    if completeProposal() {
         return "Write the complete implementation. Return a JSON object with one field " +
             "per listed path. Each value is the full source text with escaped newlines. " +
-            "No commentary or fences. For new files write the entire file from scratch."
+            "Use null only to delete a removable path. No commentary or fences. " +
+            "For new files write the entire file from scratch."
     }
     "Return only a JSON object mapping authorized paths to full new UTF-8 text. " +
         "Omit unchanged files. Use null only for explicitly removable paths. " +
@@ -260,7 +271,7 @@ fn structuredRequest(role String, adapter String, raw String, focus String) Stri
     }
     if role != "coder" || focus == objectionScope return text.Copy(raw)
     if spliceMode() return constrainRequest(raw, "edit", spliceSchema())
-    if !exists("policy/structured") && !resolveFirst() return text.Copy(raw)
+    if !completeProposal() return text.Copy(raw)
     constrainRequest(raw, "proposal", schemaFor(focus))
 }
 

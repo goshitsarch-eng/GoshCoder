@@ -23,6 +23,9 @@ def schema_client(name, version, flags, profile, mode, files):
         return
     prompt = input_text(name, args, mode)
     assert 'Do not use tools.' in prompt and 'src/total.py' in prompt
+    if mode == 'denied':
+        print('Login required DENIED_PRIVATE', file=sys.stderr)
+        sys.exit(1)
     model = args[args.index('--model') + 1]
     prop = '--json-schema' if name == 'grok' else '--output-schema'
     assert mode != 'no_flag' and args.count(prop) == 1
@@ -140,6 +143,16 @@ class Schema(unittest.TestCase):
             self.assertEqual(info['vendorSchemaFlag'], flag if mode == 'ok' else 'not-observed')
             self.assertEqual(info['structured'], 'advertised' if mode == 'ok' else 'disabled')
         self.start()
+
+    def test_sign_in_failure_blocks_without_repeating_project_turn(self):
+        self.prepare('muse', 'denied')
+        result = self.cli('step')
+        self.assertIn('Check vendor sign-in', result)
+        self.assertNotIn('DENIED_PRIVATE', result)
+        state = self.snapshot()
+        self.assertEqual((state['phase'], state['requests']), ('blocked', 2))
+        self.assertNotIn('DENIED_PRIVATE', (self.journal/'output-5').read_text())
+        self.assertEqual(self.git('rev-parse','main',cwd=self.work), self.base)
 
     def exercise(self, name, mode):
         self.prepare(name, mode)

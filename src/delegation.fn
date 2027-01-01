@@ -155,7 +155,7 @@ fn dispatchAssignment(s state, prompt String, focus String) bool {
     if text.StartsWith(result.body, "OBJECT ") {
         return correction(pending, result.body, "coder-objection")
     }
-    if exists("policy/structured") && !spliceMode() &&
+    if !spliceMode() && completeProposal() &&
         !strictProposal(result.body, schemaFor(focus)) {
         return correction(pending, "Return every required path and no extra paths. " +
             projectInstruction(), "invalid-proposal")
@@ -200,6 +200,9 @@ fn testProject(s state, source String) bool {
 fn retryRole(phase String, retry String, result i32) bool {
     const s = replay(false) else { return false }
     if s.phase != phase return false
+    if result == clientDenied {
+        return recordNext(phase, "blocked", s.object, "client-sign-in-required")
+    }
     if s.unavailable >= 2 || result == 401 || result == 403 {
         return recordNext(phase, "blocked", s.object, f"provider-unavailable-${result}")
     }

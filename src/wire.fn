@@ -115,23 +115,45 @@ fn completedReply(provider String, raw String) bool {
     }
 }
 
+fn wireMessage($message json.Value, provider String) String {
+    var fields = match message { Object(data): data _: { return "" } }
+    const google = provider == "@google-local" || provider == "@vertex-local"
+    const role = if google { "model" } else { "assistant" }
+    if !replyRole(&fields, role, false) || !cleanReply(&fields) return ""
+    const key = if google { "parts" } else { "content" }
+    const body = fields.Take(key) else { return "" }
+    if provider == "@mistral-local" {
+        return match body { Text(value): value _: "" }
+    }
+    var block = match one($body) { Object(data): data _: { return "" } }
+    if !cleanReply(&block) return ""
+    if const thought = block.Take("thought") {
+        match thought { Bool(flag): { if flag return "" } _: { return "" } }
+    }
+    for key in ["functionCall", "toolUse", "toolResult", "reasoningContent"] {
+        if const other = block.Take(key) { discard other return "" }
+    }
+    const value = block.Take("text") else { return "" }
+    match value { Text(content): content _: "" }
+}
+
 fn wireReply(provider String, raw String) String {
     if !completedReply(provider, raw) return ""
     const root = json.Parse(raw) else { return "" }
+    var fields = match root { Object(data): data _: { return "" } }
+    if !cleanReply(&fields) return ""
+    if provider == "@anthropic-local" return wireMessage(.Object($fields), provider)
+    const key = match provider {
+        "@google-local" | "@vertex-local": "candidates"
+        "@mistral-local": "outputs"
+        _: "output"
+    }
+    const body = fields.Take(key) else { return "" }
     match provider {
-        "@responses-local" | "@azure-local": responseText(property($root, "output"), false)
-        "@anthropic-local": stringField(firstBlock($root, "content"), "text")
-        "@google-local" | "@vertex-local": {
-            const item = firstBlock($root, "candidates")
-            const message = property($item, "content")
-            stringField(firstBlock($message, "parts"), "text")
-        }
-        "@bedrock-local": {
-            const output = property($root, "output")
-            const message = property($output, "message")
-            stringField(firstBlock($message, "content"), "text")
-        }
-        "@mistral-local": stringField(firstBlock($root, "outputs"), "content")
+        "@responses-local" | "@azure-local": responseText($body, false)
+        "@google-local" | "@vertex-local": wireMessage(property(one($body), "content"), provider)
+        "@bedrock-local": wireMessage(property($body, "message"), provider)
+        "@mistral-local": wireMessage(one($body), provider)
         _: ""
     }
 }
@@ -186,10 +208,7 @@ fn responseText($value json.Value, strict bool) String {
             }
             _: { return "" }
         }
-        if strict {
-            const role = fields.Take("role") else { return "" }
-            match role { Text(name): { if name != "assistant" return "" } _: { return "" } }
-        }
+        if !replyRole(&fields, "assistant", strict) || !cleanReply(&fields) return ""
         if const status = fields.Take("status") {
             match status {
                 Text(stateName): { if stateName != "completed" return "" }

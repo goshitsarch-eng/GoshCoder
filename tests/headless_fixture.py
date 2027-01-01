@@ -318,6 +318,9 @@ def input_text(name, args, mode):
 
 def reply(name, model, mode):
     answer = '42'
+    if mode == 'denied':
+        print('Not logged in PRIVATE_FAILURE', file=sys.stderr)
+        sys.exit(1)
     if mode == 'error':
         print('PRIVATE_FAILURE', file=sys.stderr)
         print(answer)

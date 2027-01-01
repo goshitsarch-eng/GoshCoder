@@ -23,8 +23,11 @@ class Wire(unittest.TestCase):
     git=integration.Mission.git
     unchanged=integration.Mission.unchanged
 
-    def exercise(self,transport,model='worker',valid=True,provider='fixture'):
+    def exercise(self,transport,model='worker',valid=True,provider='fixture',alter=None):
         path,payload=CASES[transport]
+        if alter:
+            payload = json.loads(json.dumps(payload))
+            alter(payload)
         seen=[]
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self,*args): pass
@@ -194,7 +197,31 @@ class TwoModels(unittest.TestCase):
         self.assertFalse((self.m/'input-2').exists())
 
 
+def test_contradiction(transport, change):
+    def run(self):
+        self.exercise(transport, valid=False, alter=change)
+    return run
+
+
+def wrong_role(payload):
+    # Provider-specific nesting of the generated message.
+    if 'output' in payload:
+        target = payload['output']
+        message = target[0] if isinstance(target, list) else target['message']
+    elif 'candidates' in payload:
+        message = payload['candidates'][0]['content']
+    elif 'outputs' in payload:
+        message = payload['outputs'][0]
+    else:
+        message = payload
+    message['role'] = 'user'
+
+
 for transport in CASES:
+    name = transport[1:-6]
+    setattr(Wire, 'test_wrong_role_' + name, test_contradiction(transport, wrong_role))
+    setattr(Wire, 'test_error_' + name, test_contradiction(
+        transport, lambda p: p.update(error={'message':'contradictory completion'})))
     setattr(Wire,'test_'+transport[1:-6],lambda self,t=transport:self.exercise(t))
 
 if __name__=='__main__':
