@@ -1,0 +1,83 @@
+package gosh.coder
+import std.text
+import std.split
+
+// Read committed blobs relative to the root even when the wizard starts
+// in a subdirectory. Never use policy or reference content from a checkout.
+fn checkoutBlob(root String, base String, path String) Option<String> {
+    if root == "" || base == "" || !validReference(path) return .None
+    const row = localRepository(["-C", text.Copy(root), "ls-tree",
+            text.Copy(base), "--", text.Copy(path)])
+    if row.code != 0 || !text.StartsWith(row.body, "100644 blob ") return .None
+    const data = localRepository(["-C", text.Copy(root), "cat-file", "blob", base + ":" + path])
+    if data.code != 0 return .None
+    .Some(text.Copy(data.body))
+}
+
+fn rootReference(root String, base String) String {
+    const textFile = referenceAt(root, base, "AGENTS.md") else { return "" }
+    if text.ByteLen(textFile) >= 131072 return ""
+    "AGENTS.md"
+}
+
+fn referencesOf(d draft) String {
+    if !d.customRefs && d.source != "" {
+        for name in split.Fields(d.paths) {
+            if fileKey(name) == "AGENTS.md" return ""
+        }
+    }
+    text.Copy(d.references)
+}
+
+fn readOnlyLabel(d draft) String {
+    const refs = referencesOf(d)
+    if refs == "" return "None"
+    text.Replace(refs, "\n", " ")
+}
+
+fn referenceEditor(&ui screen) void {
+    if ui.form.previous == "" { ui.notice = "Read only" return }
+    const refs = text.Replace(referencesOf(ui.form), "\n", " ")
+    if text.ByteLen(refs) > 512 {
+        ui.notice = "Use discover to edit long selections"
+        return
+    }
+    ui.offset = 0
+    ui.lossy = false
+    ui.field = 2
+    ui.mode = "edit"
+    ui.input = text.Copy(refs)
+}
+
+fn selectDraftRefs(&ui screen, value String) bool {
+    var list = ""
+    if value != "-" {
+        for name in split.Fields(value) {
+            if list != "" { list += "\n" }
+            list += name
+        }
+        const data = referenceSet(ui.form.source, ui.form.base, list, ui.form.paths) else {
+            return false
+        }
+        discard data
+    }
+    ui.form.references = text.Copy(list)
+    ui.form.customRefs = true
+    ui.field = 0
+    true
+}
+
+// Repeat the same check in the imported workspace, under the writer lock.
+// Untouched imported settings are copied byte for byte.
+fn stageReferences(dir String, d draft) bool {
+    if d.source == "" && !d.customRefs {
+        if !exists("policy/context") return true
+        const names = read("policy/context")
+        return text.Trim(names) != "" && write(dir + "/context", names)
+    }
+    const names = referencesOf(d)
+    if names == "" return true
+    const refs = referenceBundle(d.base, names) else { return false }
+    discard refs
+    write(dir + "/context", names)
+}

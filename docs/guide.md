@@ -11,14 +11,14 @@ Use Tab and Shift+Tab to change steps, or jump with a number. Press Enter to edi
 1. **Engineering Lead**. Choose a [connection](#choose-a-connection). For a local server, enter its model ID and port separated by a space, such as `qwen-coder-3 18152` for a local OpenAI Chat server advertising that alias.
 2. **Coder**. Choose a different model, such as `qwen-coder-1.5 18151`. Ctrl+G requests strict JSON from a compatible local OpenAI Chat server or Codex. Use only trusted, unmetered local endpoints.
 3. **Advanced reviewer**. The Lead reviews in a fresh context by default. A separate Reviewer uses the `advisor` policy slot.
-4. **Mission**. Enter exact writable paths separated by spaces, such as `shapes.py README.md`. A leading minus permits deletion. Ctrl+T groups dependent changes into one assignment. Press Down to edit the objective.
+4. **Mission**. Enter exact writable paths separated by spaces, such as `shapes.py README.md`. A leading minus permits deletion. Ctrl+T groups dependent changes into one assignment. Use Ctrl+E to [select read-only references](discovery.md#select-read-only-references). Press Down to edit the objective.
 5. **Budget**. Set the request limit, including retries. The default is 24. Use Ctrl+B for spending and Ctrl+L for [HTTPS limits](#set-spending-limits). The project deadline is four hours from setup. Before importing, Ctrl+P cycles through economy, balanced, quality, sustained and the original policy defaults. Inspect the revision limits and review frequency. Selecting a profile leaves the request cap unchanged.
 6. **Git permissions**. Enter a new absolute directory outside the checkout. Its parent must exist.
 7. **Verification**. Enter a Bash check such as `python3 check.py && grep -qi area README.md`. It runs from the root of each isolated snapshot. Use nonzero exits for failures. Keep secrets out of commands and diagnostics.
 8. **Advanced arbitrator**. The Lead resolves technical disagreements by default.
 9. **Review and save**. Inspect paths, models, verification and limits. Press Enter, then Ctrl+S separately. Saving makes no model requests and grants no authorization.
 
-Open the printed workspace and run `goshcoder tui`. Review the generated policy, including read-only context, before starting. An eligible root `AGENTS.md` is included automatically. Before setup, use the wizard to change local roles, objective or request cap. Source, path permissions and verification are fixed in the wizard after import. Active missions and advanced policies, including financial controls, are read-only there.
+Open the printed workspace and run `goshcoder tui`. Review the generated policy, including read-only context, before starting. An eligible root `AGENTS.md` is preselected unless it is writable. In step 4, Ctrl+E replaces the selection. Enter a single `-` to clear it, including the root guide. Before setup, the wizard can change references, local roles, objective or request cap in a simple project policy. Source, path permissions and verification are fixed in the wizard after import. Active missions and advanced policies, including financial controls, are read-only there.
 
 ![Reviewing a two-model workspace before import](screenshots/project-draft.png)
 

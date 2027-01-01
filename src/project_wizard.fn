@@ -12,6 +12,7 @@ fn checkoutDraft(root String) draft {
     const previous = if base == "" { "" } else { "checkout" }
     draft {
         coder = "" advisor = "" arbitrator = "" lead = "" file = "" objective = ""
+        references = rootReference(root, base)
         requests = "24" verify = "" previous = previous base = base
         project = true source = text.Copy(root) workspace = "" paths = ""
     }
@@ -42,6 +43,7 @@ fn scopeDraft(&ui screen, value String) bool {
     var list = ""
     for file in paths {
         const key = fileKey(file)
+        if ui.form.customRefs && guideSelected(ui.form.references, key) return false
         if !validName(key) || text.Contains(seen, "\n" + key + "\n") return false
         seen += key + "\n"
         list += file + "\n"
@@ -51,10 +53,10 @@ fn scopeDraft(&ui screen, value String) bool {
     true
 }
 
-// The wizard never edits the source mapping, permissions, context, grouping,
+// The wizard never edits the source mapping, permissions, grouping,
 // output protocol or deadline of an imported workspace.
 fn copyProjectPolicy(dir String) bool {
-    for name in ["files", "repository", "ref", "context", "deadline", "single-task", "structured",
+    for name in ["files", "repository", "ref", "deadline", "single-task", "structured",
         "resolve-first", "profile"] {
         const src = "policy/" + name
         if !exists(src) continue
@@ -97,6 +99,7 @@ fn stageOptions(dir String, d draft) bool {
 }
 
 fn projectToggle(&ui screen, key u64) bool {
+    if key == 5 && ui.stepNo == 3 && ui.form.project { referenceEditor(&ui) return true }
     if ui.form.source == "" || ui.form.previous == "" return false
     if ui.stepNo == 4 && key == 16 {
         ui.form.profile = nextProfile(ui.form.profile)
@@ -138,7 +141,7 @@ fn projectWarning() String {
 
 fn projectOptions(d draft) String {
     if !d.project return ""
-    const refs = if d.source == "" { contextNames() } else { "Eligible root AGENTS.md" }
+    const refs = readOnlyLabel(d)
     const seconds = if d.source == "" { read("policy/deadline") } else { "14400" }
     "\n" + fieldLabel("Assignments", grouping(d)) + "\n" +
         fieldLabel("Coder format", outputPolicy(d)) + "\n" +
@@ -153,7 +156,10 @@ fn projectScopeLines(d draft) String {
         "Enter space-separated paths relative to the project root. New files are allowed." +
             "\nCtrl+T groups related changes into one assignment."
     }
-    "SCOPE\n" + hint + "\nA leading - permits removal.\n" + grouping(d) + "\n\n" + d.paths
+    "SCOPE\n" + hint + "\nA leading - permits removal.\n" + grouping(d) + "\n\n" + d.paths +
+        "\nREAD ONLY\n" + readOnlyLabel(d) +
+        "\nCtrl+E selects committed references for model requests. " +
+        "Use spaces, ranges like test.py:1-5 or a single - to clear all."
 }
 
 fn setupDetails() String {

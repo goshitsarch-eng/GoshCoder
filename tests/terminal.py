@@ -516,6 +516,61 @@ class Terminal(unittest.TestCase):
         self.assertEqual(active['mission'], json.loads(self.cli_json('status'))['mission'])
         self.assertEqual(active['roles'], draft['roles'])
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_wizard_readonly_paths_and_ranges(self):
+        checkout = self.root.parent/'src'
+        skill = '.agents/skills/physics/SKILL.md'
+        for name, text in [('AGENTS.md', 'Follow checks.\n'),
+                           (skill, 'First line\nSecond line\n')]:
+            f = checkout/name
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(text)
+        sp.check_call(['git', 'add', 'AGENTS.md', skill], cwd=checkout)
+        sp.check_call(['git', '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+                       'commit', '-qm', 'Guidance'], cwd=checkout)
+        (checkout/skill).write_text('Uncommitted note\n')
+        (checkout/'policy').mkdir()
+        (checkout/'policy/files').write_text('other.txt\n')
+        self.project_routes()
+        self.see(b'Draft updated', b'1\r\rplanner 18001\r')
+        self.see(b'Draft updated', b'2\r\rworker 18002\r')
+        self.prepare_routes()
+        self.see(b'AGENTS.md_', b'4\x05')
+        for bad in [b'solution.txt', b'solution.txt:1-1', b'../other.txt', b'docs/link',
+                    b'other.txt:1-2', b'other.txt other.txt', b'absent.txt']:
+            self.see(b'Invalid reference', b'\x15'+bad+b'\r')
+        self.see(b'Draft updated', b'\x15AGENTS.md other.txt '+skill.encode()+b':2-2\r')
+        self.see(b'Invalid value', b'\r\x15-other.txt\r')
+        self.see(b'Ctrl+E', b'\x1b')
+        self.save_routes(False)
+        expected = ['AGENTS.md', 'other.txt', skill+':2-2']
+        self.assertEqual((self.policy/'context').read_text().splitlines(), expected)
+        self.assertEqual(json.loads(self.cli_json('discover'))['selected'], expected)
+        self.assertEqual((self.policy/'files').read_text(), 'solution.txt\n')
+        self.assertEqual((checkout/skill).read_text(), 'Uncommitted note\n')
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_wizard_edit_and_clear_references(self):
+        self.import_project()
+        for value in [b'docs/Reference.txt:1-1', b'-']:
+            self.start('wizard')
+            self.see(b'Step 1/9')
+            self.see(b'Read-only paths', b'4\x05')
+            self.see(b'Draft updated', b'\x15'+value+b'\r')
+            self.see(b'Ctrl+S', b'9\r')
+            self.see(b'Policy saved.', b'\x13')
+            self.assertEqual(self.proc.wait(timeout=3), 0)
+            if value == b'-':
+                self.assertFalse((self.policy/'context').exists())
+            else:
+                self.assertEqual((self.policy/'context').read_bytes().strip(), value)
+        self.cli('setup')
+        self.start('wizard')
+        self.see(b'READ ONLY')
+        self.see(b'Read only', b'4\x05')
+        self.quit()
+        self.assertFalse((self.policy/'context').exists())
+
     def import_project(self):
         self.source = self.root.parent/'src'
         self.root = self.root.parent/'snapshot.git'

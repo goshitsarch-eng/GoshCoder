@@ -7,6 +7,8 @@ import std.text
 // Only workspaces without a mission can be edited. Advanced policies remain
 // inspectable. Creating a draft never authorizes a controller operation.
 struct draft {
+    references String = ""
+    customRefs bool = false
     spending String = ""
     spendingDirty bool = false
     httpCap String = "262144 4096"
@@ -84,6 +86,7 @@ fn newDraft() draft {
     const base = if bare { current() } else { "" }
     const amount = if version == "new" { "6" } else { text.Trim(read("policy/requests")) }
     draft {
+        references = if bare && projectMode() { contextNames() } else { "" }
         resolveFirst = bare && exists("policy/resolve-first")
         profile = if bare { text.Trim(read(profilePath)) } else { "" }
         grouped = bare && exists("policy/single-task")
@@ -197,7 +200,7 @@ fn stageDraft(dir String, d draft) bool {
         pins += row
     }
     if pins != "" && !write(dir + "/models", pins) return false
-    if d.project && !copyProjectPolicy(dir) return false
+    if d.project && (!copyProjectPolicy(dir) || !stageReferences(dir, d)) return false
     if d.source != "" && !stageOptions(dir, d) return false
     write(dir + "/objective", d.objective) && write(dir + "/file", d.file) &&
         write(dir + "/verify", d.verify) && write(dir + "/requests", d.requests)

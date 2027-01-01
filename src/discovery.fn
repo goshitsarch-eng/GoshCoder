@@ -21,8 +21,13 @@ fn validReference(path String) bool {
 }
 
 fn referenceText(base String, path String) Option<String> {
+    referenceAt("", base, path)
+}
+
+fn referenceAt(root String, base String, path String) Option<String> {
     if !validReference(path) return .None
-    const body = original(base, path) else { return .None }
+    const item = if root == "" { original(base, path) } else { checkoutBlob(root, base, path) }
+    const body = item else { return .None }
     if text.ByteLen(body) > 262144 return .None
     for i in 0..text.ByteLen(body) {
         const byte = text.ByteAt(body, i) else { return .None }
@@ -33,6 +38,20 @@ fn referenceText(base String, path String) Option<String> {
 
 // Used for both preflight edits and every later reconstruction of the prompt.
 fn referenceBundle(base String, names String) Option<String> {
+    referenceSet("", base, names, "")
+}
+
+fn overlapsReference(root String, paths String, path String) bool {
+    if root == "" {
+        return projectMode() && inScope(path, false) || path == scope() || path == secondary()
+    }
+    for file in split.Fields(paths) {
+        if fileKey(file) == path return true
+    }
+    false
+}
+
+fn referenceSet(root String, base String, names String, paths String) Option<String> {
     if text.ByteLen(names) > 16400 return .None
     const files = split.Lines(names)
     if len(files) == 0 || len(files) > 16 return .None
@@ -40,11 +59,10 @@ fn referenceBundle(base String, names String) Option<String> {
     var result = ""
     for name in files {
         const path = referencePath(name)
-        if projectMode() && inScope(path, false) return .None
-        if path == scope() || path == secondary() return .None
+        if overlapsReference(root, paths, path) return .None
         if text.Contains(seen, "\n" + name + "\n") return .None
         seen += name + "\n"
-        const source = referenceExcerpt(base, name) else { return .None }
+        const source = excerptAt(root, base, name) else { return .None }
         result += "\nREFERENCE " + quote(name) + "\n" + quote(source) + "\n"
         if text.ByteLen(result) > 262144 return .None
     }
@@ -247,7 +265,11 @@ fn referencePath(name String) String {
 }
 
 fn referenceExcerpt(base String, name String) Option<String> {
-    const source = referenceText(base, referencePath(name)) else { return .None }
+    excerptAt("", base, name)
+}
+
+fn excerptAt(root String, base String, name String) Option<String> {
+    const source = referenceAt(root, base, referencePath(name)) else { return .None }
     const pair = text.Cut(name, ":") else { return .Some(source) }
     const range = text.Cut(pair.After, "-") else { return .None }
     const first = parse.U64(range.Before) else { return .None }

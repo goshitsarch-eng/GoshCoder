@@ -243,6 +243,7 @@ fn commitField(&ui screen) bool {
     match ui.stepNo {
         0 | 1 | 2 | 7: { return setRoute(&ui, value) }
         3: {
+            if ui.field == 2 return selectDraftRefs(&ui, value)
             if ui.field == 0 {
                 return scopeDraft(&ui, value)
             } else {
@@ -272,6 +273,7 @@ fn commitField(&ui screen) bool {
 fn editorKey(&ui screen, key u64) void {
     const prompt = objectiveEditor(ui)
     if key == 27 {
+        if ui.stepNo == 3 && ui.field == 2 { ui.field = 0 }
         if prompt && !ui.lossy {
             ui.prompts.held = true
             ui.prompts.scratch = text.Copy(ui.input)
@@ -294,7 +296,12 @@ fn editorKey(&ui screen, key u64) void {
         return
     }
     if key == 13 || key == 10 {
-        if !commitField(&ui) { ui.notice = "Invalid value. Check the format above." return }
+        if !commitField(&ui) {
+            ui.notice = if ui.stepNo == 3 && ui.field == 2 {
+                "Invalid reference. Check scope, range, type and size."
+            } else { "Invalid value. Check the format above." }
+            return
+        }
         ui.mode = "wizard"
         ui.notice = "Draft updated"
         return

@@ -113,7 +113,8 @@ fn stepRail(ui screen, c String, i u64) String {
 fn editHint(ui screen) String {
     match ui.stepNo {
         0 | 1 | 2 | 7: providerHint(ui.provider)
-        3: if ui.form.project { "Paths / e.g. src/a.py test_a.py -old.py" }
+        3: if ui.field == 2 { "Read-only paths / - clears all" }
+        else if ui.form.project { "Paths / e.g. src/a.py test_a.py -old.py" }
         else { "Repository file / e.g. src/main.fn" }
         4: if ui.field == 1 { limitHint(ui.form) + " / micro-USD" }
         else if ui.field == 2 { "HTTPS / BYTES OUTPUT" }
@@ -133,6 +134,7 @@ fn wizardHint(ui screen) String {
     if ui.form.base == "" return "Open a private mission workspace."
     if ui.form.previous == "" return "Read only  /  j/k scroll  Esc back"
     if ui.stepNo == 8 return "Enter review  j/k scroll  Esc back"
+    if ui.stepNo == 3 && ui.form.project return "Enter edit  Ctrl+E references  j/k scroll"
     if ui.stepNo == 3 return "Up/down field  Enter edit  j/k scroll"
     if ui.stepNo == 4 && ui.form.source != "" {
         return "Enter calls  Ctrl+B cost  Ctrl+L HTTPS  Ctrl+P profile  j/k scroll"
