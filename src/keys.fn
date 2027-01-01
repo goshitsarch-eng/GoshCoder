@@ -48,7 +48,7 @@ fn pasteText(&ui screen, content String) void {
         ui.input += content
         return
     }
-    if !objectiveEditor(ui) || ui.lossy {
+    if !objectiveEditor(ui) && ui.mode != "amend" || ui.lossy {
         ui.notice = "Paste into the mission objective editor."
         return
     }
@@ -78,9 +78,9 @@ fn receivePaste(&ui screen, data String) void {
         return
     }
     const n = text.ByteLen(body)
-    if n > promptMax + 5 {
+    if n > promptLimit(ui) + 5 {
         ui.lossy = true
-        ui.notice = "Prompt limit 32 KiB. Ctrl+U to reset."
+        ui.notice = limitNotice(ui)
         const suffix = text.Slice(body, n - 5, n) else { ui.pasteBuffer = "" return }
         ui.pasteBuffer = suffix
         return

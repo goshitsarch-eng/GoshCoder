@@ -115,13 +115,21 @@ fn outputPolicy(d draft) String {
     "Standard response"
 }
 
+fn projectWarning() String {
+    if hostPlatform() != 1 return ""
+    return "\n\nEXPERIMENTAL MACOS CHECKS\n" +
+        "Read-only snapshots and a limited shell tool list. See INSTALL.md.\n" +
+        "Import leaves verification disabled. Explicit consent is required before /start."
+}
+
 fn projectOptions(d draft) String {
     if !d.project return ""
     const refs = if d.source == "" { contextNames() } else { "Eligible root AGENTS.md" }
     const seconds = if d.source == "" { read("policy/deadline") } else { "14400" }
     "\n" + fieldLabel("Assignments", grouping(d)) + "\n" +
         fieldLabel("Coder format", outputPolicy(d)) + "\n" +
-        fieldLabel("Deadline (s)", seconds) + "\n" + fieldLabel("Read only", refs)
+        fieldLabel("Deadline (s)", seconds) + "\n" + fieldLabel("Read only", refs) +
+        projectWarning()
 }
 
 fn projectScopeLines(d draft) String {

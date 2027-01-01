@@ -164,7 +164,8 @@ task display($keys Receiver<keyEvent>, size terminal.Size, $esc String, wizard b
             } else {
                 ui.busy = true
                 running = pauseToken(cmd, ui.token)
-                pool.Start(spawn commandJob($cmd, text.Copy(ui.token), sender.clone()))
+                pool.Start(spawn commandJob($cmd, text.Copy(ui.token),
+                        text.Copy(ui.amendment.note), sender.clone()))
             }
         }
         const head = if ui.form.source != "" { "" } else {
@@ -183,6 +184,7 @@ task display($keys Receiver<keyEvent>, size terminal.Size, $esc String, wizard b
             }
             const note = results.receive(): {
                 ui.busy = false
+                if text.StartsWith(note, "/amend    Done") { ui.amendment = amendmentDraft {} }
                 ui.notice = note
                 dirty = true
             }
@@ -218,6 +220,9 @@ fn dashboard(wizard bool) i32 {
         if issue != "" { print(issue) return 1 }
         if ui.form.source != "" {
             print("Policy saved. Open goshcoder tui in " + safe(ui.form.workspace, 4096))
+            if hostPlatform() == 1 {
+                print("macOS checks need explicit consent before setup. See INSTALL.md.")
+            }
         } else { print("Policy saved. Run goshcoder setup, then step and inspect plan.") }
     }
     0
@@ -232,10 +237,14 @@ fn nextAction(s state) String {
     if s.approvalHash != "" && !approvalCurrent(s) return "Approval evidence changed."
     if s.verificationHash != "" && !verificationCurrent(s) return "Verification evidence changed."
     if exists("mission/stop") && !terminalPhase(s.phase) return "Stop requested"
+    if paused(s) && s.phase == "amended" {
+        return "Paused. Replan with /resume, inspect /plan, then /authorize again."
+    }
     if paused(s) return "Pause requested. Use /resume to continue."
     if !terminalPhase(s.phase) && expired(s) return "Deadline reached. See /events."
     if s.phase == "revision" && s.attempts >= requestLimit(s) return "Request limit. See /usage."
     match s.phase {
+        "amended": "Replan with /step, inspect /plan, then /authorize again."
         "plan-pending": "Lead unavailable. Use /resume to retry planning."
         "review-pending": "Review unavailable. Use /resume to retry the same candidate."
         "planning": "Engineering Lead is planning the mission."

@@ -40,6 +40,9 @@ fn brand(c String) String {
 
 fn shade(line String) String {
     if line == "GET STARTED" || line == "WORKSPACE" return faint
+    if line == "REPLAN REQUIRED" return amber
+    if line == "NEW INSTRUCTION" || line == "CURRENT OBJECTIVE" return aqua
+    if line == "AFTER CONFIRMATION" || line == "WRITABLE FILES" return faint
     if text.StartsWith(line, "ASSIGNMENT") return faint
     if line == "RECENT ACTIVITY" || line == "NEXT STEP" return faint
     if text.StartsWith(line, "#") || text.StartsWith(line, "```") return aqua
@@ -119,7 +122,8 @@ fn menuRow(c String, n u64, width u64, selected bool) String {
         "Latest exchange", "Requests and costs", "Team wizard", "Keyboard shortcuts",
         "Initialize workspace", "Advance one operation", "Approve local work",
         "Run until next gate", "Integrate checkpoint", "Request a stop",
-        "Pause after operation", "Resume mission", "Export to new branch", "Archive mission"]
+        "Pause after operation", "Resume mission", "Export to new branch", "Archive mission",
+        "Amend objective"]
     const hint = if width < 55 { text.Copy(brief[usize.From(n)]) } else { menuHint(n) }
     paint(c, bg) + paint(c, fg) + cell(marker + pageName(n), 18) +
         paint(c, light) + cell(hint, width - 18)
@@ -157,7 +161,8 @@ fn helpText() String {
         "Home Top      End Follow latest\n" +
         "[ ] Browse exchanges on Activity\n" +
         "/pause   /resume   /cancel\n" +
-        "a Archived missions    /export  /archive\n\n" +
+        "m Amend goal    a Archived missions\n" +
+        "/export  /archive\n\n" +
         "Use /start, /step, /authorize and /run.\n" +
         "The dashboard follows the mission journal.\n\nEsc to return."
 }
@@ -188,11 +193,15 @@ fn panelText(ui screen, s state) String {
             "3   /step        Ask the Lead for a plan\n" +
             "4   /authorize   Review and approve the plan\n" +
             "5   /run         Work through verification and review\n\n" +
-            "WORKSPACE\nFor existing projects, open /setup in a Linux Git checkout.\n" +
+            "WORKSPACE\nFor existing projects, open /setup in a supported Git checkout.\n" +
             "Open this dashboard in the resulting private workspace.\n" +
             "Journal unavailable. No active mission."
     }
     if ui.page == 0 return overviewText(s)
+    if ui.page == 1 && needsReplan(s) {
+        return "REPLAN REQUIRED\n" + nextAction(s) +
+            "\n\nCURRENT OBJECTIVE\n" + goalText(s) + "\n\nPREVIOUS PLAN\n" + activePlan(s)
+    }
     if ui.page == 5 return eventRows(s, 1)
     if ui.page == 7 && ui.eventNo > 0 && ui.eventNo <= s.seq return transcriptBody(ui.eventNo)
     section(s, pageName(ui.page))
@@ -283,6 +292,7 @@ fn redraw(&ui screen, esc String) void {
                     mainPanel(&ui, c, initial(), width) + paint(c, "0")) return }
             mainPanel(&ui, c, s, width)
         }
+        "amend": promptPanel(ui, c, width)
         "archives" | "record" | "restore": archivePanel(&ui, c, width)
         _: wizardPanel(&ui, c, width)
     }
@@ -293,10 +303,14 @@ fn redraw(&ui screen, esc String) void {
 fn promptText(ui screen) String {
     if ui.mode == "help" return "  Keyboard shortcuts"
     if ui.mode == "menu" return "  /" + ui.input + "_"
+    if ui.mode == "action" && ui.menu == amendMenu return "  Ctrl+Y confirm    Esc edit"
     if ui.mode == "action" return "  Ctrl+Y confirm    Esc cancel"
     if ui.notice != "" return "  " + ui.notice
     if ui.busy return "  Running    /pause    /cancel"
     if ui.follow return "  Following latest    Scroll up to hold"
+    if ui.width >= 90 {
+        return "  /  Search commands     1-9  Views     F3  Team setup     m  Amend     a  Archives"
+    }
     if ui.width < 74 return "  / Commands    1-9 Views    a Archives"
     "  /  Search commands     1-9  Views     F3  Team setup    a  Archives"
 }
@@ -318,8 +332,9 @@ fn eventRows(s state, first u64) String {
 
 fn overviewText(s state) String {
     const first u64 = if s.seq > 5 { s.seq - 4 } else { 1 }
-    const tally = if projectMode() { assignmentProgress(s) } else { "" }
-    "ASSIGNMENT" + tally + "\n" + text.Trim(goalText(s)) + "\n\n" +
+    const heading = if needsReplan(s) { "REPLAN REQUIRED\n\nCURRENT OBJECTIVE" }
+    else if projectMode() { "ASSIGNMENT" + assignmentProgress(s) } else { "ASSIGNMENT" }
+    heading + "\n" + text.Trim(goalText(s)) + "\n\n" +
         fieldLabel("Scope", assignmentScope()) + "\n" +
         fieldLabel("Base commit", safe(s.base, 12)) + "\n" +
         fieldLabel("Mission", safe(s.id, 12)) + "\n\nNEXT STEP\n" +

@@ -1,0 +1,169 @@
+package gosh.coder
+import std.bytes
+import std.process
+import std.text
+
+// Drafts are private to this dashboard and identified by mission, separately
+// from setup history. Reopening a draft takes a new snapshot for confirmation.
+struct amendmentDraft {
+    id String = ""
+    note String = ""
+}
+
+const amendMenu u64 = 21
+const amendmentMax u64 = 16384
+
+fn needsReplan(s state) bool {
+    s.lastAmendment != 0 && s.planFile != planName(s)
+}
+
+fn amendmentIssue(s state) String {
+    if !projectMode() return "Amendments require a project mission."
+    if terminalPhase(s.phase) return "Mission finished. Start a new project."
+    if !canAmend(s.phase) {
+        if s.phase == "setup" || s.phase == "amended" return "Use /step to obtain a plan first."
+        return "Cannot amend at " + s.phase + ". See /overview."
+    }
+    if s.policy != fingerprint() return "Policy changed. Restore it first."
+    if expired(s) return "Mission deadline reached."
+    if exists("mission/stop") return "Cancellation pending."
+    ""
+}
+
+fn openAmendment(&ui screen) void {
+    ui.mode = "home"
+    if ui.busy { ui.notice = "Busy. Use /pause before amending." return }
+    if ui.form.source != "" { ui.notice = "Open a private project workspace." return }
+    const s = replay(false) else { ui.notice = "No active project. Check /overview." return }
+    ui.notice = amendmentIssue(s)
+    if ui.notice != "" return
+    if ui.amendment.id != s.id {
+        ui.amendment = amendmentDraft { id = text.Copy(s.id) }
+    }
+    ui.token = text.Copy(s.chain)
+    ui.menu = amendMenu
+    ui.input = text.Copy(ui.amendment.note)
+    ui.prompts.cursor = text.ByteLen(ui.input)
+    ui.mode = "amend"
+    ui.offset = 0
+    ui.follow = false
+    ui.lossy = false
+}
+
+fn holdAmendment(&ui screen) void {
+    if !ui.lossy { ui.amendment.note = text.Copy(ui.input) }
+    ui.mode = "home"
+    ui.offset = 0
+    ui.follow = false
+    ui.input = ""
+    ui.lossy = false
+}
+
+fn amendEditorKey(&ui screen, key u64) void {
+    if key == 27 { holdAmendment(&ui) return }
+    if key == 21 { ui.lossy = false }
+    if ui.lossy { ui.notice = "Ctrl+U to reset or Esc to exit." return }
+    // Wizard prompts must never appear in an amendment.
+    if key == 16 || key == 14 || key == upKey || key == downKey return
+    if key != 13 { promptKey(&ui, key) return }
+    const note = text.Trim(ui.input)
+    if note == "" { ui.notice = "Enter a change to the objective." return }
+    const s = replay(false) else { ui.notice = "Journal unavailable. Esc to exit." return }
+    if s.chain != ui.token {
+        holdAmendment(&ui)
+        ui.notice = "Mission changed. Reopen /amend to review."
+        return
+    }
+    ui.notice = amendmentIssue(s)
+    if ui.notice != "" return
+    const header = f"\nOperator amendment at event ${s.seq + 1}\n"
+    if text.ByteLen(s.terms + header + note) > 65536 {
+        ui.notice = "Combined amendment limit is 64 KiB."
+        return
+    }
+    ui.amendment.note = text.Copy(note)
+    ui.mode = "action"
+    ui.offset = 0
+}
+
+fn amendmentReview(ui screen, s state) String {
+    const problem = amendmentIssue(s)
+    if problem != "" return problem + "\nEsc returns to the editor."
+    return "AMEND OBJECTIVE\n" + f"Event ${s.seq}   /   ${s.phase}   /   " + s.id +
+        "\n\nNEW INSTRUCTION\n" + ui.amendment.note + "\n\nAFTER CONFIRMATION\n" +
+        "Record this addition and require a new plan and approval. Keep completed work.\n" +
+        "Files, checks, team and spending limits stay fixed. No model request now.\n\n" +
+        "CURRENT OBJECTIVE\n" + text.Trim(goalText(s)) + "\n\nWRITABLE FILES\n" + fileList()
+}
+
+fn confirmAmendment(&ui screen, key u64) void {
+    if key == 27 {
+        ui.mode = "amend"
+        ui.follow = false
+        ui.offset = 0
+        return
+    }
+    if key != 25 return
+    ui.mode = "home"
+    ui.page = 0
+    ui.input = ""
+    ui.follow = false
+    ui.offset = 0
+    const s = replay(false) else { ui.notice = "Journal unavailable." return }
+    if s.chain != ui.token || s.id != ui.amendment.id {
+        ui.notice = "Mission changed. Reopen /amend to review."
+        return
+    }
+    ui.notice = amendmentIssue(s)
+    if ui.notice == "" { ui.queued = "amend" }
+}
+
+// Pipe text directly to the CLI. Only the expected journal head is passed in
+// argv. The CLI replays and checks that head again under its workspace lock.
+fn sendAmendment(token String, note String) i32 {
+    const app = process.Executable() else { return -1 }
+    const options = process.Options {
+        WorkingDirectory = .None
+        InheritEnvironment = false
+        OutputLimit = 65536
+    }
+    const created = process.Open(app, $options) else { return -1 }
+    var cmd = created
+    for arg in ["amend", "--at", text.Copy(token)] {
+        cmd.AddArgument(arg) else { return -1 }
+    }
+    cmd.AddEnvironment("PATH=/usr/bin:/bin") else { return -1 }
+    cmd.AddEnvironment("GIT_CONFIG_NOSYSTEM=1") else { return -1 }
+    cmd.AddEnvironment("GIT_CONFIG_GLOBAL=/dev/null") else { return -1 }
+    const launch = spawn process.Start($cmd)
+    const child = $launch.wait() else { return -1 }
+    const process.Child { Stdin Stdout Stderr Controller Waiter } = child
+    const transfer = spawn process.Write($Stdin, bytes.FromText(note))
+    const process.WriteOutcome { Writer Value } = $transfer.wait()
+    var stream = Writer
+    Value else { return -1 }
+    if !stream.Close() return -1
+    const exit = spawn process.Wait($Waiter)
+    const status = $exit.wait() else { return -1 }
+    discard Stdout
+    discard Stderr
+    discard Controller
+    status
+}
+
+fn submitAmendment(token String, note String) String {
+    const status = sendAmendment(token, note)
+    if status == 0 {
+        const s = replay(false) else { return "/amend    Done   Check /events." }
+        const next = if paused(s) { "/resume" } else { "/step" }
+        return "/amend    Done   Replan with " + next + ", inspect /plan, then /authorize."
+    }
+    match status {
+        1: "Not an amendment boundary. See /overview."
+        2: "Amendment too long or empty."
+        3: "Workspace busy. Reopen /amend to retry."
+        4: "Check the mission journal."
+        6: "Workspace changed. Reopen /amend."
+        _: "Amendment interrupted. Inspect /events."
+    }
+}

@@ -46,6 +46,14 @@ fn chooseCommand(&ui screen) void {
         ui.notice = "Controller busy. Use /pause or /cancel."
         return
     }
+    if cmd == "setup" && projectMode() && hostPlatform() == 1 && appleProjectPolicy() == "" {
+        ui.notice = "macOS checks need explicit consent. See INSTALL.md."
+        return
+    }
+    if cmd == "authorize" {
+        const s = replay(false) else { ui.notice = "No active mission." return }
+        if s.phase != "planned" { ui.notice = nextAction(s) return }
+    }
     if cmd == "export" || cmd == "archive" {
         const s = replay(false) else { ui.notice = "No active mission." return }
         if !terminalPhase(s.phase) { ui.notice = "Finish this mission first." return }
@@ -70,6 +78,7 @@ fn actionText(ui screen, s state) String {
     const cmd = operationLabel(ui.menu)
     const heading = "Confirm /" + pageName(ui.menu) + "\n" + menuHint(ui.menu) + "\n\n"
     if ui.token != commandToken(cmd) return "Workspace changed. Press Esc and review again."
+    if cmd == "amend" return amendmentReview(ui, s)
     if cmd == "export" {
         return heading + "Source    " + read("policy/repository") + "\nBranch    goshcoder/" +
             s.id + "\nCommit    " + s.object + "\n\nPreserves the current checkout. No push."
@@ -91,6 +100,7 @@ fn actionText(ui screen, s state) String {
 
 fn actionKey(&ui screen, key u64) void {
     if scrollKey(&ui, key) return
+    if ui.menu == amendMenu { confirmAmendment(&ui, key) return }
     ui.mode = "home"
     ui.follow = false
     ui.offset = 0
@@ -133,8 +143,9 @@ fn invokeCli(cmd String, token String) String {
     commandResult(cmd, result.code)
 }
 
-task commandJob($cmd String, $token String, $done Sender<String>) void {
-    const note = invokeCli(cmd, token)
+task commandJob($cmd String, $token String, $change String, $done Sender<String>) void {
+    const note = if cmd == "amend" { submitAmendment(token, change) }
+    else { invokeCli(cmd, token) }
     const delivered = done.send($note)
     delivered else { return }
 }

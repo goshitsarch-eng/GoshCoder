@@ -15,9 +15,10 @@ const pageUp u64 = 1114120
 const pageDown u64 = 1114121
 const homeButton u64 = 1114122
 const endButton u64 = 1114123
-const commandCount u64 = 21
+const commandCount u64 = 22
 
 struct screen {
+    amendment amendmentDraft
     archive archiveBrowser
     prompts prompts
     pasteBuffer String
@@ -47,6 +48,7 @@ struct screen {
 fn newScreen(width u64, height u64, wizard bool) screen {
     const mode = if wizard { "wizard" } else { "home" }
     screen {
+        amendment = amendmentDraft {}
         archive = archiveBrowser {}
         pasteBuffer = "" prompts = freshPrompts() pasting = false follow = false eventNo = 0
         busy = false queued = "" token = ""
@@ -59,7 +61,7 @@ fn newScreen(width u64, height u64, wizard bool) screen {
 fn pageName(n u64) String {
     const names = ["overview", "plan", "diff", "verify", "review", "events",
         "config", "activity", "usage", "setup", "help", "start", "step", "authorize",
-        "run", "merge", "cancel", "pause", "resume", "export", "archive"]
+        "run", "merge", "cancel", "pause", "resume", "export", "archive", "amend"]
     text.Copy(names[usize.From(n)])
 }
 
@@ -72,7 +74,7 @@ fn menuHint(n u64) String {
         "Continue until a gate or completion", "Integrate a checked checkpoint",
         "Stop at the next controller boundary", "Pause at the next controller boundary",
         "Resume the authorized mission", "Create a local branch in the source project",
-        "Archive the finished mission"]
+        "Archive the finished mission", "Add instructions and require a new plan"]
     text.Copy(hints[usize.From(n)])
 }
 
@@ -135,6 +137,7 @@ fn menuKey(&ui screen, key u64) void {
     if key == 27 { ui.mode = "home" return }
     if key == 13 || key == 10 {
         if !matches(ui.menu, ui.input) return
+        if ui.menu == amendMenu { openAmendment(&ui) return }
         if ui.menu > 10 { chooseCommand(&ui) return }
         if ui.menu == 9 { openWizard(&ui) return }
         if ui.menu == 10 { ui.mode = "help" ui.offset = 0 return }
@@ -162,6 +165,7 @@ fn homeKey(&ui screen, key u64) void {
     ui.follow = false
     ui.eventNo = 0
     if key == 47 || key == 13 { ui.mode = "menu" ui.menu = 0 ui.input = "" return }
+    if key == 109 { openAmendment(&ui) return }
     if key == 97 { openArchives(&ui) return }
     if key == 63 { ui.mode = "help" ui.offset = 0 return }
     if key == sideKey || key == 98 { ui.side = !ui.side return }
@@ -327,6 +331,7 @@ fn handleKey(&ui screen, key u64) bool {
     }
     match ui.mode {
         "archives" | "record" | "restore": { archiveKey(&ui, key) }
+        "amend": { amendEditorKey(&ui, key) }
         "action": { actionKey(&ui, key) }
         "menu": { menuKey(&ui, key) }
         "wizard": { wizardInput(&ui, key) }

@@ -24,6 +24,16 @@ fn freshPrompts() prompts {
 
 fn objectiveEditor(ui screen) bool { ui.mode == "edit" && ui.stepNo == 3 && ui.field == 1 }
 
+fn promptLimit(ui screen) u64 {
+    if ui.mode == "amend" return amendmentMax
+    promptMax
+}
+
+fn limitNotice(ui screen) String {
+    if ui.mode == "amend" return "16 KiB limit. Ctrl+U to reset."
+    "Prompt limit 32 KiB. Ctrl+U to reset."
+}
+
 fn startPrompt(&ui screen) void {
     ui.input = if ui.prompts.held { text.Copy(ui.prompts.scratch) }
     else { text.Trim(ui.form.objective) }
@@ -66,9 +76,9 @@ fn priorRune(value String, cursor u64) u64 {
 }
 
 fn insertPrompt(&ui screen, value String, eraseLeft bool) void {
-    if text.ByteLen(ui.input) + text.ByteLen(value) > promptMax {
+    if text.ByteLen(ui.input) + text.ByteLen(value) > promptLimit(ui) {
         ui.lossy = true
-        ui.notice = "Prompt limit 32 KiB. Ctrl+U to reset."
+        ui.notice = limitNotice(ui)
         return
     }
     const n = ui.prompts.cursor
@@ -115,8 +125,13 @@ fn promptPanel(ui screen, c String, width u64) String {
     const currentLine = u64.From(len(before))
     const rows = ui.height - 7
     const top = if currentLine > rows { currentLine - rows } else { 0 }
-    var frame = brand(c) + paint(c, aqua) + "   MISSION OBJECTIVE"
-    frame += pos(c, 3) + bar(c, width, f"DRAFT   ${total} / ${promptMax} bytes")
+    const title = if ui.mode == "amend" { "   AMEND OBJECTIVE" } else { "   MISSION OBJECTIVE" }
+    var frame = brand(c) + paint(c, aqua) + title
+    if ui.mode == "amend" {
+        frame += pos(c, 2) + paint(c, faint) +
+            cell("  Add instructions. A new plan and authorization will be required.", width)
+    }
+    frame += pos(c, 3) + bar(c, width, f"DRAFT   ${total} / ${promptLimit(ui)} bytes")
     for i in 0..rows {
         const row = top + i
         if row >= u64.From(len(lines)) break
@@ -125,9 +140,12 @@ fn promptPanel(ui screen, c String, width u64) String {
             cell("  " + lines[usize.From(row)], width)
     }
     const hint = if ui.lossy { "Cannot apply. Ctrl+U to reset." }
+    else if ui.mode == "amend" { "Enter review   Ctrl+J newline   Esc keep draft" }
     else { "Enter apply   Ctrl+J newline   Esc keep draft" }
+    const keys = if ui.mode == "amend" { "  Ctrl+A/E start/end   Ctrl+U clear" }
+    else { "  Ctrl+P/N history   Ctrl+U clear" }
     frame + pos(c, ui.height - 2) + paint(c, panelBg) + paint(c, aqua) +
         cell("  " + hint, width) + pos(c, ui.height - 1) + paint(c, baseBg) + paint(c, faint) +
-        cell("  Ctrl+P/N history   Ctrl+U clear", width) +
+        cell(keys, width) +
         pos(c, ui.height) + cell("  " + ui.notice, width)
 }

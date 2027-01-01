@@ -4,6 +4,8 @@
 
 On Linux, start `goshcoder wizard` in a Git checkout or use `/setup` in the dashboard. The wizard copies the committed HEAD into a new private workspace. It leaves staged, unstaged and untracked files in the checkout. To start from a different branch or supply a larger scope, use the [project command](../CONFIGURATION.md).
 
+On macOS the wizard requires `/usr/bin/sandbox-exec`. Project verification is experimental and uses read-only snapshots. Importing a workspace leaves verification disabled. Read the [macOS limitations and consent instructions](../INSTALL.md) before enabling checks. Finish configuring the wizard first. Adding the consent file makes the advanced policy read-only in the wizard.
+
 Use Tab and Shift+Tab to change steps, or jump with a number. Press Enter to edit and Enter again to apply a field.
 
 1. **Engineering Lead**. Choose a local provider. Enter the model ID and port separated by a space, such as `qwen-coder-3 18152` for a local OpenAI Chat server advertising that alias.
@@ -34,6 +36,8 @@ Press `/` to search commands. Select one with the arrow keys and Enter. Read any
 | [ and ] | Browse earlier and later exchanges in Activity |
 | b, r, ? | Toggle sidebar, refresh, show help |
 | w or F3 | Open team setup |
+| m | Amend a project objective |
+| a | Browse archived missions |
 | q | Exit the dashboard |
 
 Set `NO_COLOR=1` to suppress colors. Use a terminal of at least 42 columns by 12 rows. Some combined characters and emoji can occupy different cells in different terminals. Use CLI panels for copyable text.
@@ -43,6 +47,16 @@ The objective editor accepts multiline UTF-8 prompts up to 32 KiB. Ctrl+J insert
 Use a second dashboard to monitor an active controller. After integration, `/export` creates a new local branch in the source repository without switching the checkout. Confirm the named branch and commit. Use `/archive` only after exporting wanted changes.
 
 ![Editing a two-line objective in a local policy](screenshots/editor.png)
+
+## Change the objective during a project
+
+Use **m** or `/amend` in the private workspace. You can add instructions after planning, after authorization, at a milestone, during revision, after verification or while waiting to retry review. If the controller is running, use `/pause` and wait for it to stop at a supported phase. The original objective and earlier amendments stay in the journal.
+
+1. Write the additional requirement. Ctrl+J adds a line. The editor accepts multiline Unicode paste and up to 16 KiB per change. Ctrl+U clears the editor. Esc keeps a draft for this mission until the dashboard exits.
+2. Press Enter to review the addition alongside the current goal and writable files. Esc returns to editing. Press Ctrl+Y separately to record the change. If another operator advanced the journal, reopen `/amend` and review the updated mission.
+3. Use `/step` to request a new plan, or `/resume` if paused. Inspect `/plan`, then use `/authorize` and `/run` when ready.
+
+Recording the amendment uses no model requests. Replanning counts against the existing budget. Completed assignments remain provisional. Prior authorization and verification expire. To change writable paths, checks, models or spending policy, use a new workspace.
 
 ## Follow a correction
 
