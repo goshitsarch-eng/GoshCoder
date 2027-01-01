@@ -1,0 +1,96 @@
+package gosh.coder
+import std.parse
+import std.process
+import std.text
+
+const extendMenu u64 = 23
+
+fn allowanceIssue(s state) String {
+    if terminalPhase(s.phase) return "Mission finished. No extension."
+    if !allowed(s.phase, "allowance") return "Cannot extend at " + s.phase + ". See /overview."
+    if s.policy != fingerprint() return "Restore the original policy first."
+    if expired(s) return "Mission deadline reached."
+    if exists("mission/stop") return "Cancellation pending."
+    if requestLimit(s) >= 1000 return "At the 1000 request ceiling."
+    ""
+}
+
+fn openAllowance(&ui screen) void {
+    ui.mode = "home"
+    if ui.busy { ui.notice = "Use /pause before extending." return }
+    if ui.form.source != "" { ui.notice = "Open a private workspace first." return }
+    const s = replay(false) else { ui.notice = "No active mission." return }
+    ui.notice = allowanceIssue(s)
+    if ui.notice != "" return
+    ui.token = text.Copy(s.chain)
+    ui.input = ""
+    ui.lossy = false
+    ui.offset = 0
+    ui.follow = false
+    ui.mode = "extra"
+}
+
+fn allowanceCount(value String, s state) u64 {
+    const n = parse.U64(value) else { return 0 }
+    if n > 1000 || requestLimit(s) + n > 1000 return 0
+    n
+}
+
+fn allowanceText(ui screen, s state) String {
+    if s.chain != ui.token return "Mission changed. Reopen /extend-requests."
+    const issue = allowanceIssue(s)
+    if issue != "" return issue
+    const cap = requestLimit(s)
+    const n = allowanceCount(ui.input, s)
+    const max u64 = 1000
+    const change = if n == 0 { f"Enter 1 to ${max - cap} additional requests." }
+    else { f"Request cap    ${cap} + ${n} = ${cap + n}" }
+    change + f"\nReserved       ${s.attempts}   /   ${cap}" +
+        "\nMission        " + safe(s.id, 12) + f"   /   event ${s.seq}" +
+        "\n\nAn increase allows more calls and may incur charges. Financial limits, " +
+        "role caps, deadlines and permissions stay fixed. This cannot be undone." +
+        "\n\nNo model call or automatic resume. Inspect /usage before continuing."
+}
+
+fn allowanceKey(&ui screen, key u64) void {
+    if key == 27 { ui.mode = "home" ui.input = "" ui.lossy = false return }
+    if key > 1114111 && scrollKey(&ui, key) return
+    if key == 21 { ui.input = "" ui.lossy = false return }
+    if ui.lossy return
+    if key == 8 || key == 127 { ui.input = erase(ui.input) return }
+    if key != 13 {
+        if key < 48 || key > 57 || text.ByteLen(ui.input) >= 4 { ui.lossy = true return }
+        ui.input += keyText(key)
+        return
+    }
+    const s = replay(false) else { ui.notice = "Journal unavailable." return }
+    if s.chain != ui.token { ui.notice = "Mission changed. Esc and reopen." return }
+    ui.notice = allowanceIssue(s)
+    if ui.notice != "" return
+    if allowanceCount(ui.input, s) == 0 { ui.notice = "Invalid count. Ctrl+U clears." return }
+    ui.mode = "action"
+    ui.offset = 0
+    ui.follow = false
+}
+
+fn allowancePrompt(ui screen) String {
+    if ui.lossy return "  Invalid count. Ctrl+U to reset."
+    if ui.notice != "" return "  " + ui.notice
+    "  Additional requests   " + ui.input + "_"
+}
+
+fn jobInput(ui screen, cmd String) String {
+    if cmd == "extend-requests" return text.Copy(ui.input)
+    if cmd == "amend" return text.Copy(ui.amendment.note)
+    ""
+}
+
+// The CLI revalidates policy, eligibility and the displayed journal head
+// under the controller lock. This never silently resumes an active mission.
+fn submitAllowance(token String, amount String) String {
+    const app = process.Executable() else { return "Cannot locate controller." }
+    const result = execute(app, ["extend-requests", text.Copy(amount), "--at",
+            text.Copy(token)], 15000)
+    if result.code == 0 return "/extend-requests    Done   Check /usage."
+    commandResult("extend-requests", result.code)
+}

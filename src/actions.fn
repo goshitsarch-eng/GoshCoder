@@ -46,6 +46,10 @@ fn chooseCommand(&ui screen) void {
         ui.notice = "Controller busy. Use /pause or /cancel."
         return
     }
+    if cmd == "setup" && resolveFirst() && !validResolutionPolicy() {
+        ui.notice = resolutionIssue()
+        return
+    }
     if cmd == "setup" && projectMode() && hostPlatform() == 1 && appleProjectPolicy() == "" {
         ui.notice = "macOS checks need explicit consent. See INSTALL.md."
         return
@@ -79,6 +83,7 @@ fn actionText(ui screen, s state) String {
     const heading = "Confirm /" + pageName(ui.menu) + "\n" + menuHint(ui.menu) + "\n\n"
     if ui.token != commandToken(cmd) return "Workspace changed. Press Esc and review again."
     if cmd == "amend" return amendmentReview(ui, s)
+    if cmd == "extend-requests" return "INCREASE REQUEST CAP\n" + allowanceText(ui, s)
     if cmd == "export" {
         return heading + "Source    " + read("policy/repository") + "\nBranch    goshcoder/" +
             s.id + "\nCommit    " + s.object + "\n\nPreserves the current checkout. No push."
@@ -145,6 +150,7 @@ fn invokeCli(cmd String, token String) String {
 
 task commandJob($cmd String, $token String, $change String, $done Sender<String>) void {
     const note = if cmd == "amend" { submitAmendment(token, change) }
+    else if cmd == "extend-requests" { submitAllowance(token, change) }
     else { invokeCli(cmd, token) }
     const delivered = done.send($note)
     delivered else { return }

@@ -7,6 +7,8 @@ import std.text
 // Only workspaces without a mission can be edited. Advanced policies remain
 // inspectable. Creating a draft never authorizes a controller operation.
 struct draft {
+    resolveFirst bool = false
+    profile String = ""
     grouped bool = false
     strictOutput bool = false
     project bool
@@ -36,6 +38,10 @@ fn simpleDirectory() bool {
         match name {
             "coder" | "lead" | "advisor" | "arbitrator" | "verify": {}
             "file" | "objective" | "requests": {}
+            "resolve-first": {
+                if !validResolutionPolicy() return false
+            }
+            "profile": { if !validProfile() return false }
             "files" | "repository" | "ref" | "context" | "deadline" | "structured" |
                 "single-task": {
                 if !projectMode() return false
@@ -75,6 +81,8 @@ fn newDraft() draft {
     const base = if bare { current() } else { "" }
     const amount = if version == "new" { "6" } else { text.Trim(read("policy/requests")) }
     draft {
+        resolveFirst = bare && exists("policy/resolve-first")
+        profile = if bare { text.Trim(read(profilePath)) } else { "" }
         grouped = bare && exists("policy/single-task")
         strictOutput = bare && exists("policy/structured")
         project = bare && projectMode() source = "" workspace = "" paths = read("policy/files")
@@ -107,7 +115,7 @@ fn adapterAt(n u64) String {
 
 fn routeValid(value String) bool {
     const fields = split.Fields(value)
-    if len(fields) != 3 || !transportKnown(fields[0]) return false
+    if len(fields) != 3 || !transportKnown(fields[0]) || directAdapter(fields[0]) return false
     if !validName(text.Replace(fields[1], ":", "_")) return false
     if extended(fields[0]) && text.Contains(fields[1], "/") return false
     const port = parse.U64(fields[2]) else { return false }
@@ -122,7 +130,9 @@ fn shownRole(value String) String {
     const parts = split.Fields(spec)
     if len(parts) == 2 && installedAdapter(parts[0]) && validSegment(parts[1]) return spec
     if len(parts) == 3 && approvedOrigin(parts[0], parts[2]) &&
-        validName(parts[1]) return parts[0] + " " + parts[1] + " " + parts[2]
+        validName(text.Replace(parts[1], ":", "_")) {
+        return parts[0] + " " + parts[1] + " " + parts[2]
+    }
     if text.StartsWith(spec, "@") return "Check model policy"
     "Sandbox command"
 }

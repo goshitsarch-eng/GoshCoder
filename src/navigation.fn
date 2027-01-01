@@ -15,9 +15,11 @@ const pageUp u64 = 1114120
 const pageDown u64 = 1114121
 const homeButton u64 = 1114122
 const endButton u64 = 1114123
-const commandCount u64 = 22
+const commandCount u64 = 24
 
 struct screen {
+    decision decisionCursor = decisionCursor {}
+    teamOrigin u64 = 9
     amendment amendmentDraft
     archive archiveBrowser
     prompts prompts
@@ -63,7 +65,8 @@ fn newScreen(width u64, height u64, wizard bool) screen {
 fn pageName(n u64) String {
     const names = ["overview", "plan", "diff", "verify", "review", "events",
         "config", "activity", "usage", "setup", "help", "start", "step", "authorize",
-        "run", "merge", "cancel", "pause", "resume", "export", "archive", "amend"]
+        "run", "merge", "cancel", "pause", "resume", "export", "archive", "amend",
+        "decisions", "extend-requests"]
     text.Copy(names[usize.From(n)])
 }
 
@@ -76,13 +79,14 @@ fn menuHint(n u64) String {
         "Continue until a gate or completion", "Integrate a checked checkpoint",
         "Stop at the next controller boundary", "Pause at the next controller boundary",
         "Resume the authorized mission", "Create a local branch in the source project",
-        "Archive the finished mission", "Add instructions and require a new plan"]
+        "Archive the finished mission", "Add instructions and require a new plan",
+        "Inspect reviews, arbitration and evidence", "Increase the mission request cap"]
     text.Copy(hints[usize.From(n)])
 }
 
 fn stepName(n u64) String {
-    const names = ["Engineering Lead", "Coder", "Advisor (optional)", "Mission",
-        "Budget", "Git permissions", "Verification", "Arbitrator (optional)", "Review and save"]
+    const names = ["Engineering Lead", "Coder", "Advanced / Reviewer", "Mission",
+        "Budget", "Git permissions", "Verification", "Advanced / Arbitrator", "Review and save"]
     text.Copy(names[usize.From(n)])
 }
 
@@ -130,6 +134,7 @@ fn openWizard(&ui screen) void {
     if ui.form.previous == "" || exists("mission") { ui.form = newDraft() }
     ui.mode = "wizard"
     ui.stepNo = 0
+    ui.teamOrigin = 9
     ui.offset = 0
     ui.field = 0
     ui.input = ""
@@ -139,6 +144,8 @@ fn menuKey(&ui screen, key u64) void {
     if key == 27 { ui.mode = "home" return }
     if key == 13 || key == 10 {
         if !matches(ui.menu, ui.input) return
+        if ui.menu == extendMenu { openAllowance(&ui) return }
+        if ui.menu == decisionsMenu { openDecisions(&ui) return }
         if ui.menu == amendMenu { openAmendment(&ui) return }
         if ui.menu > 10 { chooseCommand(&ui) return }
         if ui.menu == 9 { openWizard(&ui) return }
@@ -160,13 +167,19 @@ fn menuKey(&ui screen, key u64) void {
 
 fn homeKey(&ui screen, key u64) void {
     if scrollKey(&ui, key) return
+    if ui.page == decisionsMenu && decisionNavigation(&ui, key) return
     if ui.page == 7 && (key == 91 || key == 93) {
         if ui.form.source == "" { browseHistory(&ui, key == 91) }
         return
     }
     ui.follow = false
     ui.eventNo = 0
+    openPanel(&ui, key)
+}
+
+fn openPanel(&ui screen, key u64) void {
     if key == 47 || key == 13 { ui.mode = "menu" ui.menu = 0 ui.input = "" return }
+    if key == 100 { openDecisions(&ui) return }
     if key == 109 { openAmendment(&ui) return }
     if key == 97 { openArchives(&ui) return }
     if key == 63 { ui.mode = "help" ui.offset = 0 return }
@@ -305,9 +318,13 @@ fn enterStep(&ui screen) void {
 }
 
 fn wizardKey(&ui screen, key u64) void {
+    if teamShortcut(&ui, key) return
     if key == 27 { ui.mode = "home" return }
     if projectToggle(&ui, key) return
-    if key == 21 && ui.form.previous != "" && (ui.stepNo == 2 || ui.stepNo == 7) {
+    if key == 21 && (ui.stepNo == 2 || ui.stepNo == 7) {
+        if ui.form.previous == "" { ui.notice = "Read only" return }
+        ui.offset = 0
+        ui.follow = false
         if ui.stepNo == 2 { ui.form.advisor = "" } else { ui.form.arbitrator = "" }
         ui.notice = "Using the Engineering Lead"
         return
@@ -321,8 +338,8 @@ fn wizardKey(&ui screen, key u64) void {
     ui.field = 0
     ui.offset = 0
     if key >= 49 && key <= 57 { ui.stepNo = key - 49 }
-    if key == 9 || key == rightKey || key == downKey { ui.stepNo = (ui.stepNo + 1) % 9 }
-    if key == backTab || key == leftKey || key == upKey { ui.stepNo = previous(ui.stepNo, 9) }
+    if key == 9 || key == rightKey || key == downKey { ui.stepNo = wizardStep(ui.stepNo, true) }
+    if key == backTab || key == leftKey || key == upKey { ui.stepNo = wizardStep(ui.stepNo, false) }
 }
 
 fn handleKey(&ui screen, key u64) bool {
@@ -333,6 +350,7 @@ fn handleKey(&ui screen, key u64) bool {
     }
     match ui.mode {
         "archives" | "record" | "restore": { archiveKey(&ui, key) }
+        "extra": { allowanceKey(&ui, key) }
         "amend": { amendEditorKey(&ui, key) }
         "action": { actionKey(&ui, key) }
         "menu": { menuKey(&ui, key) }
@@ -370,6 +388,7 @@ fn setRoute(&ui screen, value String) bool {
 }
 
 fn wizardInput(&ui screen, key u64) void {
+    if ui.teamOrigin != 9 { wizardKey(&ui, key) return }
     if (ui.stepNo != 3 || ui.field == 1) && key == 106 { ui.offset += 1 return }
     if (ui.stepNo != 3 || ui.offset > 0) && key == 107 {
         if ui.offset > 0 { ui.offset -= 1 }

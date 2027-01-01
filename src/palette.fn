@@ -126,7 +126,7 @@ fn menuRow(c String, n u64, width u64, selected bool) String {
         "Initialize workspace", "Advance one operation", "Approve local work",
         "Run until next gate", "Integrate checkpoint", "Request a stop",
         "Pause after operation", "Resume mission", "Export to new branch", "Archive mission",
-        "Amend objective"]
+        "Amend objective", "Review and arbitration", "Increase request cap"]
     const hint = if width < 55 { text.Copy(brief[usize.From(n)]) } else { menuHint(n) }
     paint(c, bg) + paint(c, fg) + cell(marker + pageName(n), 18) +
         paint(c, light) + cell(hint, width - 18)
@@ -165,6 +165,9 @@ fn helpText() String {
         "[ ] Browse exchanges on Activity\n" +
         "/pause   /resume   /cancel\n" +
         "m Amend goal    a Archived missions\n" +
+        "d Decisions     [ ] earlier/later\n" +
+        "e Evidence      l Latest decision\n" +
+        "/extend-requests    Increase cap\n" +
         "/export  /archive\n\n" +
         "Use /start, /step, /authorize and /run.\n" +
         "The dashboard follows the mission journal.\n\nEsc to return."
@@ -172,6 +175,7 @@ fn helpText() String {
 
 fn panelText(ui screen, s state) String {
     if ui.mode == "help" return helpText()
+    if ui.mode == "extra" return allowanceText(ui, s)
     if ui.mode == "action" return actionText(ui, s)
     if ui.mode == "menu" return ""
     if ui.form.source != "" {
@@ -200,6 +204,11 @@ fn panelText(ui screen, s state) String {
             "Open this dashboard in the resulting private workspace.\n" +
             "Journal unavailable. No active mission."
     }
+    missionBody(ui, s)
+}
+
+fn missionBody(ui screen, s state) String {
+    if ui.page == decisionsMenu return decisionPanel(ui.decision, "mission", s)
     if ui.page == 0 return overviewText(s)
     if ui.page == 1 return planPanel(s)
     if ui.page == 5 return eventRows(s, 1)
@@ -212,15 +221,18 @@ fn lowerBar(ui screen, c String, width u64, top u64, total u64) String {
     var hint = "  Tab next    j/k scroll    w team    b sidebar    ? help    " + posn
     if width < 86 { hint = "  j/k scroll  w team  ? help  " + posn }
     if width < 50 { hint = "  j/k scroll  w team  ? help" }
+    if ui.page == decisionsMenu { hint = "  [ ] browse   e input   l latest" }
     if ui.page == 7 { hint = "  [ ] history   End follow" }
     if ui.mode == "help" { hint = "  j/k scroll    Esc return" }
     if ui.mode == "menu" { hint = "  Up/down select   Enter open" }
     if ui.mode == "action" { hint = "  j/k scroll" }
+    if ui.mode == "extra" { hint = "  Enter review  Ctrl+U clear  Esc cancel" }
     const quit = if ui.mode == "menu" { "Esc   " }
-    else if ui.mode == "action" { "" } else { "q quit" }
+    else if ui.mode == "action" || ui.mode == "extra" { "" } else { "q quit" }
     const prompt = promptText(ui)
     pos(c, ui.height - 1) + paint(c, panelBg) + paint(c, aqua) + cell(prompt, width) +
-        pos(c, ui.height) + paint(c, baseBg) + paint(c, faint) + cell(hint, width - 9) +
+        pos(c, ui.height) + paint(c, baseBg) + paint(c, faint) +
+        cell(hint, if quit == "" { width } else { width - 9 }) +
         paint(c, aqua) + quit
 }
 
@@ -237,13 +249,14 @@ fn mainPanel(&ui screen, c String, s state, width u64) String {
     const phase = if s.id == "" { "idle" }
     else if paused(s) { "paused" } else { text.Copy(s.phase) }
     const status = if ui.form.source != "" { "  New project  /  HEAD" } else {
-        f"  ${phase}   |   ${s.attempts}/${requestLimit(s)} requests   |   main"
+        f"  ${phase}   |   ${s.attempts}/${requestLimit(s)} requests   |   main" + liveRole(s)
     }
     var frame = brand(c) + paint(c, faint) + cell("   /   ENGINEERING", width - 24) +
         paint(c, aqua) + "  LOCAL ONLY"
     frame += pos(c, 2) + paint(c, aqua) + cell(status, width)
     const heading = if ui.mode == "menu" { "COMMANDS" }
     else if ui.mode == "help" { "SHORTCUTS" }
+    else if ui.mode == "extra" { "EXTEND REQUESTS" }
     else if ui.mode == "action" { "CONFIRM" } else { text.Upper(title) }
     frame += pos(c, 3) + bar(c, left, heading)
     const prose = ui.mode == "help" || ui.mode == "action" || ui.page == 0 ||
@@ -282,7 +295,7 @@ fn redraw(&ui screen, esc String) void {
     }
     const width = ui.width - 1
     const panel = match ui.mode {
-        "home" | "menu" | "help" | "action": {
+        "home" | "menu" | "help" | "action" | "extra": {
             if ui.form.source != "" {
                 discard io.WriteStdoutText(start + mainPanel(&ui, c, initial(), width) +
                     paint(c, "0"))
@@ -301,13 +314,18 @@ fn redraw(&ui screen, esc String) void {
 
 
 fn promptText(ui screen) String {
+    if ui.mode == "extra" return allowancePrompt(ui)
     if ui.mode == "help" return "  Keyboard shortcuts"
     if ui.mode == "menu" return "  /" + ui.input + "_"
     if ui.mode == "action" && ui.menu == amendMenu return "  Ctrl+Y confirm    Esc edit"
     if ui.mode == "action" return "  Ctrl+Y confirm    Esc cancel"
     if ui.notice != "" return "  " + ui.notice
+    if ui.page == decisionsMenu return "  e Evidence / reply   Esc overview"
     if ui.busy return "  Running    /pause    /cancel"
     if ui.follow return "  Following latest    Scroll up to hold"
+    if ui.width >= 102 {
+        return "  / Commands    1-9 Views    w Team    d Decisions    m Amend    a Archives"
+    }
     if ui.width >= 90 {
         return "  /  Search commands     1-9  Views     F3  Team setup     m  Amend     a  Archives"
     }

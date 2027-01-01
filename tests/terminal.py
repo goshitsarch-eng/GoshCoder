@@ -472,6 +472,165 @@ class Terminal(unittest.TestCase):
         self.assertEqual(sp.check_output(['git','show','main:solution.txt'],cwd=self.root), b'42')
         self.quit()
 
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_pre_edit_dispute_incompatible_policy(self):
+        self.import_project()
+        (self.policy/'resolve-first').touch()
+        (self.policy/'library').touch()
+        self.start()
+        self.see(b'q quit')
+        self.see(b'resolve-first conflicts with library', b'/start\r')
+        (self.policy/'library').unlink()
+        (self.policy/'transfer').write_text('carry previous')
+        self.see(b'resolve-first conflicts with auto-carry.', b'/start\r')
+        self.quit()
+        self.assertFalse((self.root/'mission').exists())
+
+    def test_request_extension_confirm_cancel_and_stale(self):
+        self.cli('setup')
+        self.cli('step')
+        before = {f.name:f.read_bytes() for f in self.policy.iterdir()}
+        self.start()
+        self.see(b'q quit')
+        self.see(b'Cannot extend at planned', b'/extend-requests\r')
+        self.command('authorize')
+        self.see(b'Additional requests', b'/extend-requests\r')
+        self.see(b'Invalid count', b'999\r')
+        self.see(b'Invalid count', b'\x153ab\r')
+        frame = self.see(b'Esc cancel', b'\x153\r')
+        self.assertIn(b'6 + 3 = 9', frame)
+        self.assertIn(b'may incur charges', frame)
+        self.see(b'q quit', b'\x1b')
+        self.assertEqual(json.loads(self.cli('report'))['extraRequests'], 0)
+        self.see(b'Ctrl+Y confirm', b'/extend-requests\r3\r')
+        sp.check_output([APP,'extend-requests','1'], cwd=self.root)
+        self.see(b'Workspace changed', b'\x19')
+        self.assertEqual(json.loads(self.cli('report'))['extraRequests'], 1)
+        self.see(b'Ctrl+Y confirm', b'/extend-requests\r2\r')
+        self.see(b'/extend-requests    Done', b'\x19')
+        report = json.loads(self.cli('report'))
+        self.assertEqual(report['extraRequests'], 3)
+        self.assertEqual(report['requests'], 1)
+        self.assertEqual(report['phase'], 'authorized')
+        self.assertEqual(before, {f.name:f.read_bytes() for f in self.policy.iterdir()})
+        self.quit()
+
+    def test_advanced_team_default_shortcuts_and_guard(self):
+        self.policy.rename(self.root/'fixture-policy')
+        self.resize(12,42)
+        self.start('wizard')
+        self.see(b'a Advanced team')
+        self.see(b'Step 4/9', b'\t\t')
+        self.see(b'Step 2/9', b'\x1b[Z')
+        self.see(b'Step 9/9', b'7\t')
+        self.see(b'Step 7/9', b'\x1b[Z')
+        for k, model in [(b'1', b'lead'), (b'2', b'dev')]:
+            self.see(b'Draft updated', k+b'\r\r'+model+b' 11434\r')
+        self.see(b'2 models', b'a')
+        self.see(b'3 models', b'\r\rreview 11434\r')
+        self.see(b'Check role assignments', b'\t\r\rreview 12222\r')
+        self.see(b'4 models', b'\r\r\x15arb 11434\r')
+        self.see(b'3 models', b'\x15')
+        self.see(b'2 models', b'\t\x15')
+        self.see(b'Step 2/9', b'\x1b')
+        self.quit()
+        self.assertFalse(self.policy.exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_four_models_conflict_and_decision_inspection(self):
+        calls = []
+        judgment = dict(decision='modify', reasoning='Zero is the old output.',
+                        action='Use 42 for the verified result.', acceptance='Verify exact 42.',
+                        uncertainty='No additional input.')
+        replies = ['TASK Set result to 42 and add example',
+                   'OBJECT Zero fails. Use 42 instead.', json.dumps(judgment),
+                   json.dumps({'solution.txt':'42', 'new.txt':'Example: 42.'}), 'APPROVE']
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                calls.append(req['model'])
+                answer = replies[len(calls)-1] if len(calls) <= len(replies) else 'UNEXPECTED'
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({
+                    'model': req['model'], 'choices': [{'message': {'content': answer}}],
+                    'usage': {'total_tokens': 10}
+                }).encode())
+
+        server = http.server.HTTPServer(('127.0.0.1',0), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever,args=(.02,),daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        self.project_wizard()
+        self.see(b'Step 9/9', b'\x1b')
+        for k, model in [(b'1', b'lead'), (b'2', b'dev'), (b'a', b'critic'), (b'\t', b'judge')]:
+            self.see(b'MODEL PROVIDER', k+b'\r')
+            self.see(b'MODEL PORT', b'\x1b[B\r')
+            self.see(b'Draft updated', model+f' {server.server_port}\r'.encode())
+        self.see(b'Objection before first edit', b'\x12')
+        self.see(b'balanced', b'\x1b5\x10\x10')
+        frame = self.see(b'Ctrl+S', b'9\r')
+        self.assertIn(b'4 models', frame)
+        self.see(b'Policy saved.', b'\x13')
+        self.assertEqual(self.proc.wait(timeout=3), 0)
+        self.assertEqual(calls, [])
+        self.root = self.destination
+        self.assertEqual((self.policy/'resolve-first').read_bytes(), b'')
+        self.assertEqual((self.policy/'profile').read_text().strip(), 'balanced')
+        self.start('wizard')
+        self.see(b'PROJECT DRAFT')
+        self.see(b'Ctrl+S', b'9\r')
+        self.see(b'Policy saved.', b'\x13')
+        self.assertEqual(self.proc.wait(timeout=3), 0)
+        self.resize(64, 150)
+        self.start()
+        self.see(b'q quit')
+        self.command('start')
+        self.see(b'No review or arbitration requests', b'/decisions\r')
+        self.command('step')
+        self.command('authorize')
+        self.command('run')
+        self.assertEqual(calls, ['lead','dev','judge','dev','critic'])
+        report = json.loads(self.cli('report'))
+        self.assertEqual(report['phase'], 'merged')
+        self.assertEqual(len(report['decisions']), 2)
+        self.see(b'Reviewer   /   event', b'1d')
+        frame = self.see(b'Use 42 for the verified result.', b'[')
+        self.assertIn(b'Arbitrator   /   event', frame)
+        self.assertIn(b'opinion-recorded', frame)
+        self.assertIn(b'Reply matches the recorded opinion.', frame)
+        self.assertIn(b'REASONING', frame)
+        self.assertIn(b'Use 42 for the verified result.', frame)
+        judgment_event = report['decisions'][0]
+        opinion = self.root/'mission'/f'decision-{judgment_event}'
+        original = opinion.read_bytes()
+        opinion.write_bytes(b'altered objection' + original)
+        self.see(b'Decision evidence changed', b'r')
+        opinion.write_bytes(original)
+        self.see(b'OBJECT Zero fails.', b'e')
+        self.see(b'Actual Git diff', b']')
+        self.see(b'MODEL REPLY', b'l')
+        self.command('archive')
+        self.see(b'Reviewer   /   event', b'a\r7')
+        self.see(b'ACCEPTANCE', b'[')
+        archived = next((self.root/'archive').iterdir())
+        output = archived/f'output-{judgment_event}'
+        saved = output.read_bytes()
+        output.write_bytes(b'Unapproved reply')
+        self.see(b'Reply withheld', b'r')
+        output.write_bytes(saved)
+        (archived/f'decision-{judgment_event}').unlink()
+        self.see(b'Unverified reply.', b'r')
+        self.see(b'OBJECT Zero fails.', b'e')
+        self.see(b'q quit', b'\x1b\x1b')
+        self.quit()
+        self.assertFalse((self.root/'mission').exists())
+
     def test_refuse_self_review(self):
         self.start('wizard')
         self.see(b'Step 1/9')

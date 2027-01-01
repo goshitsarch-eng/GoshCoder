@@ -6,21 +6,37 @@ On Linux, start `goshcoder wizard` in a Git checkout or use `/setup` in the dash
 
 On macOS the wizard requires `/usr/bin/sandbox-exec`. Project verification is experimental and uses read-only snapshots. Importing a workspace leaves verification disabled. Read the [macOS limitations and consent instructions](../INSTALL.md) before enabling checks. Finish configuring the wizard first. Adding the consent file makes the advanced policy read-only in the wizard.
 
-Use Tab and Shift+Tab to change steps, or jump with a number. Press Enter to edit and Enter again to apply a field.
+Use Tab and Shift+Tab to change steps, or jump with a number. Press Enter to edit and Enter again to apply a field. **Two models are the recommended default.** Tab skips the two optional roles at steps 3 and 8. You can press **a** in the wizard to see both in Advanced team.
 
 1. **Engineering Lead**. Choose a local provider. Enter the model ID and port separated by a space, such as `qwen-coder-3 18152` for a local OpenAI Chat server advertising that alias.
 2. **Coder**. Choose a different model, such as `qwen-coder-1.5 18151`. Ctrl+G requests strict JSON from a compatible local OpenAI Chat server. Only use trusted, unmetered endpoints. The wizard pins model IDs and checks each response.
-3. **Advisor**. Skip this step to use the Lead for review. Ctrl+U on this step removes an override.
+3. **Advanced reviewer**. The Lead reviews in a fresh context by default. A separate Reviewer uses the `advisor` policy slot.
 4. **Mission**. Enter exact writable paths separated by spaces, such as `shapes.py README.md`. A leading minus permits deletion. Ctrl+T groups dependent changes into one assignment. Press Down to edit the objective.
-5. **Budget**. Set the request limit, including retries. The default is 24. The project deadline is four hours from setup.
+5. **Budget**. Set the request limit, including retries. The default is 24. The project deadline is four hours from setup. Before importing, Ctrl+P cycles through economy, balanced, quality, sustained and the original policy defaults. Inspect the revision limits and review frequency. Selecting a profile leaves the request cap unchanged.
 6. **Git permissions**. Enter a new absolute directory outside the checkout. Its parent must exist.
 7. **Verification**. Enter a Bash check such as `python3 check.py && grep -qi area README.md`. It runs from the root of each isolated snapshot. Use nonzero exits for failures. Keep secrets out of commands and diagnostics.
-8. **Arbitrator**. Skip to use the Lead for technical decisions. Ctrl+U removes an override.
+8. **Advanced arbitrator**. The Lead resolves technical disagreements by default.
 9. **Review and save**. Inspect paths, models, verification and limits. Press Enter, then Ctrl+S separately. Saving makes no model requests and grants no authorization.
 
 Open the printed workspace and run `goshcoder tui`. Review the generated policy, including read-only context, before starting. An eligible root `AGENTS.md` is included automatically. Before setup, use the wizard to change local roles, objective or request cap. Source, path permissions and verification are fixed in the wizard after import. Active missions and advanced policies, including financial controls, are read-only there.
 
 ![Reviewing a two-model workspace before import](screenshots/project-draft.png)
+
+### Advanced team
+
+Press **a** in the wizard. Tab switches between Reviewer and Arbitrator. Enter opens the provider picker for that role. Ctrl+U assigns the selected role back to the Lead. Press Esc to return, then 9 to review the full draft.
+
+| Configuration | Reviews changes | Resolves disputes |
+| --- | --- | --- |
+| Two models | Lead in a fresh context | Lead |
+| Three models with a separate Reviewer | Reviewer | Lead |
+| Four models | Reviewer | Arbitrator |
+
+The Coder cannot review its own implementation. Changing provider or port while keeping the same model ID does not create a different model. A separately configured Arbitrator must differ from every other participant. All teams use the same controller checks.
+
+For a known technical conflict, press **Ctrl+R** in Advanced team before importing the checkout. This requires a Coder objection and a structured decision before the first edit. It consumes additional requests. Press Ctrl+R again to return to resolving disputes as needed. The setting is fixed after import and cannot be combined with the project library or automatic transfer of a previous change.
+
+![Choosing separate models for review and technical decisions](screenshots/advanced.png)
 
 ## Navigate the terminal
 
@@ -37,6 +53,7 @@ Press `/` to search commands. Select one with the arrow keys and Enter. Read any
 | b, r, ? | Toggle sidebar, refresh, show help |
 | w or F3 | Open team setup |
 | m | Amend a project objective |
+| d | Inspect review and arbitration decisions |
 | a | Browse archived missions |
 | q | Exit the dashboard |
 
@@ -58,6 +75,26 @@ Unsaved drafts disappear when you close the dashboard. GoshCoder reads saved his
 Use a second dashboard to monitor an active controller. After integration, `/export` creates a new local branch in the source repository without switching the checkout. Confirm the named branch and commit. Use `/archive` only after exporting wanted changes.
 
 ![Editing a two-line objective in a local policy](screenshots/editor.png)
+
+## Inspect decisions and evidence
+
+Press **d** or use `/decisions`. The panel shows the latest Reviewer or Arbitrator request, its event number, the controller outcome and the model reply. While a request is outstanding, the outcome stays pending. A model reply alone grants no approval.
+
+- Use `[` and `]` for earlier and later decisions.
+- Press **e** to switch between the input sent to that model and its reply. This holds the selected event while work continues.
+- Press **l** to follow the latest decision. Esc returns to Overview.
+
+For a recorded arbitration, the panel checks the saved opinion against the event digest and verifies the reply against the end of that opinion. It withholds mismatched replies. Records without the saved opinion show an unverified transcript. Raw prompts and reviewer responses are provided for inspection only.
+
+![Inspecting a scripted technical decision and its recorded outcome](screenshots/decision.png)
+
+## Increase the request cap
+
+Inspect `/usage` first. If the controller is running, request `/pause` and wait for a supported boundary. Choose `/extend-requests`, enter the number of **additional** requests, then press Enter. Review the old and new caps and the mission ID. Esc cancels. Only a separate Ctrl+Y confirms the increase. If the mission advances, reopen the command and check the new totals.
+
+An increase is permanent for the mission and can allow additional charges. The total cannot exceed 1,000 requests. Existing financial limits, other call caps and the deadline still apply. The command does not start any work. Resume explicitly when ready.
+
+![Reviewing a two-request increase before confirmation](screenshots/extension.png)
 
 ## Change the objective during a project
 
@@ -118,6 +155,7 @@ Press **/** in the archive list to search by ID, state, saved objective or amend
 | 4 | Review |
 | 5 | Latest model exchange. Use `[` and `]` for older and newer exchanges. |
 | 6 | Baseline report |
+| 7 | Decisions. Use `[` and `]` to browse, **e** to inspect evidence and **l** for latest. |
 
 Tab cycles through views. Use j and k or Page Up and Page Down to scroll. You can inspect an archive while another mission is active. For older records without a saved objective, GoshCoder shows the current objective only if the policy matches. Otherwise check the archived plan.
 

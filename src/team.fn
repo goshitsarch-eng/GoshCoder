@@ -23,7 +23,8 @@ fn roleLines(ui screen) String {
     } else if text.StartsWith(value, "@") && text.Contains(value, "https://") {
         "HTTPS provider"
     } else { "Local policy" }
-    fieldLabel("Model", spec) + "\n" + fieldLabel("Execution", program) +
+    const usage = if optional && value == "" { "Shared with Lead" } else { text.Copy(program) }
+    fieldLabel("Model", spec) + "\n" + fieldLabel("Execution", usage) +
         "\n" + fieldLabel("Policy", "policy/" + role) + "\n\nRESPONSIBILITY\n" +
         roleHelp(ui.stepNo) + reset + "\n\n" +
         "Enter selects a local provider, model and port.\nOnly use trusted unmetered endpoints."
@@ -37,9 +38,10 @@ fn summaryLines(d draft) String {
     const footer = if d.source != "" {
         "Save imports committed HEAD and pins model IDs. No requests or authorization."
     } else { "Save changes to policy/ only.\nExisting settings get a private backup." }
-    fieldLabel("Engineering Lead", shownRole(d.lead)) + "\n" +
+    fieldLabel("Team", roleCount(d)) + "\n" +
+        fieldLabel("Engineering Lead", shownRole(d.lead)) + "\n" +
         fieldLabel("Coder", shownRole(d.coder)) + "\n" +
-        fieldLabel("Advisor", review) + "\n" +
+        fieldLabel("Reviewer", review) + "\n" +
         fieldLabel("Arbitrator", decision) + "\n\n" +
         scopeLines(d) + "\n" + fieldLabel("Objective", d.objective) + "\n" +
         fieldLabel("Request cap", d.requests) + "\n" +
@@ -69,7 +71,7 @@ fn wizardLines(ui screen, d draft) String {
                 "Authorize the plan separately." }
         4: fieldLabel("Request cap", d.requests) +
             "\n\nLIMITS\n3 to 1000 calls including retries.\nReservations survive interruptions." +
-            "\n\nUse policy/finance for financial caps.\nEditing advanced policies is disabled."
+            draftLimits(d) + "\n\nUse policy/finance for financial caps."
         5: if d.project {
             if d.source == "" { destinationLines(d) + "\n\nSource fixed at import." }
             else {
@@ -177,6 +179,7 @@ fn editBuffer(value String, width u64) String {
 
 fn wizardPanel(&ui screen, c String, width u64) String {
     if objectiveEditor(ui) return promptPanel(ui, c, width)
+    if ui.teamOrigin != 9 && ui.mode == "wizard" return advancedPanel(&ui, c, width)
     const left u64 = if width >= 83 && ui.height >= 17 { 30 } else { 0 }
     const scopeLabel = if ui.form.previous == "" { "READ ONLY" }
     else if ui.form.project { "PROJECT DRAFT" } else { "LOCAL DRAFT" }
@@ -194,7 +197,7 @@ fn wizardPanel(&ui screen, c String, width u64) String {
     else if ui.mode == "confirm" && ui.form.source != "" { "Import HEAD? No authorization." }
     else if ui.mode == "confirm" { "Save policy only? No authorization." }
     else if ui.stepNo == 8 { reviewDraft(ui.form) }
-    else { "Next   " + stepName(ui.stepNo + 1) }
+    else { "a Advanced team   Next  " + stepName(wizardStep(ui.stepNo, true)) }
     frame += pos(c, ui.height - 2) + paint(c, baseBg) + paint(c, amber) + cell("  " + hint, width)
     if ui.mode == "edit" {
         frame += pos(c, ui.height - 1) + paint(c, focusBg) + paint(c, light) +
@@ -206,9 +209,9 @@ fn wizardPanel(&ui screen, c String, width u64) String {
 
 fn roleHelp(n u64) String {
     match n {
-        0: "Choose an advanced model to plan, review and resolve disagreements."
+        0: "Choose an advanced model to plan. By default it also reviews and resolves disputes."
         1: "Choose a different model to implement changes and revise failed work."
-        2: "Override the Lead for review only. Skip to keep a two-model team."
+        2: "Override the Lead for review only. Defaults to the Lead."
         _: "Resolve disputes independently. Decisions still require fresh verification."
     }
 }

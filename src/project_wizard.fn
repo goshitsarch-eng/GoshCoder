@@ -53,7 +53,8 @@ fn scopeDraft(&ui screen, value String) bool {
 // The wizard never edits the source mapping, permissions, context, grouping,
 // output protocol or deadline of an imported workspace.
 fn copyProjectPolicy(dir String) bool {
-    for name in ["files", "repository", "ref", "context", "deadline", "single-task", "structured"] {
+    for name in ["files", "repository", "ref", "context", "deadline", "single-task", "structured",
+        "resolve-first", "profile"] {
         const src = "policy/" + name
         if !exists(src) continue
         const body = fs.ReadTextSync(src, 1048576) else { return false }
@@ -83,6 +84,8 @@ fn newProject(d draft) String {
 }
 
 fn stageOptions(dir String, d draft) bool {
+    if d.resolveFirst && !write(dir + "/resolve-first", "") return false
+    if d.profile != "" && !write(dir + "/profile", d.profile + "\n") return false
     if d.grouped && !write(dir + "/single-task", "") return false
     if d.strictOutput && !write(dir + "/structured", "") return false
     true
@@ -90,6 +93,11 @@ fn stageOptions(dir String, d draft) bool {
 
 fn projectToggle(&ui screen, key u64) bool {
     if ui.form.source == "" || ui.form.previous == "" return false
+    if ui.stepNo == 4 && key == 16 {
+        ui.form.profile = nextProfile(ui.form.profile)
+        ui.notice = "Request and spending limits unchanged"
+        return true
+    }
     if ui.stepNo == 3 && key == 20 {
         ui.form.grouped = !ui.form.grouped
         ui.notice = grouping(ui.form)
@@ -128,6 +136,8 @@ fn projectOptions(d draft) String {
     const seconds = if d.source == "" { read("policy/deadline") } else { "14400" }
     "\n" + fieldLabel("Assignments", grouping(d)) + "\n" +
         fieldLabel("Coder format", outputPolicy(d)) + "\n" +
+        fieldLabel("Disagreements", conflictRule(d)) + "\n" +
+        fieldLabel("Profile", draftProfile(d)) + "\n" +
         fieldLabel("Deadline (s)", seconds) + "\n" + fieldLabel("Read only", refs) +
         projectWarning()
 }
@@ -146,5 +156,6 @@ fn setupDetails() String {
     if !projectMode() return intro
     intro + "\n\nVerification\n" + gatePlan() + "\n\nLead   " + identity("lead") +
         "\nCoder  " + identity("coder") + "\nReview " + identity("advisor") +
+        "\nDisputes " + identity("arbitrator") + resolutionPlan() +
         "\n\nPlanning sends selected source and baseline output to the Lead."
 }

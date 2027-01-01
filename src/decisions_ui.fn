@@ -1,0 +1,170 @@
+package gosh.coder
+import std.fs
+import std.json
+import std.split
+import std.text
+
+const decisionsMenu u64 = 22
+
+struct decisionCursor {
+    id String = ""
+    number u64 = 0
+    evidence bool = false
+}
+
+fn openDecisions(&ui screen) void {
+    ui.mode = "home"
+    ui.follow = false
+    ui.offset = 0
+    ui.eventNo = 0
+    ui.decision = decisionCursor {}
+    ui.page = decisionsMenu
+}
+
+// Only controller events select an exchange. Free-form transcript content
+// cannot create a review, decision or authorization.
+fn decisionRole(dir String, n u64) String {
+    const row = split.Fields(read(f"${dir}/events/${n}"))
+    if len(row) < 7 return ""
+    match row[1] { "reviewing": "Reviewer" "arbitrating": "Arbitrator" _: "" }
+}
+
+fn findDecision(dir String, start u64, last u64, older bool) u64 {
+    var i = start
+    while true {
+        if older {
+            if i <= 1 return 0
+            i -= 1
+        } else {
+            if i >= last return 0
+            i += 1
+        }
+        if decisionRole(dir, i) != "" return i
+    }
+    0
+}
+
+fn selectedDecision(item decisionCursor, dir String, s state) u64 {
+    if item.number != 0 && item.id == s.id && item.number <= s.seq return item.number
+    findDecision(dir, s.seq + 1, s.seq, true)
+}
+
+fn decisionNavigation(&ui screen, key u64) bool {
+    if decisionKey(&ui, key) return true
+    if key == 27 || key == 100 || key == backTab || key == leftKey {
+        ui.page = if key == backTab || key == leftKey { 8 } else { 0 }
+        ui.offset = 0
+        ui.follow = false
+        return true
+    }
+    if key == 9 || key == rightKey { ui.page = 8 }
+    false
+}
+
+fn decisionKey(&ui screen, key u64) bool {
+    if key != 91 && key != 93 && key != 101 && key != 108 return false
+    if ui.form.source != "" return true
+    const saved = ui.mode == "record"
+    const dir = if saved { "archive/" + ui.archive.selected } else { "mission" }
+    const stateNow = if saved { archivedState(ui.archive.selected) } else { replay(false) }
+    const s = stateNow else { ui.notice = "Journal unavailable." return true }
+    if saved && s.chain != ui.archive.chain { ui.notice = "Journal changed." return true }
+    ui.offset = 0
+    ui.follow = false
+    if ui.decision.id != s.id || key == 108 { ui.decision = decisionCursor {} }
+    if key == 108 return true
+    const n = selectedDecision(ui.decision, dir, s)
+    if n == 0 return true
+    ui.decision.id = text.Copy(s.id)
+    ui.decision.number = n
+    if key == 101 {
+        ui.decision.evidence = !ui.decision.evidence
+        return true
+    }
+    const next = findDecision(dir, n, s.seq, key == 91)
+    if next == 0 {
+        ui.notice = if key == 91 { "First decision" } else { "Last decision" }
+    } else { ui.decision.number = next }
+    true
+}
+
+fn decisionTranscript(dir String, file String, n u64) String {
+    const path = f"${dir}/${file}-${n}"
+    const kind = fs.Kind(path) else { return "" }
+    match kind { File: read(path) _: "" }
+}
+
+fn formattedDecision(raw String) String {
+    if !validDecision(raw) return text.Copy(raw)
+    const item = json.Parse(raw) else { return text.Copy(raw) }
+    var fields = match item { Object(data): data _: { return text.Copy(raw) } }
+    var body = ""
+    for key in ["decision", "reasoning", "action", "acceptance", "uncertainty"] {
+        const field = fields.Take(key) else { return text.Copy(raw) }
+        const value = match field { Text(data): text.Trim(data) _: { return text.Copy(raw) } }
+        body += text.Upper(key) + "\n" + value + "\n\n"
+    }
+    body
+}
+
+fn decisionOutcome(dir String, n u64, s state) String {
+    if n == s.seq return "Awaiting controller outcome"
+    const next = split.Fields(read(f"${dir}/events/${n + 1}"))
+    if len(next) < 7 return "Outcome unavailable"
+    f"Controller   ${next[1]}   /   ${next[6]}   /   event ${n + 1}"
+}
+
+// Earlier journals contain only the raw exchange. With a recorded decision,
+// check both the complete feedback digest and the exact reply suffix.
+fn recordedOpinion(dir String, n u64, last u64, reply String) String {
+    if n == last return "Awaiting controller outcome.\n" + reply
+    const next = split.Fields(read(f"${dir}/events/${n + 1}"))
+    if len(next) < 7 return "Outcome unavailable."
+    if next[1] != "revision" || next[6] != "opinion-recorded" && next[6] != "research-requested" {
+        return "No decision recorded for this attempt.\n" + reply
+    }
+    if !exists(f"${dir}/decision-${n}") {
+        return "Unverified reply. No saved decision record.\n" + reply
+    }
+    const record = decisionTranscript(dir, "decision", n)
+    if record == "" || digest(record) != next[4] ||
+        !text.EndsWith(record, "\nSECOND OPINION\n" + reply) {
+        return "Decision evidence changed. Reply withheld."
+    }
+    "Reply matches the recorded opinion.\n\n" + formattedDecision(reply)
+}
+
+fn decisionPanel(item decisionCursor, dir String, s state) String {
+    const n = selectedDecision(item, dir, s)
+    if n == 0 return "No review or arbitration requests yet."
+    const role = decisionRole(dir, n)
+    if role == "" return "Decision unavailable. Press l for latest."
+    const mode = if item.id == s.id && item.number != 0 { "selected" } else { "latest" }
+    const title = f"${role}   /   event ${n}   /   ${mode}\n" + decisionOutcome(dir, n, s)
+    const input = item.evidence && item.id == s.id
+    const kind = if input { "input" } else { "output" }
+    const body = decisionTranscript(dir, kind, n)
+    const label = if input { "EVIDENCE SENT" } else { "MODEL REPLY" }
+    const header = title + "\n\n" + label + "   /   Transcript for inspection only\n"
+    if body == "" return header + "No saved " + kind + " available."
+    if input || role == "Reviewer" return header + body
+    header + recordedOpinion(dir, n, s.seq, body)
+}
+
+fn liveRole(s state) String {
+    if s.id == "" return ""
+    const activity = match s.phase {
+        "planning": "Lead planning"
+        "coding": if awaitingObjection(s) { "Coder assessing conflict" }
+        else { "Coder implementing" }
+        "assisting": "Coder and specialist implementing"
+        "testing" | "confirming": "Controller verifying"
+        "reviewing": if physicalRole("advisor") == "lead" { "Lead reviewing" }
+        else { "Reviewer checking evidence" }
+        "arbitrating": if physicalRole("arbitrator") == "lead" { "Lead resolving dispute" }
+        else { "Arbitrator resolving dispute" }
+        "saving" | "merging": "Controller integrating"
+        _: { return "" }
+    }
+    "   |   " + activity
+}

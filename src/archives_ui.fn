@@ -84,6 +84,7 @@ fn archiveEvidence(ui screen) String {
             "\nTarget    " + target + "\n\nMove this journal to mission/.\n" +
             "No model request, authorization or branch change."
     }
+    if ui.archive.tab == 6 return decisionPanel(ui.decision, "archive/" + id, s)
     if ui.archive.tab == 0 {
         const goal = archiveFile(id, "objective")
         const title = if goal != "" { text.Copy(goal) }
@@ -155,6 +156,7 @@ fn archiveListKey(&ui screen, key u64) void {
     const s = archivedState(id) else { ui.notice = "Invalid journal. Cannot inspect." return }
     ui.archive.selected = text.Copy(id)
     ui.archive.chain = text.Copy(s.chain)
+    ui.decision = decisionCursor {}
     ui.archive.tab = 0
     ui.offset = 0
     ui.mode = "record"
@@ -164,13 +166,14 @@ fn archiveListKey(&ui screen, key u64) void {
 fn archiveKey(&ui screen, key u64) void {
     if ui.mode == "archives" { archiveListKey(&ui, key) return }
     if ui.mode == "restore" || key == 82 { archiveRestore(&ui, key) return }
+    if ui.archive.tab == 6 && decisionKey(&ui, key) return
     if scrollKey(&ui, key) return
     ui.offset = 0
     ui.follow = false
     if key == 27 { ui.mode = "archives" ui.eventNo = 0 return }
-    if key == 9 || key == rightKey { ui.archive.tab = (ui.archive.tab + 1) % 6 }
-    if key == backTab || key == leftKey { ui.archive.tab = previous(ui.archive.tab, 6) }
-    if key >= 49 && key <= 54 { ui.archive.tab = key - 49 }
+    if key == 9 || key == rightKey { ui.archive.tab = (ui.archive.tab + 1) % 7 }
+    if key == backTab || key == leftKey { ui.archive.tab = previous(ui.archive.tab, 7) }
+    if key >= 49 && key <= 55 { ui.archive.tab = key - 49 }
     if key == 91 || key == 93 {
         const id = text.Copy(ui.archive.selected)
         const s = archivedState(id) else { return }
@@ -181,7 +184,8 @@ fn archiveKey(&ui screen, key u64) void {
 
 fn archivePanel(&ui screen, c String, width u64) String {
     const listing = ui.mode == "archives"
-    const labels = ["OBJECTIVE", "PLAN", "VERIFICATION", "REVIEW", "TRANSCRIPT", "BASELINE"]
+    const labels = ["OBJECTIVE", "PLAN", "VERIFICATION", "REVIEW", "TRANSCRIPT", "BASELINE",
+        "DECISIONS"]
     const title = if listing { "ARCHIVED MISSIONS" } else if ui.mode == "restore" {
         "CONFIRM RESTORE"
     } else { text.Copy(labels[usize.From(ui.archive.tab)]) }
@@ -221,9 +225,12 @@ fn archiveFooter(ui screen, c String, width u64) String {
     if ui.archive.filtering return queryFooter(ui, c, width)
     const hint = if ui.mode == "archives" { "  j/k select   Enter inspect   r refresh" }
     else if ui.mode == "restore" { "  Ctrl+Y confirm    Esc cancel" }
-    else if width < 75 { "  Tab views   [ ] chats   R restore" }
-    else { "  1 Goal   2 Plan   3 Tests   4 Review   5 Chats   6 Baseline   R Restore" }
-    const more = if ui.mode == "record" { "  Esc back   j/k scroll   [ ] exchanges" }
+    else if ui.archive.tab == 6 { "  [ ] browse    e Evidence / reply" }
+    else if width < 84 { "  Tab views   7 Decisions   R restore" }
+    else { "  1 Goal   2 Plan   3 Tests   4 Review   5 Chats   6 Logs   7 Decisions   R Restore" }
+    const more = if ui.mode == "record" && ui.archive.tab == 6 {
+        "  Esc back   l Latest   j/k scroll"
+    } else if ui.mode == "record" { "  Esc back   j/k scroll   [ ] exchanges" }
     else if ui.mode == "archives" { "  Esc back   / search ID, state or goal" }
     else { "  Esc back" }
     const notice = if ui.notice == "" { text.Copy(hint) } else { "  " + ui.notice }

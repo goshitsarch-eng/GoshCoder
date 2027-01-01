@@ -168,8 +168,8 @@ task display($keys Receiver<keyEvent>, size terminal.Size, $esc String, wizard b
             } else {
                 ui.busy = true
                 running = pauseToken(cmd, ui.token)
-                pool.Start(spawn commandJob($cmd, text.Copy(ui.token),
-                        text.Copy(ui.amendment.note), sender.clone()))
+                const change = jobInput(ui, cmd)
+                pool.Start(spawn commandJob($cmd, text.Copy(ui.token), $change, sender.clone()))
             }
         }
         const head = if ui.form.source != "" { "" } else {

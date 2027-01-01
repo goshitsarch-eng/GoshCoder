@@ -1,0 +1,161 @@
+package gosh.coder
+import std.split
+import std.text
+
+// The default path asks for the Lead and Coder. Slots 3 and 8 are still
+// reachable directly so existing keyboard workflows keep working.
+fn wizardStep(current u64, forward bool) u64 {
+    var n = if forward { (current + 1) % 9 } else { previous(current, 9) }
+    if n == 2 || n == 7 {
+        n = if forward { n + 1 } else { n - 1 }
+    }
+    n
+}
+
+fn reviewerSharesLead(d draft) bool {
+    d.advisor == "" || roleKey(d.advisor) == roleKey(d.lead)
+}
+
+fn roleCount(d draft) String {
+    if d.lead == "" || d.coder == "" return "Choose a Lead and a Coder"
+    if reviewRoles(d) != "" return "Check role assignments"
+    for role in [text.Copy(d.lead), text.Copy(d.coder), text.Copy(d.advisor),
+        text.Copy(d.arbitrator)] {
+        if role != "" && !routeValid(role) return "Operator configured routes"
+    }
+    if reviewerSharesLead(d) && d.arbitrator == "" return "2 models   /   recommended"
+    if reviewerSharesLead(d) return "3 models   /   separate Arbitrator"
+    if d.arbitrator == "" return "3 models   /   separate Reviewer"
+    "4 models   /   separate Reviewer and Arbitrator"
+}
+
+fn teamShortcut(&ui screen, key u64) bool {
+    if key == 97 && ui.teamOrigin == 9 {
+        ui.teamOrigin = ui.stepNo
+        if ui.stepNo != 7 { ui.stepNo = 2 }
+        ui.field = 0
+        ui.offset = 0
+        ui.follow = false
+        return true
+    }
+    if ui.teamOrigin == 9 return false
+    if key == 27 || key == 97 {
+        ui.stepNo = ui.teamOrigin
+        ui.teamOrigin = 9
+        ui.offset = 0
+        ui.follow = false
+        return true
+    }
+    if key == 9 || key == backTab || key == downKey || key == upKey ||
+        key == rightKey || key == leftKey {
+        ui.stepNo = if ui.stepNo == 2 { 7 } else { 2 }
+        ui.offset = 0
+        ui.follow = false
+        return true
+    }
+    if key == 18 && ui.form.source != "" && ui.form.previous != "" {
+        ui.form.resolveFirst = !ui.form.resolveFirst
+        ui.notice = conflictRule(ui.form)
+        return true
+    }
+    if key == 13 || key == 10 || key == 21 return false
+    discard scrollKey(&ui, key)
+    true
+}
+
+fn advancedText(d draft, step u64) String {
+    const reviewer = if d.advisor == "" { "Engineering Lead" } else { shownRole(d.advisor) }
+    const judge = if d.arbitrator == "" { "Engineering Lead" } else { shownRole(d.arbitrator) }
+    const verdict = if reviewerSharesLead(d) {
+        "The Lead reviews in a fresh context using the same model."
+    } else { "A separate route reviews the change and verification evidence." }
+    const opinion = if d.arbitrator == "" { "The Lead resolves technical disagreements." }
+    else { "The Arbitrator must differ from every other participant." }
+    const caution = if d.source != "" {
+        "\nCtrl+R toggles a required first objection for a known conflict. " +
+            "The Coder must object before editing. A structured decision costs a request."
+    } else { "" }
+    const subject = if step == 2 { "REVIEWER" } else { "ARBITRATOR" }
+    const issue = reviewRoles(d)
+    const advice = if issue == "" { "" } else { "\n\n" + issue }
+    fieldLabel("Reviewer", reviewer) + "\n" + fieldLabel("Arbitrator", judge) +
+        "\n" + fieldLabel("Disagreements", conflictRule(d)) +
+        "\n\n" + subject + "\n" + roleHelp(step) + advice + caution + "\n\nROLES\n" +
+        fieldLabel("Engineering Lead", shownRole(d.lead)) + "\n" +
+        fieldLabel("Coder", shownRole(d.coder)) + "\n\n" + verdict + "\n" + opinion +
+        "\nThe Coder cannot review its own work. Decisions never bypass verification." +
+        "\n\nEnter edits the selected role. Ctrl+U returns it to the Lead." +
+        "\nReview all changes in step 9 before saving."
+}
+
+fn advancedPanel(&ui screen, c String, width u64) String {
+    const body = advancedText(ui.form, ui.stepNo)
+    const lines = split.Lines(wrapLines(body, width - 4, true))
+    const rows = ui.height - 6
+    if ui.follow { ui.offset = u64.From(len(lines)) }
+    clampScroll(&ui, u64.From(len(lines)), rows)
+    var frame = brand(c) + paint(c, aqua) + "   ADVANCED TEAM" +
+        pos(c, 2) + paint(c, light) + cell("  " + roleCount(ui.form), width) +
+        pos(c, 3) + bar(c, width, "OPTIONAL ROLES")
+    for i in 0..rows {
+        const n = ui.offset + i
+        if n >= u64.From(len(lines)) break
+        const line = text.Copy(lines[usize.From(n)])
+        const active = ui.stepNo == 2 && text.StartsWith(line, "Reviewer ") ||
+            ui.stepNo == 7 && text.StartsWith(line, "Arbitrator ")
+        const bg = if active { focusBg } else { baseBg }
+        const fg = if active { aqua } else { shade(line) }
+        const marker = if active { " > " } else { "   " }
+        frame += pos(c, i + 4) + paint(c, bg) + paint(c, fg) + cell(marker + line, width)
+    }
+    const controls = if ui.form.previous == "" { "  Read only   j/k scroll   Esc back" }
+    else { "  Enter edit   Ctrl+U use Lead   Esc back" }
+    const hint = if ui.notice == "" { "  Tab switch roles   j/k scroll" } else {
+        "  " + ui.notice
+    }
+    frame + pos(c, ui.height - 1) + paint(c, panelBg) + paint(c, aqua) + cell(controls, width) +
+        pos(c, ui.height) + paint(c, baseBg) + paint(c, faint) + cell(hint, width)
+}
+
+fn conflictRule(d draft) String {
+    if d.resolveFirst return "Objection before first edit"
+    "Resolve as needed"
+}
+
+fn nextProfile(value String) String {
+    match value {
+        "": "economy"
+        "economy": "balanced"
+        "balanced": "quality"
+        "quality": "sustained"
+        _: ""
+    }
+}
+
+fn draftProfile(d draft) String {
+    if d.profile == "" return "Custom / policy defaults"
+    text.Copy(d.profile)
+}
+
+fn draftLimits(d draft) String {
+    if !d.project return ""
+    const tip = if d.source != "" { "Ctrl+P cycles profiles. The request cap stays fixed." }
+    else { "Use the profile command before setup to change this." }
+    const title = "\n\n" + fieldLabel("Profile", draftProfile(d)) + "\n" + tip
+    if d.profile == "" return title
+    const cadence = presetValue(d.profile, "review-every")
+    const reviews = if cadence == "0" { "Final only" }
+    else { "Every " + cadence + " and final" }
+    title + "\n" + fieldLabel("Revisions per task", presetValue(d.profile, "revisions")) +
+        "\n" + fieldLabel("Arbitrations", presetValue(d.profile, "arbitrations")) +
+        "\n" + fieldLabel("Reviews", reviews) + "\nExplicit settings take precedence."
+}
+
+fn resolutionIssue() String {
+    if exists("policy/library") return "resolve-first conflicts with library."
+    if text.StartsWith(read("policy/transfer"), "carry ") {
+        return "resolve-first conflicts with auto-carry."
+    }
+    if !projectMode() return "resolve-first needs a project mission."
+    "Check policy/resolve-first. Use an empty regular file."
+}
