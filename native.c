@@ -1,36 +1,74 @@
 #ifdef __linux__
 #define _GNU_SOURCE
-#include <errno.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <time.h>
 #endif
+#include <errno.h>
 #include <fcntl.h>
-// Keep the workspace lock until process exit, including error paths.
+#include <limits.h>
+#include <dirent.h>
+#include <stdlib.h>
 #include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#ifdef __APPLE__
-#include <errno.h>
 
-// std.process launches via posix_spawnp. Preserve any open file in the
-// controller, but do not let a child inherit the launcher's descriptors.
+// Keep closed standard streams from being reused as a lock, pipe or input
+// file by the runtime. Startup calls this in ascending order before workers.
+static int standard_stream(int fd, int flags) {
+    if (fcntl(fd, F_GETFD) >= 0) return 1;
+    if (errno != EBADF) return 0;
+    int opened = open("/dev/null", flags);
+    if (opened == fd) return 1;
+    if (opened >= 0) close(opened);
+    return 0;
+}
+
+// std.process uses posix_spawnp. Preserve launcher files in this process but
+// prevent child processes from inheriting them. Enumerate actual descriptors
+// rather than the soft limit, which a launcher can lower after opening a file.
 static int private_descriptors(void) {
-    const int limit = getdtablesize();
-    if (limit < 3) return 0;
-    for (int fd = 3; fd < limit; ++fd) {
-        const int flags = fcntl(fd, F_GETFD);
+#if defined(__linux__) && defined(CLOSE_RANGE_CLOEXEC)
+    if (close_range(3, UINT_MAX, CLOSE_RANGE_CLOEXEC) == 0) return 1;
+#endif
+#ifdef __linux__
+    DIR *files = opendir("/proc/self/fd");
+#else
+    DIR *files = opendir("/dev/fd");
+#endif
+    if (!files) return 0;
+    int ok = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *entry = readdir(files);
+        if (!entry) {
+            ok = errno == 0;
+            break;
+        }
+        if (entry->d_name[0] == '.') continue;
+        char *end;
+        long fd = strtol(entry->d_name, &end, 10);
+        if (errno || *end || fd < 0 || fd > INT_MAX) break;
+        if (fd < 3 || fd == dirfd(files)) continue;
+        int flags = fcntl((int)fd, F_GETFD);
         if (flags < 0) {
-            if (errno != EBADF) return 0;
-            continue;
+            if (errno == EBADF) continue;
+            break;
         }
         if (!(flags & FD_CLOEXEC) &&
-            fcntl(fd, F_SETFD, flags | FD_CLOEXEC) < 0) return 0;
+            fcntl((int)fd, F_SETFD, flags | FD_CLOEXEC) < 0) break;
     }
-    return 1;
+    return closedir(files) == 0 && ok;
 }
-#endif
 
+int gc_protect_descriptors(void) {
+    return standard_stream(STDIN_FILENO, O_RDONLY) &&
+           standard_stream(STDOUT_FILENO, O_WRONLY) &&
+           standard_stream(STDERR_FILENO, O_WRONLY) &&
+           private_descriptors();
+}
+
+// Keep the workspace lock until process exit, including error paths.
 int gc_lock(void) {
 #ifdef __APPLE__
     if (!private_descriptors()) return 0;
