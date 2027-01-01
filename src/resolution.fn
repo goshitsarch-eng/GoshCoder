@@ -111,18 +111,23 @@ fn resolvedAssignment(s state, refs String, files String, job String) String {
     // failed expression. Full-file decisions can cover several obligations
     // and must survive an unrelated error in one part of the implementation.
     const rejected = text.StartsWith(s.assignmentReason, "verification-exit-")
-    const decision = if spliceMode() && rejected {
+    const applied = s.milestoneAt > s.opinionAt
+    const decision = if spliceMode() && (rejected || applied) {
         const raw = read(f"mission/output-${s.opinionAt}")
         if !text.EndsWith(ruling, "\nSECOND OPINION\n" + raw) return ""
         const fields = json.Parse(raw) else { return "" }
         const criteria = stringField($fields, "acceptance")
         if criteria == "" return ""
-        "SECOND OPINION resolved the requirement: " + criteria +
+        const caution = if rejected {
             "\nThe proposed implementation failed. Derive a different solution from the checks."
+        } else { "" }
+        "SECOND OPINION resolved the requirement: " + criteria + caution
     } else { text.Copy(ruling) }
     // A ruling is advice. Give the implementer the evidence used to reach
     // it, including the rejected proposal on a second arbitration.
-    const repair = if s.assignmentReason == "opinion-recorded" {
+    const repair = if s.assignmentReason == "milestone" {
+        "\nPrevious assignment passed. Continue from the verified files."
+    } else if s.assignmentReason == "opinion-recorded" {
         if s.testedAt > s.baselineAt {
             "\nPrevious proposal\n" + read("mission/source") +
                 "\nPrevious verification\n" + reviewEvidence(s)
@@ -135,7 +140,10 @@ fn resolvedAssignment(s state, refs String, files String, job String) String {
     }
     if spliceMode() {
         const base = original(s.anchor, scope()) else { return "" }
-        return reviewBrief(s) + refs + "\n" + decision + repair +
+        const taskLine = if s.completedTasks > 0 || taskAt(s, 1) != "" {
+            "\nCurrent assignment\n" + job
+        } else { "" }
+        return reviewBrief(s) + refs + taskLine + "\n" + decision + repair +
             decisionCheck() +
             "Original " + scope() + "\n" + base + "\n" + spliceInstruction()
     }

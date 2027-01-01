@@ -27,6 +27,7 @@ struct state {
     opinionHash String = ""
     retryReason String = ""
     assignmentReason String = ""
+    milestoneAt u64 = 0
     extra u64 = 0
     terms String = ""
     lastAmendment u64 = 0
@@ -242,6 +243,8 @@ fn progress(&s state, fields [String], hash String) bool {
     if fields[1] == "milestone" {
         if s.tree == "" || fields[4] != s.tree return false
         s.anchor = text.Copy(s.tree)
+        s.milestoneAt = s.seq + 1
+        s.assignmentReason = "milestone"
         s.completedTasks += 1
         s.failures = 0
         s.corrections = 0

@@ -47,6 +47,7 @@ output and the ruling's acceptance criteria. For a literal splice, the
 controller omits the suggested expression from those retry instructions.
 Full-file assignments keep the full decision, which may cover several
 requirements. The journal retains the full ruling in both modes.
+After a task passes, the next assignment starts from its verified files.
 A later decision can give new advice. Each edit still needs verification
 and a fresh review.
 

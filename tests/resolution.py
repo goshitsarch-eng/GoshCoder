@@ -105,6 +105,35 @@ else echo TASK Fix; fi"""
         self.assertNotIn(suggestion['action'], retry)
         self.assertIn(suggestion['action'], (self.journal/'decision-7').read_text())
 
+    def test_repaired_splice_does_not_carry_failure_into_next_task(self):
+        wrong = projects.emit(dict(find='a-b', replace='a*b'))
+        right = projects.emit(dict(find='a-b', replace='a+b'))
+        note = projects.emit(dict(find='return a+b', replace='return a+b  # cents'))
+        coder = f"""if grep -q 'Start your answer with OBJECT' "$1"; then echo '{OBJECT}'
+elif grep -q 'Previous assignment passed' "$1"; then {note}
+elif grep -q 'Latest failure' "$1"; then {right}
+else {wrong}; fi"""
+        lead = f"""if grep -q 'Actual Git diff' "$1"; then echo APPROVE
+elif grep -q 'OBJECTION OR FAILURE' "$1"; then {projects.emit(ANSWER)}
+else echo 'TASK Repair addition'; echo 'TASK Document units'; fi"""
+        self.init(coder=coder, lead=lead, paths=['src/total.py'], check='python3 -B check.py')
+        (self.policy/'splice').touch()
+        (self.policy/'resolve-first').touch()
+        self.start()
+        for _ in range(6):
+            self.cli('step')
+        self.assertEqual(self.snapshot()['phase'], 'milestone')
+        self.cli('step')
+        prompt = (self.journal/'input-17').read_text()
+        self.assertNotIn('Latest failure', prompt)
+        self.assertNotIn('a*b', prompt)
+        self.assertIn('Current assignment\nTASK Document units', prompt)
+        self.assertIn('return a+b', prompt)
+        self.assertIn(ANSWER['acceptance'], prompt)
+        self.cli('run')
+        self.assertEqual(self.snapshot()['phase'], 'merged')
+        self.assertIn('a+b  # cents', self.git('show','main:src/total.py',cwd=self.work))
+
     def test_early_proposal_cannot_satisfy_objection(self):
         self.prepare(coder=projects.emit(self.files))
         self.start()
