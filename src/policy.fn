@@ -34,8 +34,14 @@ fn extraPolicy(seed String) String {
     if docs != "" { data = digest(data + "attachments" + digest(docs)) }
     const catalog = libraryPolicy() else { return "" }
     if catalog != "" { data = digest(data + "library" + digest(catalog)) }
+    if exists("policy/transfer") {
+        const prior = transferDigest()
+        if prior == "" return ""
+        data = digest(data + "transfer" + prior)
+    }
     if exists("policy/stream") { data = digest(data + "stream") }
     if projectMode() {
+        if hostPlatform() == 1 { data = digest(data + appleProjectPolicy()) }
         if exists("policy/single-task") { data = digest(data + "single-task") }
         data = digest(data + digest(fileList()) + digest(read("policy/repository")) +
             digest(read("policy/ref")) + digest(read("policy/deadline")))
@@ -68,6 +74,7 @@ fn providerPolicy(before String) String {
         data = digest(data + "standby" + standby)
     }
     if exists("policy/structured") { data = digest(data + "structured") }
+    if exists("policy/claude") { data = digest(data + "claude" + digest(read("policy/claude"))) }
     if exists("policy/codex") { data = digest(data + digest(read("policy/codex"))) }
     if exists("policy/finance") {
         const terms = financialPolicy()
@@ -165,11 +172,12 @@ fn setup() bool {
     if exists("mission") || git(["rev-parse", "--is-bare-repository"]) != "true" return false
     if !offlineTarget() || limit() < 3 return false
     if !distinctRoles() return false
+    if projectMode() && !probeProjectHost() return false
     const name = scope()
     if !validName(name) return false
     const base = current()
     const policy = fingerprint()
-    if base == "" || policy == "" || !validLibrary(base) return false
+    if base == "" || policy == "" || !transferBase(base) || !validLibrary(base) return false
     const references = contextFor(base) else { return false }
     discard references
     const source = originals(base) else { return false }

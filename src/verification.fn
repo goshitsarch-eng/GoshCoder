@@ -77,7 +77,7 @@ fn reviewBrief(s state) String {
         if !text.StartsWith(line, "TASK ") { break }
         prompt += line + "\n"
     }
-    prompt + "SCOPE\n" + fileList() + "\nREQUIRED CHECK\n" + gatePlan()
+    prompt + transferBrief(s) + "\nSCOPE\n" + fileList() + "\nREQUIRED CHECK\n" + gatePlan()
 }
 
 fn review(s state) bool {

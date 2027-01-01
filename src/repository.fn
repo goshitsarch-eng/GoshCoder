@@ -44,7 +44,7 @@ fn originalGuide() bool {
 
 // Import only committed data. Never borrow the source index, Git config or hooks.
 fn createMission(args [String]) i32 {
-    if len(args) < 8 || len(args) > 135 || hostPlatform() != 2 return 2
+    if len(args) < 8 || len(args) > 135 || !projectHost() return 2
     const root = git(["rev-parse", "--show-toplevel"])
     if root == "" || exists(args[1]) || !text.StartsWith(args[1], "/") return 2
     const objective = objectiveArg(args[3])
@@ -59,14 +59,18 @@ fn createMission(args [String]) i32 {
     if detachInput() != 1 || lockWorkspace() != 1 return 3
     fs.CreateDirectory(args[1]) else { return 1 }
     process.ChangeWorkingDirectory(args[1]) else { return 1 }
-    if !checkedGit(["init", "--bare", "-q", "--initial-branch=main", "."]) return 1
-    if !checkedGit(["fetch", "-q", "--no-tags", "--no-write-fetch-head",
-            "--no-auto-maintenance", text.Copy(root), base + ":" + target]) return 1
-    if current() != base || !missionPolicy(args, objective, root, paths) return 1
+    if !importBase(root, base) || !missionPolicy(args, objective, root, paths) return 1
     print("Private workspace " + safe(args[1], 4096))
     print("Committed base " + base + ". Uncommitted files are excluded.")
     print("From the workspace inspect policy, then run setup and step to plan.")
     0
+}
+
+fn importBase(root String, base String) bool {
+    if !checkedGit(["init", "--bare", "-q", "--initial-branch=main", "."]) return false
+    if !checkedGit(["fetch", "-q", "--no-tags", "--no-write-fetch-head",
+            "--no-auto-maintenance", text.Copy(root), base + ":" + target]) return false
+    current() == base
 }
 
 // Explicit export only creates a new branch. A dirty checkout is never reset.
@@ -78,7 +82,10 @@ fn exportBranch() i32 {
     const repo = read("policy/repository")
     const ref = read("policy/ref")
     const root = process.WorkingDirectory() else { return 1 }
-    if sourceRef(repo, ref) != s.base { print("Source moved. Export refused.") return 6 }
+    if sourceRef(repo, ref) != s.base {
+        print("Source moved. Export refused. Use reconcile /absolute/new/workspace.")
+        return 6
+    }
     const branch = "refs/heads/goshcoder/" + s.id
     if git(["-C", text.Copy(repo), "rev-parse", "--verify", text.Copy(branch)]) != s.object {
         if !checkedGit(["-C", text.Copy(repo), "fetch", "--no-tags", "--no-write-fetch-head",

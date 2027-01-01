@@ -15,6 +15,7 @@ struct state {
     testedAt u64 = 0
     confirmedAt u64 = 0
     confirmed bool = false
+    carryPlan bool = false
     extra u64 = 0
     terms String = ""
     lastAmendment u64 = 0
@@ -55,7 +56,8 @@ fn allowed(before String, after String) bool {
         "setup" | "amended" | "plan-pending": after == "planning"
         "planning": after == "planned" || after == "plan-pending"
         "planned": after == "authorized"
-        "authorized" | "revision" | "milestone": after == "coding"
+        "authorized": after == "coding" || after == "generated"
+        "revision" | "milestone": after == "coding"
         "coding": after == "disputed" || after == "generated" || after == "assisting" ||
             after == "revision"
         "assisting": after == "generated" || after == "revision"
@@ -168,7 +170,17 @@ fn foldDir(dir String, count u64, history bool) Option<state> {
     .Some(s)
 }
 
+fn validTransfer(&s state, fields [String]) bool {
+    if fields[1] == "planned" { s.carryPlan = fields[6] == "authorize-transfer" }
+    if fields[1] == "amended" { s.carryPlan = false }
+    if s.phase == "authorized" && fields[1] == "generated" {
+        if !s.carryPlan || fields[6] != "tree" return false
+    }
+    true
+}
+
 fn progress(&s state, fields [String], hash String) bool {
+    if !validTransfer(&s, fields) return false
     if text.StartsWith(fields[6], "retry-provider-") { s.unavailable += 1 }
     if fields[1] == "planned" || fields[1] == "generated" { s.unavailable = 0 }
     if fields[1] == "allowance" {

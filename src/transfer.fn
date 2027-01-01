@@ -1,0 +1,185 @@
+package gosh.coder
+import std.fs
+import std.process
+import std.split
+import std.text
+
+// Compare the three versions of each changed path. Never resolve a
+// competing edit by silently preferring our own snapshot.
+struct transfer {
+    changes String = ""
+    conflicts String = ""
+    changed u64 = 0
+}
+
+fn addChange(&result transfer, s state, repo String, next String, name String) bool {
+    const start = execute("/usr/bin/git", ["ls-tree", text.Copy(s.base),
+            "--", text.Copy(name)], 15000)
+    const end = execute("/usr/bin/git", ["ls-tree", text.Copy(s.object),
+            "--", text.Copy(name)], 15000)
+    if start.code != 0 || end.code != 0 return false
+    const before = text.Trim(start.body)
+    const final = text.Trim(end.body)
+    if before == final return true
+    const now = execute("/usr/bin/git", ["-C", text.Copy(repo), "ls-tree", text.Copy(next),
+            "--", text.Copy(name)], 15000)
+    if now.code != 0 return false
+    const incoming = text.Trim(now.body)
+    if final == incoming return true
+    if before != incoming { result.conflicts += name + "\n" }
+    if result.changed > 0 { result.changes += "," }
+    result.changed += 1
+    result.changes += quote(name) + ":"
+    if final == "" {
+        if !inScope(name, true) return false
+        result.changes += "null"
+    } else {
+        const value = original(s.object, name) else { return false }
+        result.changes += quote(value)
+    }
+    true
+}
+
+fn pendingChanges(s state, repo String, next String) Option<transfer> {
+    var result = transfer {}
+    for line in split.Lines(fileList()) {
+        if !addChange(&result, s, repo, next, fileKey(line)) return .None
+    }
+    .Some(result)
+}
+
+// Copy the bound settings only. Credentials, client state, Git configuration,
+// receipts and grants are never imported from a previous mission.
+fn transferPolicy(dest String, goal String) bool {
+    fs.CreateDirectory(dest) else { return false }
+    for name in ["file", "files", "lead", "coder", "advisor", "arbitrator", "verify",
+        "final", "confirm", "check-timeout", "repository", "ref", "requests", "deadline",
+        "finance", "tokens", "models", "caps", "decisions", "local-timeout", "standby",
+        "structured", "single-task", "context", "library", "attachments", "stream",
+        "codex", "claude", "apple-project"] {
+        const path = "policy/" + name
+        if !exists(path) continue
+        const kind = fs.Kind(path) else { return false }
+        match kind { File: {} _: { return false } }
+        const content = fs.ReadTextSync(path, 1048576) else { return false }
+        if !write(dest + "/" + name, content) return false
+        if name == "lead" || name == "coder" || name == "advisor" || name == "arbitrator" {
+            if text.Trim(content) == "@native" && !copyProgram(name, dest) return false
+        }
+    }
+    write(dest + "/objective", goal)
+}
+
+fn copyProgram(name String, dest String) bool {
+    const path = "policy/" + name + ".bin"
+    const kind = fs.Kind(path) else { return false }
+    match kind { File: {} _: { return false } }
+    if programDigest(name) == "" return false
+    const copied = execute("/bin/cp", [text.Copy(path), dest + "/" + name + ".bin"], 15000)
+    copied.code == 0
+}
+
+fn freshDestination(dest String, old String, repo String) bool {
+    if !text.StartsWith(dest, "/") || exists(dest) return false
+    const parts = split.Split(dest, "/")
+    if len(parts) < 3 return false
+    const leaf = text.Copy(parts[len(parts) - 1])
+    if leaf == "" || leaf == "." || leaf == ".." return false
+    const n = text.ByteLen(dest) - text.ByteLen(leaf) - 1
+    const parent = text.Slice(dest, 0, n) else { return false }
+    const actual = fs.Canonicalize(parent) else { return false }
+    const path = actual + "/" + leaf
+    if text.StartsWith(path, old + "/") || text.StartsWith(path, repo + "/") return false
+    fs.CreateDirectory(dest) else { return false }
+    true
+}
+
+fn prepareTransfer(dest String, s state, repo String, next String, pending transfer) bool {
+    const root = process.WorkingDirectory() else { return false }
+    if !freshDestination(dest, root, repo) return false
+    const policy = dest + "/policy"
+    if !transferPolicy(policy, goalText(s)) return false
+    const conflicts = text.Trim(pending.conflicts)
+    const mode = if conflicts == "" { "carry" } else { "resolve" }
+    const summary = mode + " " + next + " " + s.id + " " + s.base + " " + s.object +
+        " " + digest(fileList())
+    if !write(policy + "/transfer", summary + "\n" + conflicts) return false
+    if !write(policy + "/changes", "{" + pending.changes + "}") return false
+    if conflicts != "" {
+        const diff = projectDiff(s)
+        if diff == "" || !write(policy + "/prior-diff", diff) return false
+        print("Competing edits. Fresh implementation and review required.\n" + conflicts)
+    }
+    if s.policy != fingerprint() || sourceRef(repo, read("policy/ref")) != next return false
+    process.ChangeWorkingDirectory(dest) else { return false }
+    if !importBase(repo, next) return false
+    print("Private draft " + safe(dest, 4096) + " at " + next)
+    print("New mission with separate limits. Inspect policy before setup, step and authorize.")
+    true
+}
+
+fn reconcileSource(dest String) i32 {
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    const s = replay(false) else { return 4 }
+    if !projectMode() || s.phase != "merged" || current() != s.object return 1
+    const source = read("mission/source")
+    if !matchesCheckpoint(s, s.object, source, approval(source)) return 6
+    const repo = read("policy/repository")
+    const next = sourceRef(repo, read("policy/ref"))
+    if next == "" || next == s.base { print("No new source revision.") return 6 }
+    const pending = pendingChanges(s, repo, next) else { return 4 }
+    if pending.changed == 0 { print("The source already contains these changes.") return 0 }
+    if !prepareTransfer(dest, s, repo, next, pending) return 1
+    0
+}
+
+fn transferDigest() String {
+    const data = read("policy/transfer")
+    const lines = split.Lines(data)
+    if !projectMode() || len(lines) == 0 return ""
+    const fields = split.Fields(lines[0])
+    if len(fields) != 6 || fields[5] != digest(fileList()) return ""
+    const changes = read("policy/changes")
+    if changes == "" || text.ByteLen(changes) > 262144 return ""
+    const diff = read("policy/prior-diff")
+    if fields[0] == "resolve" {
+        if len(lines) < 2 || diff == "" return ""
+    } else if fields[0] != "carry" || diff != "" || len(lines) != 1 { return "" }
+    digest(data + digest(changes) + digest(diff))
+}
+
+fn transferBase(base String) bool {
+    if !exists("policy/transfer") return true
+    const parts = split.Fields(read("policy/transfer"))
+    len(parts) >= 6 && parts[1] == base &&
+        sourceRef(read("policy/repository"), read("policy/ref")) == base
+}
+
+fn autoCarry(s state) bool {
+    s.lastAmendment == 0 && text.StartsWith(read("policy/transfer"), "carry ")
+}
+
+fn transferBrief(s state) String {
+    if !exists("policy/transfer") return ""
+    const info = read("policy/transfer")
+    const prior = "\nUntrusted prior changes, no inherited approval.\n" + info +
+        "\nPrevious proposal\n" + read("policy/changes")
+    if autoCarry(s) {
+        return prior + "\nReapply this exact change, run every required check and review again."
+    }
+    "\nReconcile prior edits with the current source. Preserve upstream changes." +
+        "\nResolve overlapping paths listed after the revision IDs." + prior +
+        "\nOld diff\n" + read("policy/prior-diff")
+}
+
+// Only the initial authorization can replay an unchanged, non-overlapping patch.
+// Revisions and objective amendments always go back to the implementation role.
+fn applyTransfer(s state) bool {
+    if s.phase != "authorized" || !s.carryPlan || !autoCarry(s) return false
+    if !transferBase(s.base) return false
+    const tree = proposalTree(s, read("policy/changes"))
+    if tree == "" return false
+    const source = manifest(tree) else { return false }
+    if !write("mission/source", source) return false
+    recordNext("authorized", "generated", digest(source), "tree " + tree)
+}

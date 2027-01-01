@@ -15,6 +15,7 @@ fn projectPlan(s state) bool {
     const brief = "Original objective\n" + goalText(s) +
         "\nWritable files (- permits removal)\n" + fileList() +
         "\nOriginal files\n" + read("mission/original") + refs + replanContext(s) +
+        transferBrief(s) +
         "\nRequired check\n" + gatePlan() + "\nBaseline\n" + excerpt(baseline.body) +
         "\nGive a concise implementation plan. Use one line starting TASK per assignment. " +
         "Group changes that must pass the check together as ONE task. " +
@@ -30,7 +31,7 @@ fn projectPlan(s state) bool {
     }
     // Keep the complete Lead plan in the assignment even when individual
     // substeps cannot pass the operator's acceptance command on their own.
-    if tasks == "" || exists("policy/single-task") {
+    if tasks == "" || exists("policy/single-task") || exists("policy/transfer") {
         tasks = "TASK Complete the full objective in one change.\n"
     }
     tasks = savedTasks(s) + tasks
@@ -39,12 +40,13 @@ fn projectPlan(s state) bool {
     }
     const planText = tasks + "\nOBJECTIVE\n" + goalText(s) + "\nLEAD\n" +
         result.body + "\nSCOPE (- permits removal)\n" + fileList() + contextSummary() +
-        libraryPlan() +
+        libraryPlan() + transferBrief(s) +
         "\nLocal snapshot " + s.base + ". No publication.\nVERIFY\n" + gatePlan() +
         f"\nBaseline exit ${baseline.code}. Every assignment must pass." +
         f"\nRequest limit ${limit()}. Seconds " + read("policy/deadline") + financePlan()
     if !write("mission/" + planName(s), planText) return false
-    recordNext("planning", "planned", digest(planText), "awaiting-authorization")
+    const kind = if autoCarry(s) { "authorize-transfer" } else { "awaiting-authorization" }
+    recordNext("planning", "planned", digest(planText), kind)
 }
 
 fn taskAt(s state, index u64) String {
@@ -94,6 +96,7 @@ fn workFiles(snapshot String) String {
 // Stateless dispatch deliberately reconstructs only the current task and its
 // evidence. The full parent plan stays bound by the journal across restarts.
 fn delegateTask(s state, refs String) bool {
+    if s.phase == "authorized" && autoCarry(s) return applyTransfer(s)
     const snapshot = manifest(s.anchor) else { return false }
     const job = taskAt(s, s.completedTasks)
     if job == "" return false

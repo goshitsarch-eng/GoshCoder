@@ -12,7 +12,7 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `discover [--json]`, `discover search TEXT [PATH]`, `discover show PATH` | Inspect project files without calling a model. |
 | `discover attach PATH...`, `discover clear` | Choose [read-only context](discovery.md) before setup. |
 | `attach NAME [ABSOLUTE_FILE]` | Copy a small operator-supplied text document into private policy before setup. Without a path, read standard input. |
-| `clients [probe] [--json]` | List client executables on absolute PATH entries. The explicit probe checks a pinned Codex executable. |
+| `clients [probe [claude]] [--json]` | List client executables on absolute PATH entries. The explicit probe checks pinned Codex or Claude Code flags. |
 | `amend OBJECTIVE` | Add a requirement to a project, then replan and authorize again. Accepts text, `@FILE` or `-`. |
 | `report`, `sessions`, `session ID` | Read a JSON mission report, list archives or read an archived report. |
 | `session ID PANEL` | Inspect `plan`, `verify`, `review`, `baseline`, `source` or `transcript EVENT`. |
@@ -25,6 +25,7 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `diff`, `verify`, `review` | Show the candidate diff, latest check or verdict. Verify is an inspection command. |
 | `usage`, `settle EVENT MICROUSD`, `extend-requests COUNT` | Inspect reservations, record a terminal receipt or explicitly add requests. |
 | `merge`, `export` | Integrate an approved checkpoint locally or create a branch in the original repository. |
+| `reconcile WORKSPACE` | [Prepare an updated draft](../CONFIGURATION.md#when-the-source-advances) after the original branch moves. Requires a new absolute directory. |
 | `recover`, `archive` | Reconcile one unpublished event or archive a terminal record. |
 | `import PATH PROFILE [TOKEN]` | Preview or confirm import of a profile's maxCalls only, before setup. |
 
@@ -48,7 +49,7 @@ Zero indicates success for the requested operation. A successful step can still 
 
 Project mode accepts up to 128 exact writable paths and 16 read-only references. Each writable or reference set has a 256 KiB serialized bound. Use regular non-executable UTF-8 text, with up to 32 path components and 1,024 path bytes. Each component allows ASCII letters, digits, periods, underscores and hyphens. Leading periods or hyphens, trailing periods, spaces and traversal are rejected. Verification refuses changed checkout bytes on scoped files.
 
-One command captures up to 1 MiB. Keep reports and requests smaller to allow for metadata. Verification defaults to 120 seconds per command. Set `policy/check-timeout` to 1–3600 seconds before setup. The plan supports 256 ordered tasks. Each proposed snapshot must pass the same full check. Group interdependent work that cannot pass separately. The final review covers the original objective and combined diff. The Coder may query only an explicit [file list](discovery.md#let-the-coder-request-a-small-excerpt). Operators can preselect a [local replica](../PROVIDERS.md#retry-on-a-local-replica). There is no automatic conflict resolution, upstream push, extension server or automatic change of provider.
+One command captures up to 1 MiB. Keep reports and requests smaller to allow for metadata. Verification defaults to 120 seconds per command. Set `policy/check-timeout` to 1–3600 seconds before setup. The plan supports 256 ordered tasks. Each proposed snapshot must pass the same full check. Group interdependent work that cannot pass separately. The final review covers the original objective and combined diff. The Coder may query only an explicit [file list](discovery.md#let-the-coder-request-a-small-excerpt). Operators can preselect a [local replica](../PROVIDERS.md#retry-on-a-local-replica). Reconciliation requires a fresh authorization. The controller never pushes, hosts an extension server or switches providers automatically.
 
 ## Export a finished record
 

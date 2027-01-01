@@ -95,6 +95,14 @@ When `policy/decisions` exists, the decision maker must return a JSON object wit
 
 ## Export the result
 
-After a successful run, use `goshcoder export` to create a new `goshcoder/<mission-id>` branch in the original repository. Inspect it there and use your normal integration process. If the original revision moved, export refuses. Start a fresh mission on the new revision. The controller does not resolve conflicts, switch your checkout or push.
+After a successful run, use `goshcoder export` to create a new `goshcoder/<mission-id>` branch in the original repository. Inspect it there and use your normal integration process. If the original revision moved, export refuses. The controller never switches your checkout or pushes.
+
+### When the source advances
+
+From the merged workspace, run `goshcoder reconcile /absolute/path/to/new-workspace`. Choose an unused path outside both repositories. This checks the previous approval, compares the old base, approved result and new source per writable path, and creates a private draft at the new source revision. If every change is already present, no draft is needed.
+
+Inspect the new workspace's `policy/transfer`, `policy/changes`, objective, check commands, routes and spending limits. The draft copies settings and selected documents. It has its **own budget** and inherits no authorization, approval or receipts. Account for the earlier charges before calling a model. Run `setup` and `step` there, read `plan`, then `authorize` and `run` if satisfied.
+
+If the edits affect separate paths, the controller reapplies the remaining changes without a Coder call. Competing edits to a path go to the Coder with the earlier diff and current files. An amended objective also requires implementation. Every result needs fresh verification and review before integration. Use `export` from the new workspace. If paths are no longer suitable or the source moves again before setup, return to the old workspace and start from the current revision.
 
 ![A deterministic project mission showing additions and an authorized removal](docs/screenshots/diff.png)

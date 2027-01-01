@@ -9,7 +9,8 @@ fn help() i32 {
     print("  Use - for stdin or @FILE for an objective. Prefix removable paths with -.")
     print("  Context   discover [--json | search TEXT [PATH] | show PATH | attach PATH... | clear]")
     print("            attach NAME [ABSOLUTE_FILE]  (default stdin)")
-    print("  Routes    doctor  team  providers  models  clients [probe] [--json]")
+    print("  Recheck   reconcile /ABSOLUTE/NEW/WORKSPACE  (after source changes)")
+    print("  Routes    doctor  team  providers  models  clients [probe [claude]] [--json]")
     print("  Start     wizard  setup  step  plan  config  authorize")
     print("  Amend     amend OBJECTIVE   Then replan and authorize again")
     print("  Control   run  step  pause  resume  cancel  recover  merge  export  archive")
@@ -71,6 +72,7 @@ fn recordsQuery(args [String]) i32 {
         if args[1] == "" return 2
         return exportRecord(args[1])
     }
+    if len(args) == 2 && args[0] == "reconcile" return reconcileSource(args[1])
     if len(args) == 1 && args[0] == "sessions" return listSessions()
     if len(args) == 1 && args[0] == "report" return missionReport()
     if args[0] == "session" return archivedPanel(args)
