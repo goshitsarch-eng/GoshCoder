@@ -10,13 +10,32 @@ const target = "refs/heads/main"
 fn scope() String { text.Trim(read("policy/file")) }
 fn limit() u64 {
     const n = parse.U64(text.Trim(read("policy/requests"))) else { return 0 }
-    if n > 100 return 0
+    if n > 1000 return 0
     n
 }
+fn routeDigest(before String) String {
+    var data = text.Copy(before)
+    if !exists("policy/advisor") { data = digest(data + "review-by-lead") }
+    if exists("policy/tokens") { data = digest(data + "tokens" + digest(read("policy/tokens"))) }
+    data
+}
+
 fn optionalPolicy() String {
     const root = process.WorkingDirectory() else { return "" }
     if !validRoutes() || !validCaps() return ""
-    var data = digest(root + digest(read("policy/caps")))
+    if projectMode() && !validManifest() return ""
+    const seed = routeDigest(digest(root + digest(read("policy/caps"))))
+    extraPolicy(seed)
+}
+
+fn extraPolicy(seed String) String {
+    var data = text.Copy(seed)
+    if projectMode() {
+        data = digest(data + digest(fileList()) + digest(read("policy/repository")) +
+            digest(read("policy/ref")) + digest(read("policy/deadline")))
+    }
+    if exists("policy/structured") { data = digest(data + "structured") }
+    if exists("policy/codex") { data = digest(data + digest(read("policy/codex"))) }
     if exists("policy/finance") {
         const terms = financialPolicy()
         if terms == "" return ""
@@ -27,6 +46,11 @@ fn optionalPolicy() String {
         if names == "" return ""
         data = digest(data + "context" + digest(names))
     }
+    credentials(data)
+}
+
+fn credentials(before String) String {
+    var data = text.Copy(before)
     if exists("policy/models") {
         const pins = modelPolicy()
         if pins == "" return ""
@@ -49,10 +73,10 @@ fn fingerprint() String {
     var data = optionalPolicy()
     if data == "" return ""
     for name in ["objective", "file", "requests", "lead", "coder", "advisor", "verify"] {
-        const content = read("policy/" + name)
+        const content = roleSettings(name)
         if text.Trim(content) == "" return ""
         if text.Trim(content) == "@native" {
-            const program = programDigest(name)
+            const program = programDigest(physicalRole(name))
             if program == "" return ""
             data = digest(data + program)
         }
@@ -84,9 +108,11 @@ fn validSegment(name String) bool {
 }
 
 fn distinctRoles() bool {
-    const advisor = participant("advisor")
-    if advisor == "" || advisor == participant("coder") return false
-    if paired() && advisor == participant("specialist") return false
+    for role in ["lead", "advisor"] {
+        const decision = participant(role)
+        if decision == "" || decision == participant("coder") return false
+        if paired() && decision == participant("specialist") return false
+    }
     const check = text.Trim(read("policy/verify"))
     if text.StartsWith(check, "@foundation-check ") return true
     if text.StartsWith(check, "@") && check != "@native" return false

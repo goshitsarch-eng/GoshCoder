@@ -2,12 +2,27 @@ package gosh.coder
 import std.text
 import std.split
 
+// An absent route shares the Lead connection. An explicit invalid one never falls back.
+fn physicalRole(role String) String {
+    if role == "advisor" || role == "arbitrator" {
+        if !exists("policy/" + role) return "lead"
+    }
+    text.Copy(role)
+}
+
+fn roleSettings(role String) String {
+    read("policy/" + physicalRole(role))
+}
+
+// This is a self-review guard, not a routing key. A second port or adapter
+// for the same model does not make it eligible to approve its own output.
 fn participant(role String) String {
-    const settings = text.Trim(read("policy/" + role))
+    const settings = text.Trim(roleSettings(role))
     if settings == "" return ""
-    if settings == "@native" return programDigest(role)
+    if settings == "@native" return programDigest(physicalRole(role))
     if text.StartsWith(settings, "@") {
         const tokens = split.Fields(settings)
+        if len(tokens) == 2 && tokens[0] == "@codex" return digest(tokens[1])
         if len(tokens) != 3 return ""
         return digest(tokens[1])
     }
@@ -34,8 +49,9 @@ fn arbitrate(s state) bool {
     const refs = contextFor(s.base) else { return false }
     if !reserve(s, "arbitrating") return false
     const prompt = read("mission/plan") + refs + "\nBASE\n" + read("mission/original") +
-        "\nPROPOSAL\n" + source + "\nTEST\n" + read("mission/test") +
-        "\nFINDINGS\n" + read("mission/review")
+        "\nPROPOSAL\n" + source + "\nTEST\n" + excerpt(read("mission/test")) +
+        "\nFINDINGS\n" + read("mission/review") + "\nOBJECTION OR FAILURE\n" +
+        read("mission/feedback") + "\nGive a correction, rationale and acceptance criteria."
     const result = dispatch("arbitrator", prompt, s.seq + 1)
     if result.code != 0 || text.Trim(result.body) == "" {
         return recordNext("arbitrating", "revision", "-", "arbitrator-unavailable")

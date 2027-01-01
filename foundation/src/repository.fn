@@ -1,0 +1,92 @@
+package gosh.coder
+import std.fs
+import std.io
+import std.process
+import std.split
+import std.text
+
+fn objectiveArg(arg String) String {
+    if arg == "-" {
+        const raw = io.ReadStdinBytes(65536) else { return "" }
+        const value = raw.Text() else { return "" }
+        return text.Trim(value)
+    }
+    if !text.StartsWith(arg, "@") return text.Trim(arg)
+    const name = text.Slice(arg, 1, text.ByteLen(arg)) else { return "" }
+    text.Trim(read(name))
+}
+
+fn sourceRef(root String, ref String) String {
+    if ref != "HEAD" && !validName(ref) return ""
+    const key = if ref == "HEAD" { "HEAD" } else { "refs/heads/" + ref }
+    git(["-C", text.Copy(root), "rev-parse", "--verify", key + "^{commit}"])
+}
+
+fn missionPolicy(args [String], objective String, repo String, paths String) bool {
+    fs.CreateDirectory("policy") else { return false }
+    const first = fileKey(args[7])
+    if !write("policy/file", first) || !write("policy/files", paths) return false
+    if !write("policy/lead", args[5]) || !write("policy/coder", args[6]) return false
+    if !write("policy/objective", objective) || !write("policy/verify", args[4]) return false
+    if !write("policy/repository", repo) || !write("policy/ref", args[2]) return false
+    if !write("policy/requests", "24") || !write("policy/deadline", "14400") return false
+    if !inScope("AGENTS.md", false) && originalGuide() {
+        if !write("policy/context", "AGENTS.md") return false
+        print("Read-only context includes AGENTS.md. Inspect policy before setup.")
+    }
+    true
+}
+
+fn originalGuide() bool {
+    const guide = original(current(), "AGENTS.md") else { return false }
+    text.ByteLen(guide) < 131072
+}
+
+// Import only committed data. Never borrow the source index, Git config or hooks.
+fn createMission(args [String]) i32 {
+    if len(args) < 8 || len(args) > 135 || hostPlatform() != 2 return 2
+    const root = git(["rev-parse", "--show-toplevel"])
+    if root == "" || exists(args[1]) || !text.StartsWith(args[1], "/") return 2
+    const objective = objectiveArg(args[3])
+    if objective == "" || text.ByteLen(objective) > 65536 return 2
+    const base = sourceRef(root, args[2])
+    if base == "" || text.Trim(args[4]) == "" return 2
+    var paths = ""
+    for i in 7..len(args) {
+        if !validName(fileKey(args[i])) return 2
+        paths += args[i] + "\n"
+    }
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    fs.CreateDirectory(args[1]) else { return 1 }
+    process.ChangeWorkingDirectory(args[1]) else { return 1 }
+    if !checkedGit(["init", "--bare", "-q", "--initial-branch=main", "."]) return 1
+    if !checkedGit(["fetch", "-q", "--no-tags", "--no-write-fetch-head",
+            "--no-auto-maintenance", text.Copy(root), base + ":" + target]) return 1
+    if current() != base || !missionPolicy(args, objective, root, paths) return 1
+    print("Private workspace " + safe(args[1], 4096))
+    print("Committed base " + base + ". Uncommitted files are excluded.")
+    print("From the workspace inspect policy, then run setup and step to plan.")
+    0
+}
+
+// Explicit export only creates a new branch. A dirty checkout is never reset.
+fn exportBranch() i32 {
+    const s = replay(false) else { return 4 }
+    if !projectMode() || s.phase != "merged" || current() != s.object return 1
+    const proof = approval(read("mission/source"))
+    if !matchesCheckpoint(s, s.object, read("mission/source"), proof) return 6
+    const repo = read("policy/repository")
+    const ref = read("policy/ref")
+    const root = process.WorkingDirectory() else { return 1 }
+    if sourceRef(repo, ref) != s.base { print("Source moved. Export refused.") return 6 }
+    const branch = "refs/heads/goshcoder/" + s.id
+    if git(["-C", text.Copy(repo), "rev-parse", "--verify", text.Copy(branch)]) != s.object {
+        if !checkedGit(["-C", text.Copy(repo), "fetch", "--no-tags", "--no-write-fetch-head",
+                "--no-auto-maintenance", text.Copy(root), text.Copy(s.object)]) return 1
+        if sourceRef(repo, ref) != s.base return 6
+        if !checkedGit(["-C", text.Copy(repo), "update-ref", "--no-deref", text.Copy(branch),
+                text.Copy(s.object), ""]) return 6
+    }
+    print(branch)
+    0
+}

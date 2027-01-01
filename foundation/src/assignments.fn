@@ -5,6 +5,7 @@ import std.text
 fn paired() bool { exists("policy/second-file") }
 fn secondary() String { text.Trim(read("policy/second-file")) }
 fn assignmentScope() String {
+    if projectMode() return text.Replace(fileList(), "\n", ", ")
     if paired() return scope() + " and " + secondary()
     scope()
 }
@@ -25,6 +26,7 @@ fn original(base String, name String) Option<String> {
 }
 
 fn originals(base String) Option<String> {
+    if projectMode() return manifest(base)
     const first = original(base, scope()) else { return .None }
     if !paired() return .Some(text.Copy(first))
     const second = original(base, secondary()) else { return .None }

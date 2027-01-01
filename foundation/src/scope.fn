@@ -31,6 +31,7 @@ fn contextFor(base String) Option<String> {
     var seen = "\n"
     var result = ""
     for path in files {
+        if projectMode() && inScope(path, false) return .None
         if !validName(path) || path == scope() || path == secondary() return .None
         if text.Contains(seen, "\n" + path + "\n") return .None
         seen += path + "\n"
@@ -49,6 +50,7 @@ fn scopedChange(base String, tree String) bool {
     if diff.code != 0 || diff.body == "" return false
     for path in split.Lines(diff.body) {
         if path == "" || path == scope() continue
+        if projectMode() && inScope(path, false) continue
         if !paired() || path != secondary() return false
     }
     true

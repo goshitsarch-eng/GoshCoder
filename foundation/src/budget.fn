@@ -44,7 +44,7 @@ fn matchesCap(key String, role String) bool {
 }
 
 fn withinBudget(s state, phase String) bool {
-    if s.attempts >= limit() return false
+    if s.attempts >= requestLimit(s) return false
     const config = read("policy/caps")
     if !exists("policy/caps") return true
     if !validCaps() return false

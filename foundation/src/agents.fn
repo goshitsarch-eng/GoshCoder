@@ -18,12 +18,14 @@ fn dispatch(role String, input String, seq u64) outcome {
     const root = process.WorkingDirectory() else { return failed() }
     const path = f"${root}/mission/input-${seq}"
     if !write(path, input) return failed()
-    const program = read("policy/" + role)
+    const program = roleSettings(role)
     if program == "" return failed()
     const result = if text.StartsWith(text.Trim(program), "@foundation-check ") {
         checkFoundation(program, path, role, input)
     } else if text.Trim(program) == "@native" {
-        nativeCall(role, path)
+        nativeCall(physicalRole(role), path)
+    } else if text.StartsWith(text.Trim(program), "@codex ") {
+        installedCall(role, input, program)
     } else if text.StartsWith(text.Trim(program), "@") {
         modelCall(role, program, input, seq)
     } else { isolatedShell(path, program, seq) }
@@ -32,13 +34,14 @@ fn dispatch(role String, input String, seq u64) outcome {
 }
 
 fn reserve(s state, phase String) bool {
+    if expired(s) || exists("mission/stop") || paused(s) || fingerprint() != s.policy return false
     if !withinBudget(s, phase) {
         print("Request budget exhausted")
         return false
     }
     const group = billingGroup(roleOf(phase))
     const label = match group {
-        "@ollama" | "@openai-local" | "@native" | "sandbox": text.Copy(group)
+        "@ollama" | "@openai-local" | "@native" | "@codex" | "sandbox": text.Copy(group)
         _: if transportKnown(group) { text.Copy(group) } else { "unsupported" }
     }
     const detail = reservation(s, roleOf(phase), label) else { return false }
@@ -46,6 +49,7 @@ fn reserve(s state, phase String) bool {
 }
 
 fn plan(s state) bool {
+    if projectMode() return projectPlan(s)
     if !reserve(s, "planning") return false
     const result = dispatch("lead", read("policy/objective"), s.seq + 1)
     if result.code != 0 || text.Trim(result.body) == "" {
@@ -66,6 +70,7 @@ fn plan(s state) bool {
 
 fn code(s state) bool {
     const refs = contextFor(s.base) else { return false }
+    if projectMode() return delegateTask(s, refs)
     if !reserve(s, "coding") return false
     const context = read("mission/plan") + refs + "\nBASE\n" + read("mission/original") +
         "\nLAST PROPOSAL\n" + read("mission/source") + "\nFEEDBACK\n" + read("mission/feedback")

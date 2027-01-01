@@ -1,0 +1,182 @@
+package gosh.coder
+import std.fs
+import std.json
+import std.process
+import std.split
+import std.text
+import std.time
+
+fn projectMode() bool { exists("policy/files") }
+
+fn projectInstruction() String {
+    "Return only a JSON object mapping authorized paths to full new UTF-8 text. " +
+        "Omit unchanged files. Use null only for explicitly removable paths. " +
+        "Escape newlines. No markdown. If blocked by conflicting directions, " +
+        "instead reply OBJECT followed by evidence, risk and an alternative."
+}
+
+fn fileList() String { text.Trim(read("policy/files")) }
+
+fn fileKey(line String) String {
+    if !text.StartsWith(line, "-") return text.Copy(line)
+    const name = text.Slice(line, 1, text.ByteLen(line)) else { return "" }
+    name
+}
+
+fn inScope(name String, removing bool) bool {
+    for line in split.Lines(fileList()) {
+        if line == "-" + name || !removing && line == name return true
+    }
+    false
+}
+
+fn validManifest() bool {
+    if paired() || hostPlatform() != 2 return false
+    const files = split.Lines(fileList())
+    if len(files) == 0 || len(files) > 128 || fileKey(files[0]) != scope() return false
+    var seen = "\n"
+    for line in files {
+        const name = fileKey(line)
+        if !validName(name) || text.Contains(seen, "\n" + name + "\n") return false
+        seen += name + "\n"
+    }
+    true
+}
+
+// A missing path is represented separately from an empty file. Never follow
+// links or change executable bits through the text proposal protocol.
+fn manifest(tree String) Option<String> {
+    var body = "{"
+    for line in split.Lines(fileList()) {
+        const path = fileKey(line)
+        const entry = execute("/usr/bin/git", ["ls-tree", text.Copy(tree), "--",
+                text.Copy(path)], 5000)
+        if entry.code != 0 return .None
+        if body != "{" { body += "," }
+        body += quote(path) + ":"
+        if entry.body == "" {
+            body += "null"
+        } else {
+            const value = original(tree, path) else { return .None }
+            body += quote(value)
+        }
+        if text.ByteLen(body) > 262144 return .None
+    }
+    .Some(body + "}")
+}
+
+fn applyFile(path String, $value json.Value) bool {
+    if !validName(path) || !inScope(path, false) return false
+    match value {
+        Text(body): {
+            if !write("mission/blob", body) return false
+            stage(path, "mission/blob", body)
+        }
+        Null: {
+            if !inScope(path, true) return false
+            checkedGit(["--work-tree=mission", "update-index", "--force-remove",
+                    "--", text.Copy(path)])
+        }
+        _: false
+    }
+}
+
+// Always reconstruct from the last verified checkpoint, never a leftover index.
+fn proposalTree(s state, response String) String {
+    const value = json.Parse(response) else { return "" }
+    var fields = match value {
+        Object(entries): entries
+        _: { return "" }
+    }
+    if fields.Len() == 0 || fields.Len() > 128 return ""
+    if !checkedGit(["read-tree", text.Copy(s.anchor)]) return ""
+    while fields.Len() > 0 {
+        const key = fields.FirstKey() else { return "" }
+        const file = fields.Take(key) else { return "" }
+        if !applyFile(key, $file) return ""
+    }
+    const tree = git(["write-tree"])
+    if tree == "" || !scopedChange(s.base, tree) return ""
+    tree
+}
+
+fn projectDiff(s state) String {
+    if s.tree == "" return ""
+    const diff = execute("/usr/bin/git", ["diff", "--no-ext-diff", "--no-textconv",
+            "--no-renames", text.Copy(s.base), text.Copy(s.tree)], 15000)
+    if diff.code != 0 return ""
+    text.Copy(diff.body)
+}
+
+// Commands are explicit operator policy. Run from a disposable snapshot with
+// no controller directory, Git credentials, network or host home mounted.
+fn sandboxProject(root String) outcome {
+    captureOutput("/usr/bin/bwrap", [
+            "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
+            "--new-session", "--cap-drop", "ALL", "--clearenv", "--setenv", "PATH", "/usr/bin:/bin",
+            "--setenv", "HOME", "/tmp", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
+            "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp",
+            "--bind", text.Copy(root), "/project", "--chdir", "/project", "--",
+            "/bin/bash", "--noprofile", "--norc", "-euo", "pipefail", "-c", read("policy/verify")
+        ], 120000, true)
+}
+
+// Checkout filters can change bytes. Reject such a snapshot before executing
+// any checks, even if Git would normalize the changed file back on add.
+fn exactFiles(tree String, dir String) bool {
+    for row in split.Lines(fileList()) {
+        const path = fileKey(row)
+        const entry = execute("/usr/bin/git", ["ls-tree", text.Copy(tree), "--",
+                text.Copy(path)], 5000)
+        if entry.code != 0 return false
+        if entry.body == "" continue
+        if !text.StartsWith(entry.body, "100644 blob ") return false
+        const hash = git(["hash-object", "--no-filters", dir + "/" + path])
+        if hash == "" || !text.Contains(entry.body, "blob " + hash) return false
+    }
+    true
+}
+
+fn snapshotTest(tree String) outcome {
+    const cwd = process.WorkingDirectory() else { return failed() }
+    const dir = fs.CreateTempDirectory(cwd + "/mission", "snapshot") else { return failed() }
+    const ready = checkedGit(["read-tree", text.Copy(tree)]) &&
+        checkedGit(["--work-tree=" + dir, "checkout-index", "--all", "--prefix=" + dir + "/"])
+    const result = if ready && exactFiles(tree, dir) { sandboxProject(dir) }
+    else { failed() }
+    fs.RemoveTree(dir, 200000, 128) else { return failed() }
+    result
+}
+
+fn projectReport(tree String, seq u64) outcome {
+    const start = time.Now().Unix()
+    const result = snapshotTest(tree)
+    const finish = time.Now().Unix()
+    const report = f"tree=${tree} start=${start} end=${finish} exit=${result.code}" +
+        " cwd=/project sandbox=" + sandboxName() + " command=" + digest(read("policy/verify")) +
+        "\n" + result.body
+    if !write(f"mission/report-${seq}", report) return failed()
+    outcome { code = result.code body = text.Copy(report) }
+}
+
+// For compatible local servers, constrain generation as well as validating
+// every response. The controller enforces the same scope without this hint.
+fn structuredRequest(role String, adapter String, raw String) String {
+    if role != "coder" || adapter != "@openai-local" || !projectMode() return text.Copy(raw)
+    if !exists("policy/structured") return text.Copy(raw)
+    var props = ""
+    var required = ""
+    for row in split.Lines(fileList()) {
+        const key = quote(fileKey(row))
+        const kind = if text.StartsWith(row, "-") { "[\"string\",\"null\"]" } else { "\"string\"" }
+        if props != "" { props += "," required += "," }
+        props += key + ":{\"type\":" + kind + "}"
+        required += key
+    }
+    const prefix = text.Slice(raw, 0, text.ByteLen(raw) - 1) else { return "" }
+    prefix + ",\"response_format\":{\"type\":\"json_schema\",\"json_schema\":{" +
+        "\"name\":\"proposal\",\"strict\":true,\"schema\":{\"type\":\"object\"," +
+        "\"properties\":{" + props + "},\"required\":[" + required +
+        "],\"additionalProperties\":false}}}}"
+}

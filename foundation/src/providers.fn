@@ -90,7 +90,9 @@ fn modelCall(role String, config String, input String, seq u64) outcome {
     const wire = protocol(parts[0])
     const remote = origin(parts[0]) != ""
     const body = wireBody(wire, parts[1], instruction(role), input)
-    const request = if remote { remoteRequest(role, parts[0], body) } else { text.Copy(body) }
+    const request = if remote { remoteRequest(role, parts[0], body) } else {
+        structuredRequest(role, parts[0], body)
+    }
     const path = f"mission/request-${seq}"
     if request == "" || !write(path, request) return failed()
     const result = if remote { httpsCall(role, parts, path) }

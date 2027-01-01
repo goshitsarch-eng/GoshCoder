@@ -1,0 +1,90 @@
+package gosh.coder
+import std.env
+import std.fs
+import std.json
+import std.process
+import std.split
+import std.text
+
+// This adapter is for an operator-trusted subscription client. The client
+// owns authentication. No account files are inspected by the controller.
+fn installedProgram() String {
+    const config = split.Fields(read("policy/codex"))
+    if len(config) != 2 || text.ByteLen(config[1]) != 64 return ""
+    const actual = fs.Canonicalize(config[0]) else { return "" }
+    if actual != config[0] return ""
+    const result = execute("/usr/bin/shasum", ["-a", "256", text.Copy(actual)], 15000)
+    if result.code != 0 || !text.StartsWith(result.body, config[1] + " ") return ""
+    actual
+}
+
+fn agentResult(raw String) String {
+    var message = ""
+    var done = false
+    for line in split.Lines(raw) {
+        if line == "" continue
+        const entry = json.Parse(line) else { return "" }
+        const kind = stringField($entry, "type")
+        if done return ""
+        match kind {
+            "thread.started" | "turn.started": { continue }
+            "turn.completed": { done = true }
+            "item.completed": {
+                const next = json.Parse(line) else { return "" }
+                const item = property($next, "item")
+                const tag = stringField($item, "type")
+                if tag == "reasoning" continue
+                if tag != "agent_message" return ""
+                const copy = json.Parse(line) else { return "" }
+                message = stringField(property($copy, "item"), "text")
+            }
+            _: { return "" }
+        }
+    }
+    if !done return ""
+    message
+}
+
+fn runCodex(client String, model String, dir String, path String) outcome {
+    const home = env.Home() else { return failed() }
+    const root = home else { return failed() }
+    const options = process.Options {
+        WorkingDirectory = .Some(text.Copy(dir))
+        InheritEnvironment = false
+        OutputLimit = 1048576
+    }
+    const created = process.Open(client, $options) else { return failed() }
+    var cmd = created
+    for arg in ["exec", "--ignore-user-config", "--skip-git-repo-check", "--ephemeral",
+        "--disable", "shell_tool", "--disable", "plugins", "--disable", "multi_agent",
+        "--sandbox", "read-only", "-c", "web_search=\"disabled\"", "--model",
+        text.Copy(model), "--json", "-"] {
+        cmd.AddArgument(arg) else { return failed() }
+    }
+    cmd.AddEnvironment("HOME=" + root) else { return failed() }
+    cmd.AddEnvironment("PATH=/usr/bin:/bin") else { return failed() }
+    cmd.SetTimeout(120000) else { return failed() }
+    // SDK 1.7.11 rejects file redirections on Capture. Redirect the
+    // complete session privately and read it under the normal byte limit.
+    const out = dir + "/events"
+    const code = cmd.RunRedirected(path, out, "/dev/null", false) else { return failed() }
+    if code != 0 return failed()
+    const answer = agentResult(read(out))
+    if answer == "" return failed()
+    outcome { code = 0 body = text.Copy(answer) }
+}
+
+fn installedCall(role String, input String, config String) outcome {
+    const parts = split.Fields(config)
+    if len(parts) != 2 || !validSegment(parts[1]) || instruction(role) == "" return failed()
+    const binary = installedProgram()
+    if binary == "" return failed()
+    const dir = fs.CreateTempDirectory("/tmp", "goshcoder") else { return failed() }
+    const path = dir + "/prompt"
+    const request = instruction(role) + "\nDo not use tools.\n" + input
+    const result = if write(path, request) { runCodex(binary, parts[1], dir, path) }
+    else { failed() }
+    fs.RemoveTree(dir, 1024, 16) else { return failed() }
+    if result.code != 0 { print("Codex failed. Check version and codex login status.") }
+    result
+}

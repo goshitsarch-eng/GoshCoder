@@ -24,6 +24,7 @@ fn testSource(s state) bool {
     const source = read("mission/source")
     if source == "" || digest(source) != s.object return false
     if !record(s, "testing", s.object, "engine-verify") return false
+    if projectMode() return testProject(s, source)
     const start = time.Now().Unix()
     const result = dispatch("verify", source, s.seq + 1)
     const finish = time.Now().Unix()
@@ -44,11 +45,23 @@ fn review(s state) bool {
     const refs = contextFor(s.base) else { return false }
     if !reserve(s, "reviewing") return false
     const context = read("mission/plan") + refs + "\nBEFORE\n" + read("mission/original") +
-        "\nAFTER\n" + source + "\nEVIDENCE\n" + read("mission/test")
-    const result = dispatch("advisor", context, s.seq + 1)
+        "\nAFTER\n" + source + "\nEVIDENCE\n" + excerpt(read("mission/test"))
+    const extra = if projectMode() {
+        "\nActual Git diff\n" + projectDiff(s) +
+            "\nCheck the entire original objective and every task. APPROVE alone if complete. " +
+            "Otherwise list specific blocking corrections."
+    } else { "" }
+    const result = dispatch("advisor", context + extra, s.seq + 1)
     if evidence(source) != s.object || source != read("mission/source") return false
+    if projectMode() && result.code != 0 {
+        return retryRole("reviewing", "review-pending", result.code)
+    }
     if !write("mission/review", result.body) return false
     if result.code != 0 || text.Trim(result.body) != "APPROVE" {
+        if projectMode() {
+            const pending = replay(false) else { return false }
+            return correction(pending, "review rejected\n" + result.body, "review-rejected")
+        }
         if !write("mission/feedback", "review rejected\n" + result.body) return false
         if result.code == 0 && exists("policy/arbitrator") {
             return recordNext("reviewing", "disputed", dispute(source), "review-rejected")

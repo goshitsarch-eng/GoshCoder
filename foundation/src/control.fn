@@ -1,0 +1,49 @@
+package gosh.coder
+import std.fs
+import std.parse
+import std.text
+import std.time
+
+fn paused(s state) bool {
+    !terminalPhase(s.phase) && read("mission/pause") == s.id
+}
+
+fn requestPause() i32 {
+    const s = replay(false) else { return 4 }
+    if terminalPhase(s.phase) || s.phase == "merging" return 1
+    if !write("mission/pause", s.id) return 4
+    print("Pausing at the next controller boundary. Use resume to continue.")
+    0
+}
+
+fn resumeMission() i32 {
+    const s = replay(false) else { return 4 }
+    if paused(s) {
+        fs.RemoveFile("mission/pause") else { return 4 }
+    }
+    control("run")
+}
+
+fn expired(s state) bool {
+    if !projectMode() || !exists("policy/deadline") return false
+    const ttl = parse.U64(text.Trim(read("policy/deadline"))) else { return true }
+    const now = time.Now().Unix()
+    now < s.started || now - s.started >= ttl
+}
+
+fn requestLimit(s state) u64 { limit() + s.extra }
+
+fn extendRequests(amount String) i32 {
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    const s = replay(false) else { return 4 }
+    if s.policy != fingerprint() || expired(s) || exists("mission/stop") return 6
+    const n = parse.U64(amount) else { return 2 }
+    if n == 0 || n > 1000 || requestLimit(s) + n > 1000 return 2
+    if !record(s, "allowance", s.object, f"operator-add-requests ${n}") return 1
+    0
+}
+
+fn completionCount(s state) u64 {
+    if s.phase == "merged" return s.completedTasks + 1
+    s.completedTasks
+}

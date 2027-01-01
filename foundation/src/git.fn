@@ -9,8 +9,16 @@ fn checkpoint(s state) bool {
     const source = read("mission/source")
     if s.phase != "approved" || source == "" || approval(source) != s.object return false
     if current() != s.base || read("mission/original") == source return false
+    if !stageSource(s, source) return false
+    saveCandidate(s)
+}
+
+fn stageSource(s state, source String) bool {
     if !checkedGit(["read-tree", text.Copy(s.base)]) return false
-    if paired() {
+    if projectMode() {
+        const checked = manifest(s.tree) else { return false }
+        if checked != source || !checkedGit(["read-tree", text.Copy(s.tree)]) return false
+    } else if paired() {
         const first = read("mission/first")
         const second = read("mission/second")
         if first == "" || second == "" || bundle(first, second) != source return false
@@ -19,7 +27,12 @@ fn checkpoint(s state) bool {
     } else {
         if !stage(scope(), "mission/source", source) return false
     }
+    true
+}
+
+fn saveCandidate(s state) bool {
     const tree = git(["write-tree"])
+    if projectMode() && tree != s.tree return false
     if tree == "" || !scopedChange(s.base, tree) return false
     const commit = git(["-c", "user.name=GoshCoder", "-c", "user.email=engine@localhost",
             "commit-tree", text.Copy(tree), "-p", text.Copy(s.base), "-m",
@@ -44,6 +57,7 @@ fn saveRef(s state) bool {
 fn integrate(s state, permit reviewed) bool {
     const oid = mergeObject(permit)
     if s.phase != "merging" || oid != s.object || current() != s.base return false
+    if expired(s) || paused(s) return false
     if fingerprint() != s.policy || !offlineTarget() || exists("mission/stop") return false
     checkedGit(["update-ref", "--no-deref", target, text.Copy(oid), text.Copy(s.base)])
 }
@@ -84,7 +98,7 @@ fn stage(file String, path String, source String) bool {
     if blob == "" return false
     const stored = execute("/usr/bin/git", ["cat-file", "blob", text.Copy(blob)], 15000)
     if stored.code != 0 || stored.body != source return false
-    checkedGit(["update-index", "--cacheinfo", "100644", text.Copy(blob), text.Copy(file)])
+    checkedGit(["update-index", "--add", "--cacheinfo", "100644", text.Copy(blob), text.Copy(file)])
 }
 
 fn matchesCheckpoint(s state, oid String, source String, proof String) bool {
@@ -92,6 +106,7 @@ fn matchesCheckpoint(s state, oid String, source String, proof String) bool {
     if !approvalCurrent(s) return false
     if subject != "Verified assignment " + proof return false
     if git(["rev-parse", oid + "^"]) != s.base return false
+    if projectMode() && git(["rev-parse", oid + "^{tree}"]) != s.tree return false
     if !scopedChange(s.base, oid) return false
     const stored = originals(oid) else { return false }
     stored == source

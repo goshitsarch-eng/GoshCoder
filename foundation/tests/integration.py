@@ -208,6 +208,8 @@ echo 42''',advisor='echo changed > mission/source && exit 8; echo APPROVE')
                 if (self.m/'input-5').exists(): break
                 time.sleep(.02)
             self.assertIn('busy',self.call('step',False))
+            self.assertIn("coding",self.call("status"))
+            self.assertIn(" coding ",self.call("history"))
             self.call('cancel')
             self.assertNotEqual(child.wait(timeout=7),0)
         self.assertIn('cancelled',self.call('status'))

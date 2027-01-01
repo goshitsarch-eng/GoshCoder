@@ -12,6 +12,10 @@ test: build
 	sh tools/host.sh foundation test . --backend c --native native.c
 	sh tests/probes/check.sh
 	python3 tests/integration.py
+	python3 tests/projects.py
+ifeq ($(shell uname -s),Linux)
+	python3 tests/resilience.py
+endif
 	python3 tests/terminal.py
 	python3 tests/finance.py
 	python3 tests/protocols.py
@@ -33,6 +37,10 @@ local-acceptance: test
 	python3 tests/package.py
 	python3 tests/catalog.py --all
 	python3 tests/stress.py
+ifeq ($(shell uname -s),Linux)
+	python3 tests/endurance.py
+	python3 tests/dogfood.py
+endif
 	sh tools/host.sh sh "$(CURDIR)/tests/reproduce.sh"
 
 .PHONY: dev-package

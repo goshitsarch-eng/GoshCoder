@@ -3,15 +3,18 @@ import std.text
 
 fn step(s state) bool {
     match s.phase {
-        "setup": plan(s)
-        "authorized" | "revision": code(s)
+        "setup" | "plan-pending": plan(s)
+        "authorized" | "revision" | "milestone": code(s)
         "generated": testSource(s)
-        "verified": review(s)
+        "verified" | "review-pending": review(s)
         "disputed": arbitrate(s)
         "arbitrating": record(s, "revision", "-", "interrupted")
         "approved": checkpoint(s)
-        "coding" | "assisting" | "testing" | "reviewing": record(s, "revision", "-", "interrupted")
-        "planning": record(s, "blocked", "-", "interrupted")
+        "reviewing": if projectMode() { retryRole("reviewing", "review-pending", -1) }
+        else { record(s, "revision", "-", "interrupted") }
+        "coding" | "assisting" | "testing": record(s, "revision", "-", "interrupted")
+        "planning": if projectMode() { retryRole("planning", "plan-pending", -1) }
+        else { record(s, "blocked", "-", "interrupted") }
         "saving": saveRef(s)
         "checkpoint" | "merging": publishLocal(s)
         _: false
@@ -41,6 +44,10 @@ fn preflight(s state, cmd String) i32 {
         if !record(s, "cancelled", "-", "operator") return 4
         return 5
     }
+    if s.phase != "merging" || current() == s.base {
+        if paused(s) { print("Mission paused. Use resume.") return 9 }
+        if expired(s) { print("Mission deadline reached.") return 8 }
+    }
     if s.policy != fingerprint() { print("Policy changed. Execution refused.") return 6 }
     - 1
 }
@@ -50,14 +57,13 @@ fn control(cmd String) i32 {
         "step" | "run" | "merge" | "authorize" | "status" | "history": {}
         _: { return 2 }
     }
-    for i in 0..400 {
+    for i in 0..10000 {
         const s = replay(cmd == "history") else {
             print("Invalid or missing mission journal")
             return 4
         }
         if cmd == "status" || cmd == "history" {
-            print("Mission " + s.id)
-            print(f"${s.phase}  base ${s.base}  requests ${s.attempts}/${limit()}  event ${s.seq}")
+            showStatus(s)
             return 0
         }
         const stop = preflight(s, cmd)
@@ -69,7 +75,9 @@ fn control(cmd String) i32 {
         }
         if cmd == "merge" && s.phase != "checkpoint" && s.phase != "merging" return 1
         if s.phase == "planned" { print("Inspect plan before authorize") return 7 }
-        if !step(s) { print(f"Stopped at ${s.phase}") return 1 }
+        const advanced = step(s)
+        if !finishChildren() { print("Child cleanup failed") return 3 }
+        if !advanced { print(f"Stopped at ${s.phase}") return 1 }
         if cmd != "run" return 0
     }
     8
@@ -77,11 +85,17 @@ fn control(cmd String) i32 {
 
 fn main(args [String]) i32 {
     if (len(args) == 3 || len(args) == 4) && args[0] == "import" return migrate(args)
+    if len(args) > 0 && args[0] == "mission" return createMission(args)
     if len(args) == 0 {
         const interactive = dashboard(false)
         if interactive == 2 return help()
         return interactive
     }
+    commands(args)
+}
+
+fn commands(args [String]) i32 {
+    if len(args) == 2 && args[0] == "extend-requests" return extendRequests(args[1])
     if len(args) == 3 && args[1] == "--at" return boundCommand(args[0], args[2])
     if len(args) == 3 && args[0] == "settle" return settle(args[1], args[2])
     const result = query(args)
@@ -90,6 +104,8 @@ fn main(args [String]) i32 {
     for panel in ["overview", "plan", "diff", "verify", "review", "events", "config", "activity"] {
         if args[0] == panel return inspect(panel)
     }
+    if args[0] == "status" || args[0] == "history" return control(args[0])
+    if args[0] == "pause" return requestPause()
     if args[0] == "cancel" return requestStop()
     if detachInput() != 1 return 3
     if lockWorkspace() != 1 { print("Workspace busy") return 3 }
@@ -97,6 +113,8 @@ fn main(args [String]) i32 {
 }
 
 fn maintenance(args [String]) i32 {
+    if args[0] == "resume" return resumeMission()
+    if args[0] == "export" return exportBranch()
     if args[0] == "archive" {
         if archive() return 0
         return 1
@@ -112,4 +130,11 @@ fn maintenance(args [String]) i32 {
         return 1
     }
     control(args[0])
+}
+
+fn showStatus(s state) void {
+    print("Mission " + s.id)
+    if paused(s) { print("Paused") }
+    if projectMode() { print(f"Completed assignments ${completionCount(s)}") }
+    print(f"${s.phase}  base ${s.base}  requests ${s.attempts}/${requestLimit(s)}  event ${s.seq}")
 }

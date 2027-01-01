@@ -1,0 +1,153 @@
+package gosh.coder
+import std.split
+import std.text
+import std.random
+
+fn projectPlan(s state) bool {
+    const refs = contextFor(s.base) else { return false }
+    const baseline = projectReport(s.base, s.seq + 1)
+    if baseline.code < 0 || !write("mission/baseline", baseline.body) {
+        print("Cannot run baseline. Check bubblewrap, command and repository.")
+        return false
+    }
+    if !reserve(s, "planning") return false
+    const brief = "Original objective\n" + read("policy/objective") +
+        "\nWritable files (- permits removal)\n" + fileList() +
+        "\nOriginal files\n" + read("mission/original") + refs +
+        "\nRequired check\n" + read("policy/verify") + "\nBaseline\n" + excerpt(baseline.body) +
+        "\nGive a concise implementation plan. Use one line starting TASK per assignment. " +
+        "Group changes that must pass the check together as ONE task. " +
+        "Every task depends on the previous one. Include acceptance criteria."
+    const result = dispatch("lead", brief, s.seq + 1)
+    if result.code != 0 || text.Trim(result.body) == "" {
+        return retryRole("planning", "plan-pending", result.code)
+    }
+    var tasks = ""
+    for line in split.Lines(result.body) {
+        if text.StartsWith(line, "TASK ") { tasks += line + "\n" }
+        if text.StartsWith(line, "TASK: ") { tasks += text.Replace(line, "TASK:", "TASK") + "\n" }
+    }
+    if tasks == "" { tasks = "TASK Complete the full objective in one change.\n" }
+    if len(split.Lines(text.Trim(tasks))) > 256 return false
+    const planText = tasks + "\nOBJECTIVE\n" + read("policy/objective") + "\nLEAD\n" +
+        result.body + "\nSCOPE (- permits removal)\n" + fileList() + contextSummary() +
+        "\nLocal snapshot " + s.base + ". No publication.\nVERIFY\n" + read("policy/verify") +
+        f"\nBaseline exit ${baseline.code}. Every assignment must pass." +
+        f"\nRequest limit ${limit()}. Seconds " + read("policy/deadline") + financePlan()
+    if !write("mission/plan", planText) return false
+    recordNext("planning", "planned", digest(planText), "awaiting-authorization")
+}
+
+fn taskAt(index u64) String {
+    const lines = split.Lines(read("mission/plan"))
+    if index >= u64.From(len(lines)) return ""
+    const line = text.Copy(lines[usize.From(index)])
+    if !text.StartsWith(line, "TASK ") return ""
+    text.Copy(line)
+}
+
+fn correction(s state, reason String, detail String) bool {
+    if !write("mission/feedback", reason) return false
+    const signal = if s.phase == "testing" { text.Copy(detail) } else { text.Copy(reason) }
+    const key = digest(read("mission/source") + digest(signal))
+    const marker = f"mission/seen-${s.completedTasks}-" + key
+    if s.failures >= 6 { return recordNext(s.phase, "blocked", key, "revision-limit") }
+    if exists(marker) || text.StartsWith(reason, "OBJECT ") || s.failures == 2 {
+        if exists(marker + ".resolved") {
+            return recordNext(s.phase, "blocked", key, "no-progress")
+        }
+        if !write(marker + ".resolved", key) return false
+        return recordNext(s.phase, "disputed", dispute(read("mission/source")), detail)
+    }
+    if !write(marker, key) return false
+    recordNext(s.phase, "revision", key, detail)
+}
+
+// Stateless dispatch deliberately reconstructs only the current task and its
+// evidence. The full parent plan stays bound by the journal across restarts.
+fn delegateTask(s state, refs String) bool {
+    const snapshot = manifest(s.anchor) else { return false }
+    const job = taskAt(s.completedTasks)
+    if job == "" return false
+    const number = s.completedTasks + 1
+    const remaining = requestLimit(s) - s.attempts
+    const context = read("mission/plan") + refs + f"\nAssignment ${number}: " + job +
+        f"\nRequests left ${remaining}. Current files (null means absent)\n" + snapshot +
+        "\n" + projectInstruction()
+    const previous = if s.phase == "revision" {
+        "\nRejected proposal\n" + read("mission/source") + "\nCorrection\n" +
+            read("mission/feedback")
+    } else { "" }
+    if !reserve(s, "coding") return false
+    const pending = replay(false) else { return false }
+    const result = dispatch("coder", context + previous, s.seq + 1)
+    if result.code != 0 || result.body == "" {
+        const seed = random.FromSystem() else { return false }
+        var rng = seed
+        const delay = s.failures + rng.Next() % 2 + 1
+        discard execute("/bin/sleep", [f"${delay}"], 12000)
+        return correction(pending, "Coder unavailable. Retry the same task.", "coder-unavailable")
+    }
+    if text.StartsWith(result.body, "OBJECT ") {
+        return correction(pending, result.body, "coder-objection")
+    }
+    const tree = proposalTree(s, result.body)
+    if tree == "" {
+        return correction(pending, "Invalid, empty or out-of-scope proposal. " +
+            projectInstruction(), "invalid-proposal")
+    }
+    const source = manifest(tree) else { return false }
+    if !write("mission/source", source) return false
+    recordNext("coding", "generated", digest(source), "tree " + tree)
+}
+
+fn testProject(s state, source String) bool {
+    const actual = manifest(s.tree) else { return false }
+    if source != actual || !scopedChange(s.base, s.tree) return false
+    const pending = replay(false) else { return false }
+    const result = projectReport(s.tree, s.seq + 1)
+    if result.body == "" || !write("mission/test", result.body) return false
+    if result.code != 0 {
+        const message = "Required check failed. Compare the original baseline:\n" +
+            excerpt(read("mission/baseline")) + "\nLatest failure:\n" + excerpt(result.body)
+        return correction(pending, message, f"verification-exit-${result.code}")
+    }
+    if taskAt(s.completedTasks + 1) != "" {
+        const ref = "refs/gosh/tasks/" + s.id + f"/${s.completedTasks + 1}"
+        if git(["rev-parse", "--verify", text.Copy(ref)]) != s.tree {
+            if !checkedGit(["update-ref", "--no-deref", text.Copy(ref), text.Copy(s.tree), ""]) {
+                return false
+            }
+        }
+        return recordNext("testing", "milestone", s.tree, evidence(source))
+    }
+    recordNext("testing", "verified", evidence(source), "all-tasks-passed")
+}
+
+// A transport failure is not a review decision. Retry the same role with
+// the original evidence, retaining every reservation, then stop.
+fn retryRole(phase String, retry String, result i32) bool {
+    const s = replay(false) else { return false }
+    if s.phase != phase return false
+    if s.unavailable >= 2 || result == 401 || result == 403 {
+        return recordNext(phase, "blocked", s.object, f"provider-unavailable-${result}")
+    }
+    const seed = random.FromSystem() else { return false }
+    var rng = seed
+    const delay = s.unavailable * 2 + rng.Next() % 2 + 1
+    discard execute("/bin/sleep", [f"${delay}"], 6000)
+    recordNext(phase, retry, s.object, f"retry-provider-${result}")
+}
+
+// Keep full reports on disk. Feed only a bounded UTF-8 excerpt to a model.
+fn excerpt(input String) String {
+    const n = text.ByteLen(input)
+    if n <= 32768 return text.Copy(input)
+    const attempts u64 = 4
+    for i in 0..attempts {
+        if const tail = text.Slice(input, n - 32768 + i, n) {
+            return "[earlier output omitted]\n" + tail
+        }
+    }
+    "[output unavailable]"
+}

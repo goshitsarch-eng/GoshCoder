@@ -36,7 +36,11 @@ fn captureOutput(program String, args [String], deadline u64, combine bool) outc
     cmd.AddEnvironment("PATH=/usr/bin:/bin") else { return failed() }
     cmd.AddEnvironment("GIT_CONFIG_NOSYSTEM=1") else { return failed() }
     cmd.AddEnvironment("GIT_CONFIG_GLOBAL=/dev/null") else { return failed() }
-    cmd.AddEnvironment("GIT_INDEX_FILE=mission/index") else { return failed() }
+    const cwd = process.WorkingDirectory() else { return failed() }
+    cmd.AddEnvironment("GIT_INDEX_FILE=" + cwd + "/mission/index") else { return failed() }
+    if const app = process.Executable() {
+        if app == program && !forwardHeaders(&cmd) return failed()
+    }
     cmd.SetTimeout(deadline) else { return failed() }
     const out = cmd.Capture() else { return failed() }
     const value = out.StdoutText() else { return failed() }
