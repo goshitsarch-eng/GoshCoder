@@ -18,6 +18,8 @@ test: build
 	python3 tests/library.py
 	python3 tests/stream.py
 	python3 tests/discovery.py
+	python3 tests/attachments.py
+	python3 tests/clients.py
 	python3 tests/sessions.py
 ifeq ($(shell uname -s),Linux)
 	python3 tests/resilience.py

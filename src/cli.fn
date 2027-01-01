@@ -79,6 +79,7 @@ fn recordsQuery(args [String]) i32 {
 }
 
 fn query(args [String]) i32 {
+    if args[0] == "clients" return clientReport(args)
     const records = recordsQuery(args)
     if records >= 0 return records
     if len(args) == 4 && args[0] == "catalog" return catalog(args[1], args[2], args[3])

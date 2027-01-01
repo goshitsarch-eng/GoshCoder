@@ -30,6 +30,8 @@ fn optionalPolicy() String {
 
 fn extraPolicy(seed String) String {
     var data = text.Copy(seed)
+    const docs = attachmentPolicy() else { return "" }
+    if docs != "" { data = digest(data + "attachments" + digest(docs)) }
     const catalog = libraryPolicy() else { return "" }
     if catalog != "" { data = digest(data + "library" + digest(catalog)) }
     if exists("policy/stream") { data = digest(data + "stream") }

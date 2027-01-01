@@ -622,6 +622,7 @@ class Terminal(unittest.TestCase):
         self.quit()
 
     def test_archive_snapshot_and_invalid_records(self):
+        (self.policy/'objective').write_bytes(b'\x1b[31marchive-title\nsecond')
         saved = self.archived_fixture()
         self.resize(13, 48)
         self.start()
@@ -633,7 +634,10 @@ class Terminal(unittest.TestCase):
         self.see(b'Invalid journal', b'r')
         self.see(b'Invalid journal', b'\r')
         other.rename(saved)
-        (saved/'objective').write_bytes(b'\x1b[31marchive-title\nsecond')
+        original = (saved/'objective').read_bytes()
+        (saved/'objective').write_bytes(b'tampered after archival')
+        self.see(b'Invalid journal', b'r')
+        (saved/'objective').write_bytes(original)
         frame = self.see(b'?[31marchive', b'r')
         self.assertNotIn(b'\x1b[31marchive',frame)
         self.see(b'OBJECTIVE', b'\r')

@@ -11,6 +11,8 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `wizard`, `tui` | Create a private project from committed HEAD, edit simple settings or open the dashboard. |
 | `discover [--json]`, `discover search TEXT [PATH]`, `discover show PATH` | Inspect project files without calling a model. |
 | `discover attach PATH...`, `discover clear` | Choose [read-only context](discovery.md) before setup. |
+| `attach NAME [ABSOLUTE_FILE]` | Copy a small operator-supplied text document into private policy before setup. Without a path, read standard input. |
+| `clients [probe] [--json]` | List client executables on absolute PATH entries. The explicit probe checks a pinned Codex executable. |
 | `amend OBJECTIVE` | Add a requirement to a project, then replan and authorize again. Accepts text, `@FILE` or `-`. |
 | `report`, `sessions`, `session ID` | Read a JSON mission report, list archives or read an archived report. |
 | `session ID PANEL` | Inspect `plan`, `verify`, `review`, `baseline`, `source` or `transcript EVENT`. |

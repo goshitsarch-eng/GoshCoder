@@ -19,14 +19,17 @@ fn contextNames() String {
 }
 
 fn contextSummary() String {
-    if !exists("policy/context") return ""
-    "\nRead-only      " + text.Replace(contextNames(), "\n", ", ")
+    const docs = attachmentSummary()
+    if !exists("policy/context") return docs
+    "\nRead-only      " + text.Replace(contextNames(), "\n", ", ") + docs
 }
 
 // Resolve each read against the recorded commit, never the worker's proposal.
 fn contextFor(base String) Option<String> {
-    if !exists("policy/context") return .Some("")
-    referenceBundle(base, contextNames())
+    const docs = attachmentContext() else { return .None }
+    if !exists("policy/context") return .Some(docs)
+    const refs = referenceBundle(base, contextNames()) else { return .None }
+    .Some(refs + docs)
 }
 
 // Recheck the actual Git tree immediately before saving or integrating it.
