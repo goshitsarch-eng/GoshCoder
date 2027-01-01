@@ -1,6 +1,7 @@
 """Check exact package contents, repeatability, executable mode and private upgrade."""
 import hashlib
 import os
+import re
 from pathlib import Path
 import subprocess as sp
 import sys
@@ -12,6 +13,27 @@ import terminal
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]/'tools'))
 from dev_archive import archive, FILES, ROOT
+
+
+def check_manual(root):
+    # Check what an operator gets after extraction, independently of FILES.
+    total = 0
+    for page in root.rglob('*.md'):
+        for link in re.findall(r'\]\(([^)]+)\)', page.read_text()):
+            if '://' in link or link.startswith('mailto:'):
+                continue
+            name, _, anchor = link.partition('#')
+            target = (page.parent / name).resolve() if name else page
+            if not target.is_relative_to(root) or not target.is_file():
+                raise RuntimeError(f'Broken link in {page.name}: {link}')
+            if anchor:
+                headings = re.findall(r'^#+ (.+)', target.read_text(), re.M)
+                ids = [re.sub(r'[^a-z0-9 -]', '', h.lower()).strip().replace(' ', '-')
+                       for h in headings]
+                if anchor not in ids:
+                    raise RuntimeError(f'Missing section in {page.name}: {link}')
+            total += 1
+    print('Checked', total, 'local links in the extracted manual')
 
 
 def check():
@@ -31,6 +53,7 @@ def check():
                 if not f.isfile() or f.uid or f.gid or f.mtime:
                     raise RuntimeError('unexpected archive metadata')
             tar.extractall(dest, filter='data')
+        check_manual((dest/folder).resolve())
         exe = dest/folder/'goshcoder'
         for name in FILES:
             if (dest/folder/name).read_bytes() != (ROOT/name).read_bytes():

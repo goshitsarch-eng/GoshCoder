@@ -46,6 +46,8 @@ On Linux, run `goshcoder wizard` in the checkout to [create a project workspace]
 
 Follow the [first project mission](CONFIGURATION.md) to choose two models, pin files, check a baseline, authorize implementation and export a reviewed branch. **Planning already runs your check and sends project context to the Lead.** Inspect the policy before the first step.
 
+From a second terminal in the private workspace, run `goshcoder tasks` for assignment progress or [follow events](docs/reference.md#monitor-an-unattended-run) with `goshcoder events --follow`. Stopping the observer leaves the controller running.
+
 - [Search committed code and attach project guidance](docs/discovery.md)
 - [Choose providers and control spending](PROVIDERS.md)
 - [Use the terminal, inspect evidence and recover work](docs/guide.md)

@@ -102,6 +102,8 @@ An interrupted controller also resumes from this record. A reserved but unfinish
 
 Use `cancel` for a permanent stop. If no controller is active, use `run` to record the cancellation. A branch update that already happened is reconciled first. Export any accepted work before using `archive`. Archival moves terminal mission records to `archive/<id>` inside the private repository. Keep the complete repository, including its objects and refs, for inspection.
 
+![Paused mission with two assignments and a retained amendment](screenshots/progress.png)
+
 ## Browse archived missions
 
 In the private workspace dashboard press **a**. Use Up or Down to select a saved mission, then Enter to inspect it. The list of mission IDs stays fixed until you press **r** to refresh. Press Esc to return.
