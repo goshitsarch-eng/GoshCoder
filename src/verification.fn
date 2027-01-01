@@ -13,27 +13,31 @@ fn approval(source String) String {
 
 // Rebuild the exact signed-off summary from the complete, retained gate logs.
 // Do not parse untrusted command output for header-like lines.
-fn restoredGate(gate String, seq u64) String {
-    const raw = read(f"mission/${gate}-${seq}")
+fn restoredGate(dir String, gate String, seq u64) String {
+    const raw = read(f"${dir}/${gate}-${seq}")
     const pair = text.Cut(raw, "\n") else { return "" }
     pair.Before + " report=" + digest(raw) + "\n" + excerpt(pair.After)
 }
 
 fn retainedReports(s state) bool {
+    reportsIn("mission", s)
+}
+
+fn reportsIn(dir String, s state) bool {
     if !projectMode() return true
-    var expected = restoredGate("verify", s.testedAt)
+    var expected = restoredGate(dir, "verify", s.testedAt)
     if expected == "" return false
     if exists("policy/final") {
-        const last = restoredGate("final", s.testedAt)
+        const last = restoredGate(dir, "final", s.testedAt)
         if last == "" return false
         expected += "\n" + last
     }
     if s.confirmed {
-        const extra = restoredGate("confirm", s.confirmedAt)
+        const extra = restoredGate(dir, "confirm", s.confirmedAt)
         if extra == "" return false
         expected += "\n" + extra
     }
-    expected == read("mission/test")
+    expected == read(dir + "/test")
 }
 
 fn verificationCurrent(s state) bool {

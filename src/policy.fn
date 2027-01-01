@@ -180,7 +180,8 @@ fn setup() bool {
     s.policy = text.Copy(policy)
     const seed = random.FromSystem() else { return false }
     var rng = seed
-    record(s, "setup", digest(source), f"local-main-${rng.Next()}")
+    const goal = digest(read("mission/objective"))
+    record(s, "setup", digest(source), f"local-main-${rng.Next()} ${goal}")
 }
 
 fn pairedPolicy() String {

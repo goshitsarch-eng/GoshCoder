@@ -38,6 +38,14 @@ fn listSessions() i32 {
     0
 }
 
+fn archivedApproval(s state) bool {
+    const dir = "archive/" + s.id
+    const verifiedHash = digest(digest(read(dir + "/source")) + digest(read(dir + "/test")))
+    if verifiedHash != s.verificationHash || !reportsIn(dir, s) return false
+    const verdict = read(dir + "/review")
+    text.Trim(verdict) == "APPROVE" && digest(verifiedHash + digest(verdict)) == s.approvalHash
+}
+
 // Restoring a terminal record never authorizes another dispatch or moves a ref.
 fn restoreSession(id String) i32 {
     if detachInput() != 1 || lockWorkspace() != 1 return 3
@@ -45,6 +53,7 @@ fn restoreSession(id String) i32 {
     const s = archivedState(id) else { return 4 }
     if fingerprint() != s.policy { print("Policy differs. Use session for inspection.") return 6 }
     if s.phase == "merged" {
+        if !archivedApproval(s) { print("Archived evidence changed.") return 4 }
         if current() != s.object { print("Target moved. Use session for inspection.") return 6 }
     } else if current() != s.base { return 6 }
     fs.Rename("archive/" + id, "mission") else { return 1 }

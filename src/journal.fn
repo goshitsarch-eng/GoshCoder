@@ -134,6 +134,13 @@ fn fold(count u64, history bool) Option<state> {
     foldDir("mission", count, history)
 }
 
+fn validOriginal(dir String, fields [String]) bool {
+    if digest(read(dir + "/original")) != fields[4] return false
+    if len(fields) == 7 return true
+    const goal = dir + "/objective"
+    len(fields) == 8 && exists(goal) && digest(read(goal)) == fields[7]
+}
+
 fn foldDir(dir String, count u64, history bool) Option<state> {
     var s = initial()
     for i in 0..count {
@@ -143,7 +150,7 @@ fn foldDir(dir String, count u64, history bool) Option<state> {
         const fields = split.Fields(pair[0])
         if len(fields) < 7 || fields[0] != s.chain || !allowed(s.phase, fields[1]) return .None
         if i > 0 && (fields[2] != s.base || fields[3] != s.policy) return .None
-        if fields[1] == "setup" && digest(read(dir + "/original")) != fields[4] return .None
+        if fields[1] == "setup" && !validOriginal(dir, fields) return .None
         if !loadTerms(&s, dir, fields, i + 1) return .None
         if fields[1] == "authorized" && fields[4] != s.object return .None
         rememberEvidence(&s, fields[1], fields[4])

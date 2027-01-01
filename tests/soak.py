@@ -69,10 +69,14 @@ def soak(seconds):
             peak=max(peak,int(sp.check_output(['ps','-o','rss=','-p',str(ui.pid)])))
             missions.add(snap['mission'])
             cli('archive')
+            cli('restore', snap['mission'])
+            if json.loads(cli('status','--json')) != snap:
+                raise RuntimeError('mission changed during restore')
+            cli('archive')
             if number%25==0: print(json.dumps(dict(missions=number,elapsed=round(time.monotonic()-start,2),peak_ui_kib=peak)),flush=True)
         shutdown()
         sp.run(['git','fsck','--no-progress'],cwd=root,check=True,stdout=sp.DEVNULL)
-        print(json.dumps(dict(passed=True,missions=len(missions),elapsed=round(time.monotonic()-start,3),
+        print(json.dumps(dict(passed=True,missions=len(missions),restores=len(missions),elapsed=round(time.monotonic()-start,3),
               frames=frames,max_refresh_ms=round(1000*max_ui,3),peak_ui_kib=peak,
               peak_child_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss //
               (1024 if sys.platform == "darwin" else 1))),flush=True)

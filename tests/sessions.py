@@ -51,6 +51,18 @@ class Archives(unittest.TestCase):
         self.cmd('restore', key, code=1)
         self.assertEqual(summary, json.loads(self.cmd('session', key)))
 
+    def test_evidence_required_for_restoration(self):
+        key = self.complete()['mission']
+        archive = self.cwd/'archive'/key
+        for name in ('objective', 'test', 'review', 'source'):
+            record = archive/name
+            saved = record.read_bytes()
+            record.write_bytes(saved+b'altered')
+            self.cmd('restore', key, code=4)
+            self.assertFalse((self.cwd/'mission').exists())
+            record.write_bytes(saved)
+        self.cmd('restore', key)
+
     def test_refuse_corrupt_journal(self):
         key = self.complete()['mission']
         (self.cwd/'archive'/key/'events'/'2').write_text('corrupt')
