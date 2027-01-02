@@ -152,7 +152,8 @@ fn guardedOpenCode(
     model String,
     prompt String,
     seq u64,
-    dir String
+    dir String,
+    legacy bool
 ) outcome {
     const seed = random.FromSystem() else { return failed() }
     var rng = seed
@@ -167,7 +168,7 @@ fn guardedOpenCode(
     if !clientArguments(&cmd, ["--share-net", "--setenv", "OPENCODE_CONFIG_CONTENT",
             openCodeConfig(model, endpoint), "--remount-ro", "/", "--",
             insideClient("@opencode", path)]) ||
-        !headlessArgs(&cmd, "@opencode", model, false) return failed()
+        !headlessArgs(&cmd, "@opencode", model, legacy) return failed()
     const finished = dir + "/finished"
     const relay = spawn openCodeRelay($socket, $route, text.Copy(pair.After), port,
         text.Copy(finished))

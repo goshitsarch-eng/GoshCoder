@@ -223,6 +223,117 @@ class Headless(unittest.TestCase):
             self.private(name)
         self.unchanged()
 
+    def test_vibe_managed_python_is_scoped(self):
+        home = self.root.parent/'mock-home'
+        uv = home/'.local/share/uv'
+        tool = uv/'tools/mistral-vibe'
+        runtime = uv/'python/cpython-3.13.18-linux-aarch64-gnu'
+        for folder in (tool, runtime, uv/'python/unrelated'):
+            (folder/'bin').mkdir(parents=True)
+        (tool/'pyvenv.cfg').write_text('home = ' + str(runtime/'bin'))
+        python = runtime/'bin/python3.13'
+        python.write_text('#!/bin/sh\nexit 1\n')
+        python.chmod(0o700)
+        (tool/'bin/python').symlink_to(python)
+        exe = tool/'bin/vibe'
+        exe.write_text(f'''#!/bin/sh
+test -x "{python}" || exit 1
+test ! -e "{uv}/python/unrelated" || exit 2
+case "$1" in
+    --version) echo 'vibe 3.2.10' ;;
+    --help) echo '{CLIENTS["vibe"][2]}' ;;
+    *) exit 3 ;;
+esac
+''')
+        exe.chmod(0o700)
+        with patch.dict(os.environ, HOME=str(home), PATH='/usr/bin'):
+            self.call('clients pin vibe')
+            self.assertIn(str(exe), (self.policy/'vibe').read_text())
+            self.assertIn('flags-advertised', self.call('clients probe vibe'))
+            (self.policy/'repository').write_text(str(runtime/'project'))
+            self.assertIn('probe-failed', self.call('clients probe vibe', False))
+            (self.policy/'repository').unlink()
+            (tool/'bin/python').unlink()
+            (tool/'bin/python').symlink_to(uv/'python/unrelated/bin/python3.13')
+            self.assertIn('probe-failed', self.call('clients probe vibe', False))
+
+    def test_muse_grok_vibe_smoke_commands(self):
+        for name in ('muse', 'grok', 'vibe'):
+            with self.subTest(name=name):
+                self.install(name, 'smoke')
+                (self.policy/name).unlink()
+                with patch.dict(os.environ, PATH=str(self.binary.parent)):
+                    self.call(f'clients pin {name}')
+                self.assertIn('flags-advertised', self.call(f'clients probe {name}'))
+                text = self.call(f'clients test {name} worker --live')
+                self.assertIn('Received 42', text)
+                self.assertIn('Reported tokens ' + str(TOKENS.get(name, 'unknown')), text)
+                self.assertFalse(self.m.exists())
+                self.private(name)
+
+    def test_opencode_standalone_profile(self):
+        model = 'openrouter/amazon/ergo-1.0'
+        self.install('opencode')
+        (self.policy/'opencode-local').unlink()
+        (self.policy/'opencode-home').write_text(str(self.home))
+        (self.policy/'coder').write_text('@opencode ' + model)
+        program = r'''
+if sys.argv[-1] == '--version':
+    print('opencode v2.6.7')
+elif sys.argv[-1] == '--help':
+    print('--model, -m --title --standalone --format')
+else:
+    assert '--standalone' in sys.argv and '--pure' not in sys.argv
+    assert sys.argv[sys.argv.index('--model') + 1] == 'openrouter/amazon/ergo-1.0'
+    assert os.environ['OPENCODE_DISABLE_PROJECT_CONFIG'] == '1'
+    assert os.environ['OPENCODE_DISABLE_DEFAULT_PLUGINS'] == '1'
+    config = json.loads(os.environ['OPENCODE_CONFIG_CONTENT'])
+    assert config['enabled_providers'] == ['openrouter']
+    assert config['agent']['build']['steps'] == 1 and config['permission'] == {'*': 'deny'}
+    profile = Path.home()/'.local/share/opencode'
+    assert (profile/'marker').read_text() == 'private fixture'
+    (profile/'marker').write_text('temporary')
+    prompt = sys.stdin.read()
+    assert 'Do not use tools.' in prompt
+    rows = frames('opencode', 'openrouter/amazon/ergo-1.0', '42')
+    tokens = rows[-1]['part']['tokens']
+    del tokens['total']
+    tokens['reasoning'] = 3
+    for row in rows:
+        print(json.dumps(row))
+'''
+        self.binary.write_text('#!/usr/bin/python3\n' + PROGRAM + program)
+        pin = hashlib.sha256(self.binary.read_bytes()).hexdigest()
+        (self.policy/'opencode').write_text(f'{self.binary} {pin}')
+        response = self.call(f'clients test opencode {model} --live')
+        self.assertIn('Reported tokens 78', response)
+        self.assertFalse(self.m.exists())
+        self.start()
+        self.call('run')
+        self.assertEqual(self.git('show', 'main:solution.txt'), '42')
+        self.assertEqual((self.home/'marker').read_text(), 'private fixture')
+        self.assertEqual(self.server.calls, [])
+        event = json.loads(self.call('usage --json'))['events'][1]
+        self.assertEqual(event['reportedTokens'], 78)
+        self.assertEqual(event['route']['model'], model)
+
+    def test_openrouter_refuses_legacy_opencode(self):
+        self.install('opencode')
+        (self.policy/'opencode-local').unlink()
+        (self.policy/'opencode-home').write_text(str(self.home))
+        result = self.call('clients test opencode openrouter/amazon/ergo-1.0 --live', False)
+        self.assertIn('requires OpenCode 2', result)
+        self.assertFalse(self.m.exists())
+        self.assertEqual(self.server.calls, [])
+
+    def test_opencode_rejects_mixed_routes(self):
+        self.install('opencode')
+        (self.policy/'lead').write_text('@opencode local/planner')
+        (self.policy/'coder').write_text('@opencode openrouter/amazon/ergo-1.0')
+        self.call('setup', False)
+        self.assertEqual(self.server.calls, [])
+        self.unchanged()
+
     def test_opencode_local_only(self):
         self.install('opencode')
         (self.policy / 'opencode-local').unlink()

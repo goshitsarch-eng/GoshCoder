@@ -41,9 +41,9 @@ class DebianPackage(unittest.TestCase):
             self.assertEqual(first.with_suffix('.deb.sha256').read_text(),
                              f'{digest}  {first.name}\n')
             version = (deb.ROOT/'VERSION').read_text().strip()
-            self.assertEqual(first.name, f'goshcoder_{version}~dev_{deb.native_arch()}.deb')
+            self.assertEqual(first.name, f'goshcoder_{version}_{deb.native_arch()}.deb')
             self.assertEqual(deb.run('dpkg-deb', '-f', first, 'Package'), 'goshcoder')
-            self.assertEqual(deb.run('dpkg-deb', '-f', first, 'Version'), version + '~dev')
+            self.assertEqual(deb.run('dpkg-deb', '-f', first, 'Version'), version)
             self.assertEqual(deb.run('dpkg-deb', '-f', first, 'Architecture'), deb.native_arch())
             depends = deb.run('dpkg-deb', '-f', first, 'Depends')
             self.assertRegex(depends, r'libc6 \(>= [0-9.]+\)')
@@ -61,7 +61,7 @@ class DebianPackage(unittest.TestCase):
             deb.run('md5sum', '--strict', '--check', control/'md5sums', cwd=prefix)
             exe = prefix/'usr/bin/goshcoder'
             self.assertEqual(exe.read_bytes(), (deb.ROOT/'goshcoder').read_bytes())
-            self.assertEqual(deb.run(exe, '--version', cwd=folder), 'GoshCoder ' + version + '-dev')
+            self.assertEqual(deb.run(exe, '--version', cwd=folder), 'GoshCoder ' + version)
             self.assertIn('linux-bubblewrap', deb.run(exe, 'doctor', cwd=folder))
             catalog = deb.run(exe, 'catalog', prefix/'usr/share/goshcoder', 'openai',
                               'gpt-4o', cwd=folder)

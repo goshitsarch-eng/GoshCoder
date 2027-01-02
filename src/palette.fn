@@ -127,7 +127,7 @@ fn menuRow(c String, n u64, width u64, selected bool) String {
         "Run until next gate", "Integrate checkpoint", "Request a stop",
         "Pause after operation", "Resume mission", "Export to new branch", "Archive mission",
         "Amend objective", "Review and arbitration", "Increase request cap",
-        "Ask about the plan", "Plan discussion"]
+        "Ask about the plan", "Plan discussion", "Close GoshCoder", "Same as /quit"]
     const hint = if width < 55 { text.Copy(brief[usize.From(n)]) } else { menuHint(n) }
     paint(c, bg) + paint(c, fg) + cell(marker + pageName(n), 18) +
         paint(c, light) + cell(hint, width - 18)
@@ -172,7 +172,8 @@ fn helpText() String {
         "e Evidence      l Latest decision\n" +
         "/ask   /conversation   Discuss plan\n" +
         "/extend-requests    Increase cap\n" +
-        "/export  /archive\n\n" +
+        "/export  /archive\n" +
+        "q   /quit   /exit   Close GoshCoder\n\n" +
         "Use /start, /step, /authorize and /run.\n" +
         "The dashboard follows the mission journal.\n\n" +
         "CHECKOUT WIZARD\n" +

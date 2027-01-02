@@ -14,7 +14,9 @@ const pageUp u64 = 1114120
 const pageDown u64 = 1114121
 const homeButton u64 = 1114122
 const endButton u64 = 1114123
-const commandCount u64 = 26
+const quitMenu u64 = 26
+const exitMenu u64 = 27
+const commandCount u64 = 28
 
 struct screen {
     decision decisionCursor = decisionCursor {}
@@ -38,9 +40,11 @@ struct screen {
     offset u64
     mode String
     menu u64
+    menuOrigin String = "home"
     stepNo u64
     field u64
     provider u64
+    foundClients String = ""
     input String
     notice String
     side bool
@@ -68,7 +72,7 @@ fn pageName(n u64) String {
     const names = ["overview", "plan", "diff", "verify", "review", "events",
         "config", "activity", "usage", "setup", "help", "start", "step", "authorize",
         "run", "merge", "cancel", "pause", "resume", "export", "archive", "amend",
-        "decisions", "extend-requests", "ask", "conversation"]
+        "decisions", "extend-requests", "ask", "conversation", "quit", "exit"]
     text.Copy(names[usize.From(n)])
 }
 
@@ -83,7 +87,8 @@ fn menuHint(n u64) String {
         "Resume the authorized mission", "Create a local branch in the source project",
         "Archive the finished mission", "Add instructions and require a new plan",
         "Inspect reviews, arbitration and evidence", "Increase the mission request cap",
-        "Ask the Lead about the plan before authorizing", "Questions and advisory replies"]
+        "Ask the Lead about the plan before authorizing", "Questions and advisory replies",
+        "Close GoshCoder without saving a draft", "Same as /quit"]
     text.Copy(hints[usize.From(n)])
 }
 
@@ -159,7 +164,7 @@ fn selectCommand(&ui screen) void {
 }
 
 fn menuKey(&ui screen, key u64) void {
-    if key == 27 { ui.mode = "home" return }
+    if key == 27 { ui.mode = text.Copy(ui.menuOrigin) return }
     if key == 13 || key == 10 {
         selectCommand(&ui)
         return
@@ -194,7 +199,13 @@ fn homeKey(&ui screen, key u64) void {
 }
 
 fn openPanel(&ui screen, key u64) void {
-    if key == 47 || key == 13 { ui.mode = "menu" ui.menu = 0 ui.input = "" return }
+    if key == 47 || key == 13 {
+        ui.menuOrigin = text.Copy(ui.mode)
+        ui.mode = "menu"
+        ui.menu = 0
+        ui.input = ""
+        return
+    }
     if key == 100 { openDecisions(&ui) return }
     if key == 109 { openAmendment(&ui) return }
     if key == 97 { openArchives(&ui) return }
@@ -213,6 +224,7 @@ fn editField(&ui screen) void {
     ui.input = ""
     if ui.stepNo < 3 || ui.stepNo == 7 {
         ui.mode = "picker"
+        ui.foundClients = pickerClients(ui.form)
         ui.provider = 0
         const parts = split.Fields(roleProgram(ui.form, ui.stepNo))
         if len(parts) >= 2 {
@@ -320,6 +332,7 @@ fn editorKey(&ui screen, key u64) void {
         else { "ASCII only, max 512. Ctrl+U to reset." }
         return
     }
+    if key == 6 && installedEditor(ui) { fillClientPin(&ui) return }
     if key == 13 || key == 10 {
         if !commitField(&ui) {
             ui.notice = if ui.stepNo == 3 && ui.field == 2 {
@@ -380,9 +393,15 @@ fn wizardKey(&ui screen, key u64) void {
 
 fn handleKey(&ui screen, key u64) bool {
     ui.notice = ""
-    if exitKey(ui.mode, key) {
-        if ui.busy { ui.notice = "Busy. Use /cancel before quitting." return false }
-        return true
+    if exitKey(ui, key) {
+        if !ui.busy return true
+        if ui.mode == "menu" { ui.mode = "home" }
+        ui.notice = "Busy. Use /cancel before quitting."
+        return false
+    }
+    if key == 47 && (ui.mode == "wizard" || ui.mode == "help") {
+        openPanel(&ui, key)
+        return false
     }
     match ui.mode {
         "archives" | "record" | "restore": { archiveKey(&ui, key) }
@@ -407,9 +426,12 @@ fn handleKey(&ui screen, key u64) bool {
 }
 
 
-fn exitKey(mode String, key u64) bool {
+fn exitKey(ui screen, key u64) bool {
     if key == 3 || key == 4 return true
-    key == 113 && (mode == "home" || mode == "wizard" || mode == "help")
+    if ui.mode == "menu" && (key == 13 || key == 10) {
+        return (ui.menu == quitMenu || ui.menu == exitMenu) && matches(ui.menu, ui.input)
+    }
+    key == 113 && (ui.mode == "home" || ui.mode == "wizard" || ui.mode == "help")
 }
 
 fn setRoute(&ui screen, value String) bool {

@@ -43,7 +43,7 @@ with tempfile.TemporaryDirectory() as directory:
     version = (package.ROOT/'VERSION').read_text().strip()
     package.FILES = ('LICENSE', 'VERSION')
     with patch.object(package, 'target', return_value='test'), \
-         patch.object(package.subprocess, 'check_output', return_value='GoshCoder '+version+'-dev'), \
+         patch.object(package.subprocess, 'check_output', return_value='GoshCoder '+version), \
          patch.object(package, 'archive_digest', wraps=package.archive_digest) as helper:
         archive = package.archive(root)
         helper.assert_called_once()

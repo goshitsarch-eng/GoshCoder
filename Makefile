@@ -89,7 +89,7 @@ windows:
 
 windows-test: windows-package
 	python3 tests/windows.py --app build/windows/goshcoder.exe \
-		--archive build/packages/goshcoder-$(shell cat VERSION)-dev-windows-amd64.zip $(WINDOWS_TEST_ARGS)
+		--archive build/packages/goshcoder-$(shell cat VERSION)-windows-amd64.zip $(WINDOWS_TEST_ARGS)
 
 windows-package:
 	python3 tools/windows_build.py --package

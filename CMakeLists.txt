@@ -5,6 +5,8 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
   VERSION foundation.package foundation.lock)
 file(STRINGS VERSION version LIMIT_COUNT 1)
 project(GoshCoder VERSION "${version}" LANGUAGES NONE)
+string(REPLACE "." "[.]" version_pattern "${version}")
+set(version_output "^GoshCoder ${version_pattern}[\r\n]*$")
 file(STRINGS foundation.package declared REGEX "^version ")
 if(NOT declared STREQUAL "version ${PROJECT_VERSION}")
   message(FATAL_ERROR "VERSION and foundation.package disagree")
@@ -26,8 +28,8 @@ if(WIN32 AND CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "^(AMD64|x86_64)$")
     VERBATIM)
   enable_testing()
   add_test(NAME foundation_version COMMAND "${app}" --version)
-  set_tests_properties(foundation_version PROPERTIES PASS_REGULAR_EXPRESSION "GoshCoder ${version}-dev")
-  set(archive "${CMAKE_CURRENT_BINARY_DIR}/packages/goshcoder-${version}-dev-windows-amd64.zip")
+  set_tests_properties(foundation_version PROPERTIES PASS_REGULAR_EXPRESSION "${version_output}")
+  set(archive "${CMAKE_CURRENT_BINARY_DIR}/packages/goshcoder-${version}-windows-amd64.zip")
   add_test(NAME foundation_windows
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/windows.py"
             --app "${app}" --archive "${archive}")
@@ -82,7 +84,7 @@ add_custom_target(foundation_cli ALL
   VERBATIM)
 enable_testing()
 add_test(NAME foundation_version COMMAND "${CMAKE_CURRENT_BINARY_DIR}/goshcoder" --version)
-set_tests_properties(foundation_version PROPERTIES PASS_REGULAR_EXPRESSION "GoshCoder ${version}-dev")
+set_tests_properties(foundation_version PROPERTIES PASS_REGULAR_EXPRESSION "${version_output}")
 add_test(NAME foundation_suite COMMAND "${make_cli}" -C "${stage}" test)
 add_test(NAME foundation_package COMMAND python3 tests/package.py WORKING_DIRECTORY "${stage}")
 add_test(NAME foundation_identity COMMAND "${CMAKE_COMMAND}" -E compare_files

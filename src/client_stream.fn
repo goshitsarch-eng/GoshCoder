@@ -123,6 +123,10 @@ fn clientFailure(code i32, msg String) void {
             return
         }
     }
+    if text.Contains(msg, "model is not supported") || text.Contains(msg, "model not found") {
+        print("Check the model ID and whether the selected account supports it.")
+        return
+    }
     if text.Contains(msg, "rate limit") || text.Contains(msg, "too many requests") {
         print("Vendor rate limit reached. Check quota before retrying.")
     } else if text.Contains(msg, "no ca certificates") {

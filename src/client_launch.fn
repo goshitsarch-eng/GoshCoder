@@ -6,6 +6,10 @@ fn headlessArgs(&cmd process.Command, adapter String, model String, legacy bool)
     const provider = if adapter == "@agy" && exists("policy/agy-local") {
         "\"modelProvider\":\"gemini\","
     } else { "" }
+    if adapter == "@opencode" && !legacy {
+        return clientArguments(&cmd, ["run", "--title", "Private", "--standalone",
+                "--model", text.Copy(model), "--format", "json"])
+    }
     match adapter {
         "@opencode": clientArguments(&cmd, ["run", "--title", "Private", "--pure",
                 "--model", text.Copy(model), "--format", "json"])
@@ -66,8 +70,14 @@ fn runHeadless(
         print("Client does not advertise the requested schema option.")
         return failed()
     }
-    const legacy = adapter == "@vibe" && text.StartsWith(info.version, "2.")
-    if legacy && !exists("policy/vibe-local") {
+    const modern = adapter == "@opencode" && text.StartsWith(info.version, "2.")
+    const legacy = adapter == "@vibe" && text.StartsWith(info.version, "2.") ||
+        adapter == "@opencode" && !modern
+    if adapter == "@opencode" && !modern && openRouterModel(model) {
+        print("OpenRouter requires OpenCode 2 with --standalone.")
+        return failed()
+    }
+    if adapter == "@vibe" && legacy && !exists("policy/vibe-local") {
         print("Vibe 2 requires policy/vibe-local to pin the requested model.")
         return failed()
     }
@@ -83,10 +93,10 @@ fn runHeadless(
     var cmd = child
     if !clientArguments(&cmd, ["--foreground", "--signal=KILL", "120", "/usr/bin/bwrap"]) ||
         !clientBox(&cmd, adapter, path) || !clientScopeValid(adapter, model) return failed()
-    const result = if adapter == "@opencode" {
-        guardedOpenCode($cmd, path, model, prompt, seq, dir)
+    const result = if adapter == "@opencode" && exists("policy/opencode-local") {
+        guardedOpenCode($cmd, path, model, prompt, seq, dir, legacy)
     } else { startHeadless($cmd, path, adapter, model, legacy, dir, prompt, seq, schema) }
-    return parsedClient(result, adapter, model, dir, seq, schema)
+    return parsedClient(result, adapter, model, dir, seq, schema, modern)
 }
 
 fn startHeadless(
@@ -127,14 +137,15 @@ fn parsedClient(
     model String,
     dir String,
     seq u64,
-    schema String
+    schema String,
+    modern bool
 ) outcome {
     if result.code == clientDenied return outcome { code = clientDenied body = "" }
     if result.code != 0 || result.body == "" return failed()
     const answer = match adapter {
         "@muse": museResult(result.body, model, seq)
         "@agy": agyResult(result.body, model, seq)
-        "@opencode": opencodeResult(result.body, model, seq)
+        "@opencode": opencodeResult(result.body, model, seq, modern)
         "@kimi": kimiResult(result.body, model, seq)
         "@vibe": vibeResult(result.body, meterFile(dir + "/meter/export.json"), model, seq)
         "@kiro-cli": kiroResult(result.body, model, seq)

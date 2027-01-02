@@ -3,7 +3,7 @@ import std.parse
 import std.split
 import std.text
 
-const appVersion = "0.1.1-dev"
+const appVersion = "4.0.0"
 
 fn help() i32 {
     print("GoshCoder   |   Local engineering missions")
@@ -17,6 +17,8 @@ fn help() i32 {
     print("  Combine   parallel WORKERS /ABSOLUTE/CHILD1 /ABSOLUTE/CHILD2 ...")
     print("  Routes    doctor  team  providers  models")
     print("            clients [probe [COMMAND]] [--json]")
+    print("            clients pin COMMAND [ABSOLUTE_PATH]")
+    print("            clients test COMMAND MODEL --live  (may incur charges)")
     print("  Start     wizard  setup  step  plan  config  authorize")
     print("  Profile   profile economy|balanced|quality|sustained|custom   (before setup)")
     print("  Discuss   ask QUESTION | ask - | ask @FILE   conversation [--json]")

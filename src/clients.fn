@@ -13,6 +13,7 @@ struct clientInfo {
     available bool = false
     compatibility String = "no-adapter"
     version String = ""
+    missingFlag String = ""
     structured String = "unknown"
     readOnly String = "unknown"
     usage String = "unknown"
@@ -140,9 +141,12 @@ fn inspectClaude(&info clientInfo, dir String) void {
     for flag in ["--print", "--model", "--output-format", "--restricted",
         "--disable-slash-commands", "--max-turns", "--no-session-persistence",
         "--permission-mode", "--tools", "--strict-mcp-config", "--mcp-config", "--settings"] {
-        if !advertised(tokens, flag) return
+        if !advertised(tokens, flag) { info.missingFlag = text.Copy(flag) return }
     }
-    if !advertised(tokens, "--disallowedTools") && !advertised(tokens, "--disallowed-tools") return
+    if !advertised(tokens, "--disallowedTools") && !advertised(tokens, "--disallowed-tools") {
+        info.missingFlag = "--disallowed-tools"
+        return
+    }
     info.compatibility = "flags-advertised"
     info.readOnly = "tools-disabled-by-request"
     info.cancellation = "deadline-only"
@@ -161,7 +165,7 @@ fn inspectFlags(&info clientInfo, dir String) void {
     info.structured = if advertised(tokens, "--output-schema") { "advertised" } else { "missing" }
     for flag in ["--json", "--sandbox", "read-only", "--ephemeral", "--ignore-user-config",
         "--skip-git-repo-check", "--disable", "--model", "--config"] {
-        if !advertised(tokens, flag) return
+        if !advertised(tokens, flag) { info.missingFlag = text.Copy(flag) return }
     }
     info.compatibility = "flags-advertised"
     info.readOnly = "client-requested"
@@ -208,6 +212,7 @@ fn clientRow(command String, c clientInfo) String {
         ",\"installed\":" + installed + ",\"available\":" + available +
         ",\"source\":" + quote(c.source) + ",\"path\":" + quote(c.path) +
         ",\"compatibility\":" + quote(c.compatibility) + ",\"version\":" + quote(c.version) +
+        ",\"missingFlag\":" + quote(c.missingFlag) +
         ",\"authentication\":\"unknown\",\"structured\":" + quote(c.structured) +
         ",\"readOnly\":" + quote(c.readOnly) + ",\"usage\":" + quote(c.usage) +
         ",\"cancellation\":" + quote(c.cancellation) + ",\"continuation\":" +
@@ -223,7 +228,8 @@ fn describeClient(command String, c clientInfo) void {
     else { "not found" }
     print(cell(clientName(command), 20) + cell(command, 11) + cell(state, 16) + c.compatibility)
     if c.path != "" { print("  " + safe(c.path, 256)) }
-    if c.source == "PATH" return
+    if c.missingFlag != "" { print("  Required option not advertised: " + c.missingFlag) }
+    if !text.StartsWith(c.source, "policy/") return
     if headless("@" + command) {
         print("  Input " + c.input + "  Output " + c.format +
             "  Vendor resume " + c.resumeFlag + "  Vendor schema " + c.schemaFlag)
@@ -240,12 +246,17 @@ fn clientPath() String {
 }
 
 fn clientReport(args [String]) i32 {
+    if len(args) > 1 && args[1] == "pin" return pinClient(args)
+    if len(args) > 1 && args[1] == "test" return testClient(args)
+    clientInventory(args)
+}
+
+fn clientInventory(args [String]) i32 {
     const probe = len(args) > 1 && args[1] == "probe"
     if probe && detachInput() != 1 return 3
     const named = probe && len(args) > 2 && args[2] != "--json"
     const selected = if named { text.Copy(args[2]) } else { "codex" }
-    if selected != "gemini" && !installedAdapter("@" + selected) return 2
-    if selected == "gemini-cli" return 2
+    if clientName(selected) == "" return 2
     const count usize = if named { 3 } else if probe { 2 } else { 1 }
     const machine = len(args) == count + 1 && args[count] == "--json"
     if !machine && len(args) != count return 2
@@ -259,7 +270,7 @@ fn clientReport(args [String]) i32 {
         "vibe", "kiro-cli", "devin", "grok"] {
         const info = if hostPlatform() == 3 { windowsClient(name, dirs) }
         else if probe && name == selected { pinnedInspection(name) }
-        else { locateClient(name, dirs) }
+        else { discoverClient(name, dirs) }
         if probe && name == selected && info.compatibility != "flags-advertised" { code = 1 }
         if !machine { describeClient(name, info) continue }
         if rows != "" { rows += "," }
@@ -267,7 +278,7 @@ fn clientReport(args [String]) i32 {
     }
     if machine { print("{\"clients\":[" + rows + "]}") return code }
     print("Authentication unknown. Linux supports pinned clients. Probe before setup.")
-    if !probe { print("Review pins first. Use clients probe COMMAND [--json].") }
+    if !probe { print("Review paths, then use clients pin COMMAND and clients probe COMMAND.") }
     else { print("Flags report advertised options only. Read-only enforcement is unverified.") }
     code
 }
@@ -299,11 +310,13 @@ fn inspectBoxed(&info clientInfo, command String) void {
             "--usage-output-file", "--no-custom-instructions", "--no-ask-user", "--no-auto-update",
             "--disable-builtin-mcps", "--disable-client-telemetry", "--sync-session",
             "--no-bash-env"] {
-            if !advertised(tokens, flag) return
+            if !advertised(tokens, flag) { info.missingFlag = text.Copy(flag) return }
         }
     } else {
         for flag in ["--model", "--output-format", "--prompt", "--policy", "--extensions",
-            "--skip-trust", "--allowed-mcp-server-names"] { if !advertised(tokens, flag) return }
+            "--skip-trust", "--allowed-mcp-server-names"] {
+            if !advertised(tokens, flag) { info.missingFlag = text.Copy(flag) return }
+        }
     }
     info.compatibility = "flags-advertised"
     info.readOnly = "filesystem-overlay"

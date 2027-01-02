@@ -1,0 +1,216 @@
+package gosh.coder
+import std.env
+import std.fs
+import std.path as paths
+import std.process
+import std.split
+import std.text
+
+fn clientAdapter(command String) String {
+    if clientName(command) == "" return ""
+    if command == "gemini" return "@gemini-cli"
+    "@" + command
+}
+
+// Desktop launchers often inherit a shorter PATH than an interactive shell.
+// Keep shell precedence and never read startup scripts or account data.
+fn discoverClient(command String, dirs [String]) clientInfo {
+    const found = locateClient(command, dirs)
+    if found.available return found
+    const home = env.Home() else { return found }
+    const root = home else { return found }
+    if !text.StartsWith(root, "/") || root == "/" return found
+    var extra = locateClient(command, [root + "/.local/bin", root + "/.npm-global/bin",
+            root + "/.bun/bin", root + "/.cargo/bin", root + "/bin"])
+    if !extra.available {
+        extra = match command {
+            "opencode": locateClient(command, [root + "/.opencode/bin"])
+            "codex": locateClient(command, [root + "/.codex/packages/standalone/current/bin"])
+            "grok": locateClient(command, [root + "/.grok/bin"])
+            "vibe": locateClient(command, [root + "/.local/share/uv/tools/mistral-vibe/bin",
+                    root + "/.local/share/pipx/venvs/mistral-vibe/bin",
+                    root + "/.local/pipx/venvs/mistral-vibe/bin"])
+            _: { return found }
+        }
+    }
+    if !extra.available return found
+    extra.source = "HOME"
+    extra
+}
+
+// Muse's updater script depends on adjacent files that are deliberately
+// absent in the sandbox. Resolve its installed binary only on explicit pin.
+fn museBinary(path String) String {
+    const dir = paths.Parent(path)
+    const marker = dir + "/.muse-version"
+    if absentEntry(marker) return text.Copy(path)
+    const kind = fs.Kind(marker) else { return "" }
+    match kind { File: {} _: { return "" } }
+    const raw = fs.ReadTextSync(marker, 64) else { return "" }
+    const version = text.Trim(raw)
+    if !validSegment(version) return ""
+    dir + "/muse-bin-" + version
+}
+
+fn detectedPin(command String, explicit String) String {
+    var path = text.Copy(explicit)
+    if path == "" {
+        const raw = clientPath()
+        if text.ByteLen(raw) > 32768 return ""
+        const dirs = split.Split(raw, ":")
+        if len(dirs) > 256 return ""
+        const info = discoverClient(command, dirs)
+        if !info.available return ""
+        path = if command == "muse" { museBinary(info.path) } else { text.Copy(info.path) }
+    } else {
+        if !text.StartsWith(path, "/") return ""
+        path = launcherPath(path)
+    }
+    if command == "gemini" && !text.EndsWith(path, "/bundle/gemini.js") return ""
+    executablePin(path)
+}
+
+fn absentEntry(path String) bool {
+    const kind = fs.Kind(path) else { return false }
+    match kind { Missing: true _: false }
+}
+
+fn pinClient(args [String]) i32 {
+    if len(args) != 3 && len(args) != 4 || !selectClient(clientAdapter(args[2])) return 2
+    const explicit = if len(args) == 4 { text.Copy(args[3]) } else { "" }
+    if len(args) == 4 && !text.StartsWith(explicit, "/") return 2
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    const file = "policy/" + args[2]
+    if !actualDir("policy") || !absentEntry("mission") || !absentEntry(file) {
+        print("Use a draft policy directory before setup. Existing pins are never replaced.")
+        return 1
+    }
+    const pin = detectedPin(args[2], explicit)
+    if pin == "" {
+        print("No suitable executable. Supply its absolute path without whitespace.")
+        return 1
+    }
+    if !write(file, pin) return 1
+    print(file + "   " + pin)
+    print("Review this pin before running clients probe " + args[2] + ".")
+    0
+}
+
+// Use the same client and response validation as a mission. Only the selected
+// client's settings enter the temporary workspace. No source or role prompts.
+fn stageClientTest(dir String, adapter String, model String) bool {
+    const file = clientPolicy(adapter)
+    fs.CreateDirectory(dir + "/policy") else { return false }
+    fs.CreateDirectory(dir + "/mission") else { return false }
+    const pin = fs.ReadTextSync(file, 8192) else { return false }
+    if !write(dir + "/" + file, pin) return false
+    if !boxedAdapter(adapter) return true
+    for suffix in ["-local", "-home", "-node"] {
+        if suffix == "-node" && adapter != "@gemini-cli" continue
+        const path = file + suffix
+        if absentEntry(path) continue
+        const kind = fs.Kind(path) else { return false }
+        match kind { File: {} _: { return false } }
+        const value = fs.ReadTextSync(path, 8192) else { return false }
+        if !write(dir + "/" + path, value) return false
+    }
+    if !clientScopeValid(adapter, model) return false
+    if adapter == "@vibe" return headlessLayout(adapter, verifyInstalledPin(pin))
+    if adapter == "@gemini-cli" {
+        const root = process.WorkingDirectory() else { return false }
+        return safeGeminiBundle(verifyInstalledPin(pin), root)
+    }
+    true
+}
+
+fn liveCheck(dir String, command String, model String) bool {
+    const adapter = clientAdapter(command)
+    if !stageClientTest(dir, adapter, model) {
+        print("Check the client profile or local port in policy before testing.")
+        return false
+    }
+    process.ChangeWorkingDirectory(dir) else { return false }
+    // runHeadless already verifies version, help and digest before launch.
+    if !headless(adapter) {
+        const info = pinnedInspection(command)
+        if info.compatibility != "flags-advertised" {
+            describeClient(command, info)
+            return false
+        }
+    }
+    print("Testing " + command + " " + model + " outside the mission budget.")
+    const prompt = "Do not use tools. Reply only with the number equal to 17 plus 25."
+    const result = clientRequest(adapter, model, prompt, "test", 1, "")
+    if result.code != 0 return false
+    if text.Trim(result.body) != "42" {
+        print("Unexpected reply to the arithmetic check.")
+        return false
+    }
+    const tokens = text.Trim(read("mission/tokens-1"))
+    print("Received 42. Reported tokens " + if tokens == "" { "unknown" } else { tokens })
+    true
+}
+
+fn testClient(args [String]) i32 {
+    if len(args) != 5 || args[4] != "--live" return 2
+    const adapter = clientAdapter(args[2])
+    if !selectClient(adapter) || !clientModel(adapter, args[3]) ||
+        text.Lower(args[3]) == "auto" return 2
+    if detachInput() != 1 || lockWorkspace() != 1 return 3
+    if !actualDir("policy") || !absentEntry("mission") {
+        print("Use a draft policy directory before setup.")
+        return 1
+    }
+    const kind = fs.Kind(clientPolicy(adapter)) else { return 1 }
+    match kind { File: {} _: { print("Pin the selected client first.") return 1 } }
+    const root = process.WorkingDirectory() else { return 1 }
+    const dir = fs.CreateTempDirectory("/tmp", "gosh-test") else { return 1 }
+    const ok = liveCheck(dir, args[2], args[3])
+    const clean = finishChildren()
+    process.ChangeWorkingDirectory(root) else { return 3 }
+    fs.RemoveTree(dir, 1024, 16) else { return 3 }
+    if !ok || !clean { print("Client test failed.") return 1 }
+    0
+}
+
+// Snapshot availability on entry to the picker, never during rendering.
+// Re-resolve and hash only when the operator requests a pin.
+fn pickerClients(d draft) String {
+    const count = pickerCount(d)
+    if count <= agentStart return ""
+    const raw = clientPath()
+    if text.ByteLen(raw) > 32768 return ""
+    const dirs = split.Split(raw, ":")
+    if len(dirs) > 256 return ""
+    var found = " "
+    for i in agentStart..count {
+        const adapter = adapterAt(i)
+        const command = text.Cut(clientPolicy(adapter), "/") else { continue }
+        const info = discoverClient(command.After, dirs)
+        if info.available { found += adapter + " " }
+    }
+    found
+}
+
+fn installedEditor(ui screen) bool {
+    ui.mode == "edit" && (ui.stepNo < 3 || ui.stepNo == 7) && ui.provider >= agentStart
+}
+
+fn fillClientPin(&ui screen) void {
+    const adapter = adapterAt(ui.provider)
+    const model = text.Trim(ui.input)
+    if !clientModel(adapter, model) {
+        ui.notice = "Enter only the model ID before Ctrl+F."
+        return
+    }
+    const command = text.Cut(clientPolicy(adapter), "/") else { return }
+    const pin = detectedPin(command.After, "")
+    const value = model + " " + pin + if boxedAdapter(adapter) { " " } else { "" }
+    if pin == "" || text.ByteLen(value) > 512 {
+        ui.notice = "No suitable pin found. Enter a reviewed path and digest."
+        return
+    }
+    ui.input = text.Copy(value)
+    ui.notice = if boxedAdapter(adapter) { "Add profile or port. Review the pin before saving." }
+    else { "Pin filled. Review the path and digest before saving." }
+}

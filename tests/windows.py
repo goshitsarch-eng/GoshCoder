@@ -19,7 +19,7 @@ from dev_archive import FILES, ROOT
 
 def installed_executable(archive, app, dest):
     """Check exact payload and sidecar before running the installed copy."""
-    release = 'goshcoder-' + (ROOT/'VERSION').read_text().strip() + '-dev-windows-amd64'
+    release = 'goshcoder-' + (ROOT/'VERSION').read_text().strip() + '-windows-amd64'
     if archive.name != release+'.zip':
         raise ValueError('Unexpected archive version or target')
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()

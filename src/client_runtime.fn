@@ -34,6 +34,12 @@ fn profileSuffix(adapter String) String {
     }
 }
 
+fn openRouterModel(model String) bool {
+    const parts = split.Split(model, "/")
+    len(parts) == 3 && parts[0] == "openrouter" && validSegment(parts[1]) &&
+        validSegment(parts[2]) && text.Lower(parts[2]) != "auto"
+}
+
 fn clientModel(adapter String, model String) bool {
     if adapter == "@muse" && text.Lower(model) == "echo" return false
     if headless(adapter) && text.Lower(model) == "auto" return false
@@ -45,17 +51,40 @@ fn clientModel(adapter String, model String) bool {
     validSegment(model)
 }
 
-// The Python launcher needs its dedicated virtual environment. Never
-// infer an install tree from an arbitrary directory or mount the repo.
-fn headlessLayout(adapter String, binary String) bool {
-    if adapter != "@vibe" return true
-    if !text.EndsWith(binary, "/bin/vibe") return true
-    const base = paths.Parent(paths.Parent(binary))
-    if !exists(base + "/pyvenv.cfg") return true
-    const root = process.WorkingDirectory() else { return false }
+// A standard uv tool environment can link to a separate managed Python.
+// Never mount the whole uv store, or follow an arbitrary interpreter path.
+fn vibeInterpreter(base String) String {
+    if !text.EndsWith(base, "/.local/share/uv/tools/mistral-vibe") return ""
+    const python = launcherPath(base + "/bin/python")
+    if !text.StartsWith(paths.FileName(python), "python3.") return ""
+    const runtime = paths.Parent(paths.Parent(python))
+    const store = paths.Parent(paths.Parent(base)) + "/python"
+    if paths.Parent(runtime) != store || !text.StartsWith(paths.FileName(runtime), "cpython-") ||
+        paths.Parent(python) != runtime + "/bin" return ""
+    runtime
+}
+
+fn vibeTreeAllowed(base String, root String) bool {
     !clientSystemPath(base) && !clientOverlap(base, root) &&
         !clientOverlap(base, text.Trim(read("policy/repository"))) &&
         !clientOverlap(base, text.Trim(read("policy/vibe-home")))
+}
+
+fn headlessLayout(adapter String, binary String) bool {
+    if adapter != "@vibe" || !text.EndsWith(binary, "/bin/vibe") return true
+    const base = paths.Parent(paths.Parent(binary))
+    if !exists(base + "/pyvenv.cfg") return true
+    const root = process.WorkingDirectory() else { return false }
+    vibeTreeAllowed(base, root) && vibeTreeAllowed(vibeInterpreter(base), root)
+}
+
+fn mountVibe(&cmd process.Command, dir String) bool {
+    if !clientArguments(&cmd, ["--ro-bind", text.Copy(dir), text.Copy(dir)]) return false
+    const runtime = vibeInterpreter(dir)
+    if runtime == "" return true
+    const root = process.WorkingDirectory() else { return false }
+    vibeTreeAllowed(runtime, root) &&
+        clientArguments(&cmd, ["--ro-bind", text.Copy(runtime), text.Copy(runtime)])
 }
 
 fn insideClient(adapter String, binary String) String {
@@ -70,7 +99,7 @@ fn mountClient(&cmd process.Command, adapter String, binary String) bool {
     const path = insideClient(adapter, binary)
     const dir = paths.Parent(paths.Parent(binary))
     if path == binary && adapter == "@vibe" && text.EndsWith(binary, "/bin/vibe") {
-        if !clientArguments(&cmd, ["--ro-bind", text.Copy(dir), text.Copy(dir)]) return false
+        if !mountVibe(&cmd, dir) return false
     } else if !clientArguments(&cmd, ["--ro-bind", text.Copy(binary), text.Copy(path)]) return false
     if adapter == "@kimi" && !clientArguments(&cmd, [
             "--setenv", "KIMI_LOOP_MAX_STEPS_PER_TURN", "1",
@@ -90,7 +119,8 @@ fn clientConfig(&cmd process.Command, path String, destination String, value Str
 }
 
 fn openCodeConfig(model String, endpoint String) String {
-    var extra = ""
+    var extra = ",\"enabled_providers\":[\"openrouter\"]"
+    const limit = if endpoint == "" { "\"build\":{\"steps\":1}," } else { "" }
     if endpoint != "" {
         const id = text.Cut(model, "/") else { return "" }
         extra = ",\"enabled_providers\":[\"local\"],\"provider\":{\"local\":{" +
@@ -98,7 +128,7 @@ fn openCodeConfig(model String, endpoint String) String {
             "\"baseURL\":" + quote(endpoint) + ",\"apiKey\":\"local\"},\"models\":{" +
             quote(id.After) + ":{\"name\":" + quote(id.After) + "}}}}"
     }
-    "{\"agent\":{\"title\":{\"disable\":true},\"summary\":{\"disable\":true}}," +
+    "{\"agent\":{" + limit + "\"title\":{\"disable\":true},\"summary\":{\"disable\":true}}," +
         "\"compaction\":{\"auto\":false},\"permission\":{\"*\":\"deny\"}," +
         "\"share\":\"disabled\",\"autoupdate\":false,\"snapshot\":false" + extra + "}"
 }
@@ -152,6 +182,10 @@ fn clientFiles(
     const dest = "/home/agent" + profileSuffix(adapter)
     if adapter == "@grok" && !clientConfig(&cmd, dir + "/grok.toml",
         dest + "/config.toml", grokSettings(model, endpoint)) return false
+    if adapter == "@opencode" {
+        return openRouterModel(model) && clientArguments(&cmd, ["--setenv",
+                "OPENCODE_CONFIG_CONTENT", openCodeConfig(model, "")])
+    }
     if adapter == "@muse" || adapter == "@grok" {
         return clientArguments(&cmd, ["--ro-bind", dir + "/prompt", "/prompt"])
     }

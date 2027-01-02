@@ -1,4 +1,4 @@
-"""Build a private development archive from an already compiled native binary."""
+"""Build a release archive from an already compiled native binary."""
 import gzip
 import hashlib
 import io
@@ -37,9 +37,9 @@ def archive(directory):
     os_name = target()
     version = subprocess.check_output([ROOT/'goshcoder', '--version'], cwd=ROOT,
                                       text=True, timeout=5).strip()
-    release = (ROOT/'VERSION').read_text().strip() + '-dev'
+    release = (ROOT/'VERSION').read_text().strip()
     if version != 'GoshCoder ' + release:
-        raise RuntimeError('Unexpected development binary version')
+        raise RuntimeError('Unexpected GoshCoder version')
     name = 'goshcoder-' + release + '-' + os_name
     dest = directory / (name + '.tar.gz')
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)

@@ -1,4 +1,4 @@
-"""Build an unsigned Debian 13 development package without installing anything."""
+"""Build an unsigned Debian 13 package without installing anything."""
 import hashlib
 import os
 from pathlib import Path
@@ -48,7 +48,7 @@ def check_executable(path, arch, version):
     segments = run('readelf', '--program-headers', '--wide', path)
     if f'[Requesting program interpreter: {INTERPRETERS[arch]}]' not in segments:
         raise RuntimeError('Unexpected native program interpreter')
-    if run(path, '--version', cwd=path.parent) != 'GoshCoder ' + version + '-dev':
+    if run(path, '--version', cwd=path.parent) != 'GoshCoder ' + version:
         raise RuntimeError('Unexpected GoshCoder version')
 
 
@@ -79,7 +79,7 @@ def metadata(root, version, arch):
     # dpkg-shlibdeps reads the Debian symbols database and needs source metadata.
     source = root.parent/'control'
     source.write_text(f'Source: {PACKAGE}\nMaintainer: {MAINTAINER}\n\n'
-                      f'Package: {PACKAGE}\nArchitecture: any\nDescription: Development build\n')
+                      f'Package: {PACKAGE}\nArchitecture: any\nDescription: Local engineering missions\n')
     installed = 0
     sums = []
     for path in sorted(root.rglob('*')):
@@ -100,11 +100,11 @@ def metadata(root, version, arch):
     depends = line[len(prefix):]
     (info/'md5sums').write_text(''.join(sums))
     (info/'control').write_text(
-        f'Package: {PACKAGE}\nVersion: {version}~dev\nArchitecture: {arch}\n'
+        f'Package: {PACKAGE}\nVersion: {version}\nArchitecture: {arch}\n'
         f'Section: devel\nPriority: optional\nMaintainer: {MAINTAINER}\n'
         f'Installed-Size: {installed}\nDepends: {depends}, git, bubblewrap\n'
         'Suggests: curl, ca-certificates, perl\n'
-        'Description: GoshCoder local engineering missions (development preview)\n'
+        'Description: GoshCoder local engineering missions\n'
         ' Plan, verify and review changes in isolated Git workspaces.\n'
         ' Running checks requires bubblewrap and unprivileged user namespaces.\n')
     for path in info.iterdir():
@@ -118,7 +118,7 @@ def package(directory):
         raise RuntimeError('Invalid version')
     directory = directory.resolve()
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-    dest = directory/f'{PACKAGE}_{version}~dev_{arch}.deb'
+    dest = directory/f'{PACKAGE}_{version}_{arch}.deb'
     with tempfile.TemporaryDirectory(dir=directory) as tmp:
         root = Path(tmp)/'debian'/PACKAGE
         stage(root)

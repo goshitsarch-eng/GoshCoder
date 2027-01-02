@@ -21,13 +21,14 @@ fn projectHost() bool {
         hostPlatform() == 1 && exists("/usr/bin/sandbox-exec")
 }
 
-// Debian's ELF loader and multiarch paths depend on the compiled binary,
-// never on an environment variable or an untrusted request.
+// Prefer Debian multiarch paths, then the Fedora runtime directory. Only
+// fixed system paths are eligible, independent of environment and request.
 extern c fn linuxX64() i32 as gc_linux_x64
 
 fn linuxLib() String {
-    if linuxX64() == 1 return "/lib/x86_64-linux-gnu"
-    "/lib/aarch64-linux-gnu"
+    const multi = if linuxX64() == 1 { "/lib/x86_64-linux-gnu" } else { "/lib/aarch64-linux-gnu" }
+    if !actualDir("/usr" + multi) && exists("/usr/lib64/libc.so.6") return "/lib64"
+    multi
 }
 
 fn linuxLoader() String {
@@ -35,7 +36,7 @@ fn linuxLoader() String {
     "/lib/ld-linux-aarch64.so.1"
 }
 
-// Debian. No host root, home, working tree, procfs or inherited network.
+// No host root, home, working tree, procfs or inherited network.
 // Only the selected program, runtime libraries and one immutable input are mounted.
 fn isolatedShell(path String, program String, seq u64) outcome {
     if hostPlatform() == 1 {

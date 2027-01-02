@@ -31,8 +31,15 @@ fn installedProgram(policy String) String {
 fn verifyInstalledPin(line String) String {
     const config = split.Fields(line)
     if len(config) != 2 || text.ByteLen(config[1]) != 64 return ""
-    const actual = fs.Canonicalize(config[0]) else { return "" }
-    if actual != config[0] return ""
+    if executablePin(config[0]) != config[0] + " " + config[1] return ""
+    text.Copy(config[0])
+}
+
+fn executablePin(path String) String {
+    const actual = fs.Canonicalize(path) else { return "" }
+    if actual != path || !text.StartsWith(path, "/") || safe(path, 4096) != path ||
+        text.Trim(path) != path ||
+        len(split.Fields(path)) != 1 return ""
     const kind = fs.Kind(actual) else { return "" }
     match kind { File: {} _: { return "" } }
     const executable = fs.IsExecutable(actual) else { return "" }
@@ -40,8 +47,10 @@ fn verifyInstalledPin(line String) String {
     const result = if hostPlatform() == 2 && exists("/usr/bin/sha256sum") {
         execute("/usr/bin/sha256sum", ["--", text.Copy(actual)], 15000)
     } else { execute("/usr/bin/shasum", ["-a", "256", text.Copy(actual)], 15000) }
-    if result.code != 0 || !text.StartsWith(result.body, config[1] + " ") return ""
-    actual
+    if result.code != 0 return ""
+    const hash = text.Cut(result.body, " ") else { return "" }
+    if text.ByteLen(hash.Before) != 64 return ""
+    actual + " " + hash.Before
 }
 
 fn agentResult(raw String, seq u64) String {
@@ -80,11 +89,13 @@ fn runCodex(client String, model String, dir String, role String, seq u64, focus
     }
     const created = process.Open(client, $options) else { return failed() }
     var cmd = created
-    for arg in ["exec", "--ignore-user-config", "--skip-git-repo-check", "--ephemeral",
-        "--disable", "shell_tool", "--disable", "plugins", "--disable", "multi_agent",
-        "--sandbox", "read-only", "-c", "web_search=\"disabled\"", "--model",
-        text.Copy(model), "--json"] {
-        cmd.AddArgument(arg) else { return failed() }
+    if !clientArguments(&cmd, ["exec",
+            "--ignore-user-config", "--skip-git-repo-check", "--ephemeral",
+            "--disable", "shell_tool", "--disable", "plugins", "--disable", "multi_agent",
+            "--sandbox", "read-only", "-c", "web_search=\"disabled\"", "--model",
+            text.Copy(model), "--json"]) return failed()
+    if role == "test" && !clientArguments(&cmd, ["-c", "model_reasoning_effort=\"low\""]) {
+        return failed()
     }
     const decide = decisionRequest(role, focus)
     const propose = role == "coder" && focus != objectionScope && exists("policy/structured")
@@ -106,7 +117,10 @@ fn runCodex(client String, model String, dir String, role String, seq u64, focus
     const out = dir + "/events"
     const input = dir + "/prompt"
     const code = cmd.RunRedirected(input, out, "/dev/null", false) else { return failed() }
-    if code != 0 return failed()
+    if code != 0 {
+        clientFailure(code, text.Lower(read(out)))
+        return failed()
+    }
     const answer = agentResult(read(out), seq)
     if answer == "" return failed()
     outcome { code = 0 body = text.Copy(answer) }
@@ -116,24 +130,35 @@ fn installedCall(role String, input String, config String, seq u64, focus String
     const parts = split.Fields(config)
     if len(parts) != 2 || !clientModel(parts[0], parts[1]) ||
         instruction(role) == "" return failed()
-    const binary = installedProgram(clientPolicy(parts[0]))
+    const request = assignmentGuide(role, focus) + "\nDo not use tools.\n" + input
+    clientRequest(parts[0], parts[1], request, role, seq, focus)
+}
+
+fn clientRequest(
+    adapter String,
+    model String,
+    request String,
+    role String,
+    seq u64,
+    focus String
+) outcome {
+    const binary = installedProgram(clientPolicy(adapter))
     if binary == "" {
-        print("Check the installed client path and SHA-256 pin in " + clientPolicy(parts[0]))
+        print("Check the installed client path and SHA-256 pin in " + clientPolicy(adapter))
         return failed()
     }
     const dir = fs.CreateTempDirectory("/tmp", "goshcoder") else { return failed() }
     const path = dir + "/prompt"
-    const request = assignmentGuide(role, focus) + "\nDo not use tools.\n" + input
     const result = if !write(path, request) { failed() }
-    else if headless(parts[0]) {
-        runHeadless(parts[0], binary, parts[1], dir, seq, request, headlessSchema(role, focus))
-    } else if boxedAdapter(parts[0]) {
-        invokeBoxed(parts[0], binary, parts[1], dir, seq)
-    } else if parts[0] == "@claude" { runClaude(binary, parts[1], dir, seq) }
-    else { runCodex(binary, parts[1], dir, role, seq, focus) }
+    else if headless(adapter) {
+        runHeadless(adapter, binary, model, dir, seq, request, headlessSchema(role, focus))
+    } else if boxedAdapter(adapter) {
+        invokeBoxed(adapter, binary, model, dir, seq)
+    } else if adapter == "@claude" { runClaude(binary, model, dir, seq) }
+    else { runCodex(binary, model, dir, role, seq, focus) }
     fs.RemoveTree(dir, 1024, 16) else { return failed() }
     if result.code != 0 {
-        print(parts[0] + " failed. Check client version, sign-in, model ID and response format.")
+        print(adapter + " failed. Check client version, sign-in, model ID and response format.")
     }
     result
 }

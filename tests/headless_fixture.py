@@ -424,5 +424,8 @@ def main(name, model, mode, profile, workspace, version, flags):
         marker.write_text('inside overlay')
         (mounted / 'new').touch()
     prompt = input_text(name, args, mode)
-    assert 'Do not use tools.' in prompt and 'solution.txt' in prompt
+    if mode == 'smoke':
+        assert prompt == 'Do not use tools. Reply only with the number equal to 17 plus 25.'
+    else:
+        assert 'Do not use tools.' in prompt and 'solution.txt' in prompt
     reply(name, model, mode)

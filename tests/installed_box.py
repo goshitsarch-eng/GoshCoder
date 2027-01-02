@@ -46,6 +46,9 @@ else:
     assert (profile/'marker').read_text() == 'private fixture'
     (profile/'marker').write_text('private write')
     (profile/'new').touch()
+if fault == 'auth':
+    print("Authentication required GOSH_PRIVATE", file=sys.stderr)
+    sys.exit(1)
 prompt = sys.stdin.read()
 assert 'Do not use tools.' in prompt
 answer = 'TASK Complete assignment' if prompt.startswith('Plan') else (
@@ -219,6 +222,29 @@ class Installed(unittest.TestCase):
         self.start(advisor=GEMINI, caps='@gemini-cli 0')
         self.call('run', False)
         self.unchanged()
+
+    def test_client_checks_use_disposable_profiles(self):
+        for name, total in [('copilot', 6), ('gemini', 4)]:
+            self.install(name)
+            result = subprocess.run([integration.APP, 'clients', 'test', name, 'exact-'+name,
+                                     '--live'], cwd=self.root, capture_output=True, text=True,
+                                    timeout=20)
+            self.assertEqual(result.returncode, 0, result)
+            self.assertIn(f'Reported tokens {total}', result.stdout)
+            self.assertFalse(self.m.exists())
+            home = self.root.parent/('.'+name)
+            self.assertEqual((home/'marker').read_text(), 'private fixture')
+            self.assertFalse((home/'new').exists())
+
+    def test_copilot_sign_in_hint_hides_diagnostics(self):
+        self.install('copilot', 'auth')
+        result = subprocess.run([integration.APP, 'clients', 'test', 'copilot',
+                                 'exact-copilot', '--live'], cwd=self.root, capture_output=True,
+                                text=True, timeout=20)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn('Check vendor sign-in', result.stdout)
+        self.assertNotIn('GOSH_PRIVATE', result.stdout + result.stderr)
+        self.assertFalse(self.m.exists())
 
     def test_probe(self):
         for name, flags in FLAGS.items():

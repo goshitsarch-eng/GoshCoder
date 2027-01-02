@@ -38,6 +38,11 @@ fn clientVersion(adapter String, raw String) String {
         if len(parts) < 3 || parts[0] != "Muse" || parts[1] != "Code" return ""
         return versionNumber(parts[2])
     }
+    if adapter == "@opencode" && len(parts) == 2 && parts[0] == "opencode" {
+        const label = text.Cut(parts[1], "v") else { return "" }
+        if label.Before != "" return ""
+        return versionNumber(label.After)
+    }
     if adapter == "@agy" || adapter == "@opencode" || adapter == "@kimi" {
         return versionNumber(raw)
     }
@@ -79,10 +84,12 @@ fn inspectHeadless(&info clientInfo, adapter String) void {
     info.compatibility = "unsupported-version"
     const legacy = adapter == "@vibe" && text.StartsWith(info.version, "2.")
     const tokens = split.Fields(text.Replace(text.Replace(raw, ",", " "), "[", " "))
-    const required = requiredClientFlags(adapter, legacy)
+    const required = if adapter == "@opencode" && text.StartsWith(info.version, "2.") {
+        "--format --title --model --standalone"
+    } else { requiredClientFlags(adapter, legacy) }
     if required == "" return
     for flag in split.Fields(required) {
-        if !advertised(tokens, flag) return
+        if !advertised(tokens, flag) { info.missingFlag = text.Copy(flag) return }
     }
     info.compatibility = "flags-advertised"
     headlessCapabilities(&info, adapter, tokens)

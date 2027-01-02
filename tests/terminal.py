@@ -235,6 +235,40 @@ class Terminal(unittest.TestCase):
         self.see(b'USAGE',b'\x1b')
         self.quit()
 
+    def test_slash_exit_restores_terminal_and_keeps_mission(self):
+        self.cli('setup')
+        before = self.cli('status')
+        original = termios.tcgetattr(self.slave)
+        for cmd, key, rows, cols in [('tui', b'/quit', 32, 126),
+                                      ('tui', b'/exit', 12, 42),
+                                      ('wizard', b'/exit', 32, 126)]:
+            with self.subTest(cmd=cmd, key=key):
+                self.resize(rows, cols)
+                self.start(cmd)
+                self.see(b'Step 1/9' if cmd == 'wizard' else b'q quit')
+                self.see(b'> ' + key, key)
+                self.assertIsNone(self.proc.poll())
+                self.see(b'\x1b[?1049l', b'\r')
+                self.assertEqual(self.proc.wait(timeout=3), 0)
+                self.assertEqual(termios.tcgetattr(self.slave), original)
+                self.assertEqual(self.cli('status'), before)
+
+    def test_slash_exit_can_be_cancelled_and_does_not_consume_text(self):
+        self.start('wizard')
+        self.see(b'Step 1/9')
+        self.see(b'Step 7/9', b'7')
+        self.see(b'> /quit', b'/quit')
+        self.see(b'Step 7/9', b'\x1b')
+        self.see(b'/exit', b'\r\x15/exit')
+        self.see(b'Draft updated', b'\r')
+        self.see(b'q quit', b'\x1b')
+        self.see(b'No match', b'/quitter\r')
+        self.see(b'q quit', b'\x1b')
+        self.see(b'/quit', b'?')
+        self.see(b'\x1b[?1049l', b'/EXIT\r')
+        self.assertEqual(self.proc.wait(timeout=3), 0)
+        self.assertFalse((self.root/'mission').exists())
+
     def test_cancel(self):
         self.start('wizard')
         self.see(b'Step 1/9')
@@ -484,6 +518,33 @@ class Terminal(unittest.TestCase):
         path.write_text(f'#!/bin/sh\ntouch "{self.root.parent}/launched"\nexit 1\n')
         path.chmod(0o700)
         return os.fsencode(path)+b' '+hashlib.sha256(path.read_bytes()).hexdigest().encode()
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_find_installed_clients_in_wizard(self):
+        self.root = self.root.parent/'src'
+        self.destination = self.root.parent/'project.git'
+        self.policy = self.destination/'policy'
+        codex = self.client_pin('client/codex')
+        opencode = self.client_pin('client/opencode')
+        home = self.root.parent/'.local/share/opencode'
+        home.mkdir(parents=True)
+        self.start('wizard', env=dict(os.environ, PATH=str(self.root.parent/'client')))
+        self.see(b'PROJECT DRAFT')
+        self.see(b'@codex  found', b'1\ri')
+        self.see(b'Ctrl+F find client', b'\r')
+        self.see(b'Enter only the model', b'\x06')
+        self.see(b'Pin filled', b'gpt-6-luna\x06')
+        self.see(b'Draft updated', b'\r')
+        self.see(b'Add profile or port', b'2\ri'+b'j'*6+b'\ropenrouter/amazon/ergo-1.0\x06')
+        self.see(b'Invalid value', b'18155\r')
+        self.see(b'Add profile or port', b'\x15openrouter/amazon/ergo-1.0\x06')
+        self.see(b'Draft updated', os.fsencode(home)+b'\r')
+        self.save_routes()
+        self.assertFalse((self.root.parent/'launched').exists())
+        self.assertEqual((self.policy/'codex').read_bytes(), codex)
+        self.assertEqual((self.policy/'opencode').read_bytes(), opencode)
+        self.assertEqual((self.policy/'opencode-home').read_text(), str(home))
+        self.assertFalse((self.policy/'opencode-local').exists())
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
     def test_wizard_installed_routes(self):
@@ -1494,6 +1555,9 @@ class Terminal(unittest.TestCase):
         self.see(b'ENGINEERING TEAM')
         self.see(b'Ctrl+Y confirm',b'/run\r')
         self.see(b'  coding   |',b'\x19')
+        for command in (b'/quit\r', b'/exit\r'):
+            self.see(b'Busy. Use /cancel before quitting.', command)
+            self.assertIsNone(self.proc.poll())
         self.see(b'USAGE',b'9')
         self.command('cancel')
         self.see(b'  cancelled   |')

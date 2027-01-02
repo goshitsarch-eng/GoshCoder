@@ -32,15 +32,20 @@ fn countedTurn(input u64, output u64, total u64, seq u64) bool {
 
 // OpenCode 1.19.6 omits identity from normal step frames and separates
 // reasoning and both cache counts from ordinary input and output.
-fn opencodeMetric(&part json.Object, seq u64) bool {
+fn opencodeMetric(&part json.Object, seq u64, modern bool) bool {
     var info = match clientField(&part, "tokens") { Object(data): data _: { return false } }
     const input = clientCount(&info, "input") else { return false }
     const output = clientCount(&info, "output") else { return false }
     const thoughts = clientCount(&info, "reasoning") else { return false }
-    const total = clientCount(&info, "total") else { return false }
     var cache = match clientField(&info, "cache") { Object(data): data _: { return false } }
     const reads = clientCount(&cache, "read") else { return false }
     const writes = clientCount(&cache, "write") else { return false }
+    // OpenCode 2 can omit total. Still check any supplied value.
+    var total = input + reads + writes + output + thoughts
+    if const field = info.Take("total") {
+        const n = countValue($field) else { return false }
+        total = n
+    } else if !modern return false
     countedTurn(input + reads + writes, output + thoughts, total, seq)
 }
 
@@ -57,6 +62,7 @@ fn opencodeFields(&fields json.Object, model String) bool {
 }
 
 struct opencodeTurn {
+    modern bool = false
     session String = ""
     message String = ""
     answer String = ""
@@ -85,13 +91,14 @@ fn opencodeFrame(&state opencodeTurn, &fields json.Object, model String, seq u64
         return text.Trim(state.answer) != ""
     }
     if kind != "step_finish" || subtype != "step-finish" ||
-        clientText(&part, "reason") != "stop" || !opencodeMetric(&part, seq) return false
+        clientText(&part, "reason") != "stop" ||
+        !opencodeMetric(&part, seq, state.modern) return false
     state.done = true
     true
 }
 
-fn opencodeResult(raw String, model String, seq u64) String {
-    var turn = opencodeTurn {}
+fn opencodeResult(raw String, model String, seq u64, modern bool) String {
+    var turn = opencodeTurn { modern = modern }
     for line in split.Lines(raw) {
         if line == "" continue
         if turn.done return ""

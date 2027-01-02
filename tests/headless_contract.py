@@ -186,6 +186,13 @@ def isolate():
             if name=='vibe' and (exe.parent.parent/'pyvenv.cfg').exists():
                 mount=exe.parent.parent
                 cmd+=['--ro-bind',mount,mount]
+                if mount.parts[-5:] == ('.local', 'share', 'uv', 'tools', 'mistral-vibe'):
+                    interpreter = (mount/'bin/python').resolve(strict=True)
+                    runtime = interpreter.parent.parent
+                    if (runtime.parent == mount.parent.parent/'python' and
+                            runtime.name.startswith('cpython-') and interpreter.parent.name == 'bin'
+                            and interpreter.name.startswith('python3.')):
+                        cmd+=['--ro-bind',runtime,runtime]
                 path=str(exe)
             else:
                 path='/bin-'+name

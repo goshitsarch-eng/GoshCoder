@@ -57,7 +57,7 @@ def build(cc, output):
 
 
 def package(app, dest):
-    name = 'goshcoder-' + (ROOT/'VERSION').read_text().strip() + '-dev-windows-amd64'
+    name = 'goshcoder-' + (ROOT/'VERSION').read_text().strip() + '-windows-amd64'
     dest.mkdir(parents=True, exist_ok=True)
     result = dest/(name+'.zip')
     with tempfile.TemporaryDirectory(dir=dest) as work:

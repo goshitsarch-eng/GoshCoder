@@ -45,10 +45,8 @@ fn checkFoundation(config String, path String, role String, input String) outcom
     if role != "verify" || paired() || !text.EndsWith(scope(), ".fn") return failed()
     const parts = split.Fields(config)
     if len(parts) != 3 || parts[0] != "@foundation-check" return failed()
-    const compiler = fs.Canonicalize(parts[1]) else { return failed() }
-    if compiler != parts[1] || text.ByteLen(parts[2]) != 64 return failed()
-    const sum = execute("/usr/bin/shasum", ["-a", "256", text.Copy(compiler)], 15000)
-    if sum.code != 0 || !text.StartsWith(sum.body, parts[2] + " ") return failed()
+    const compiler = verifyInstalledPin(parts[1] + " " + parts[2])
+    if compiler == "" return failed()
     const source = path + ".fn"
     if !write(source, input) return failed()
     if hostPlatform() != 1 return linuxBinary(compiler, source, true)

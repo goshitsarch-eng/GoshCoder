@@ -143,8 +143,7 @@ fn editHint(ui screen) String {
 fn wizardHint(ui screen) String {
     if ui.notice != "" return text.Copy(ui.notice)
     if ui.mode == "confirm" return "Ctrl+S save and exit  /  Esc cancel"
-    if ui.mode == "edit" && ui.lossy return "ASCII only, max 512. Ctrl+U to reset."
-    if ui.mode == "edit" return "Enter apply  Ctrl+U clear  Esc cancel"
+    if ui.mode == "edit" return wizardEditHint(ui)
     if ui.mode == "picker" return "Up/down select  Enter choose  Esc back"
     if ui.form.base == "" return "Open a private mission workspace."
     if ui.form.previous == "" return "Read only  /  j/k scroll  Esc back"
@@ -158,14 +157,22 @@ fn wizardHint(ui screen) String {
     "Enter edit   Tab next   Shift+Tab back   1-9 jump   j/k scroll   Esc back"
 }
 
+fn wizardEditHint(ui screen) String {
+    if ui.lossy return "ASCII only, max 512. Ctrl+U to reset."
+    if installedEditor(ui) return "Model then Ctrl+F find client   Enter apply   Esc cancel"
+    "Enter apply  Ctrl+U clear  Esc cancel"
+}
+
 fn wizardRow(ui screen, c String, i u64, value String, width u64) String {
     if ui.mode == "picker" {
         if i >= pickerCount(ui.form) return paint(c, baseBg) + cell("", width)
         const bg = if i == ui.provider { focusBg } else { baseBg }
         const marker = if i == ui.provider { " > " } else { "   " }
         const fg = if i == ui.provider { aqua } else { light }
+        const tag = adapterAt(i)
+        const found = if text.Contains(ui.foundClients, " " + tag + " ") { "  found" } else { "" }
         return paint(c, bg) + paint(c, fg) + cell(marker + protocolLabel(i), 25) +
-            paint(c, faint) + cell(adapterAt(i), width - 25)
+            paint(c, faint) + cell(tag + found, width - 25)
     }
     const selected = ui.stepNo != 8 && i == ui.field
     const header = value != "" && text.Upper(value) == value
