@@ -6,9 +6,9 @@
         throw 'Use x64 PowerShell on Windows x64.'
     }
 
-    $version = '4.0.0'
+    $version = '4.1.0'
     $name = "goshcoder-$version-windows-amd64"
-    $expected = '7717f4667f4de1d3d8807f0fb42e53c0c4b3c86d180a4b87518fe853b08f30ac'
+    $expected = '537826fdcdfd13d5d05924312e1a73e7984e36fc51eb60ae6da3a68bbe4249f3'
     $url = "https://github.com/goshitsarch-eng/GoshCoder/releases/download/v$version/$name.zip"
     $base = Join-Path $env:LOCALAPPDATA 'Programs/GoshCoder'
     $dest = Join-Path $base $version

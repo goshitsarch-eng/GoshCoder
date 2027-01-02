@@ -6,15 +6,38 @@ GoshCoder works in a private copy of a committed Git revision. Use the wizard to
 
 ## Installation
 
-[Install GoshCoder](../INSTALL.md) and run `goshcoder version` to confirm version 4.0.0. Use `goshcoder doctor` to check local prerequisites. The command line interface (CLI) and the dashboard use the same mission records.
+[Install GoshCoder](../INSTALL.md) and run `goshcoder version` to confirm version 4.1.0. Use `goshcoder doctor` to check local prerequisites. The command line interface (CLI) and the dashboard use the same mission records.
 
 ## Common tasks
 
-To get started, [choose a connection](#choose-a-connection) and [set spending limits](#set-spending-limits). For an existing mission, [inspect decisions](#inspect-decisions-and-evidence), [pause and resume](#pause-and-resume) or [browse archived missions](#browse-archived-missions).
+To get started, [create a workspace](#create-a-workspace-from-a-checkout). For direct HTTPS, [choose a connection](#choose-a-connection) and [set spending limits](#set-spending-limits). For an existing mission, [inspect decisions](#inspect-decisions-and-evidence), [pause and resume](#pause-and-resume) or [browse archived missions](#browse-archived-missions).
 
 ## Create a workspace from a checkout
 
-On Linux, start `goshcoder wizard` in a Git checkout or use `/setup` in the dashboard. The wizard copies the committed HEAD into a new private workspace. It leaves staged, unstaged and untracked files in the checkout. To start from a different branch or supply a larger scope, use the [project command](../CONFIGURATION.md).
+Run `goshcoder` from a Git checkout with at least one commit. Press **Enter** on Overview. You can also use `goshcoder wizard` or `/setup`. The wizard copies committed HEAD when you save. Staged changes, unstaged edits and untracked files stay in the checkout.
+
+![GoshCoder shows the checkout and committed revision before starting setup](screenshots/checkout.png)
+
+### Guided setup
+
+Use the arrows to choose an app, **Enter** to continue and **Esc** to go back. Press **Ctrl+U** to reset a field. **Page Up** and **Page Down** reveal long paths and messages.
+
+1. Choose the app that will plan and review as your **Lead**. Check the executable path before accepting it. Press **Tab** to see its fingerprint. Accept the suggested model with Enter or type a model ID that your account supports.
+2. Pick a different model for your **Coder**. If prompted, confirm the profile directory or enter a local port. Sign in through the app itself. Keep passwords and tokens out of the wizard.
+3. Describe the change under **Task**. Use **Ctrl+J** for a new line and **Enter** to finish.
+4. List the **Files** that may change. Enter paths relative to the checkout, separated by spaces. Type a prefix and press **Tab** to complete a unique committed filename. You can also name new files. A leading minus allows removal.
+5. Define a **Check**. Enter a test command such as `make test`. For a single file, press **Tab** to choose a content check. With a JSON file, enter a top-level key and a value such as `3`, `true` or `"ready"`. Press Tab again from the empty key field to check the entire file as exact text. Exact text includes any final newline. To require a newline, enter `@text notice.txt "Ready.\n"` in the command field.
+6. **Review** the draft. Press **1** through **7** to edit the corresponding row. **6** changes the request limit, initially 24 including retries. **7** changes the suggested folder beside your checkout. **Tab** reveals the complete policy details. Verify the read-only context as well as the files that may change.
+
+![Checking the retries field in settings.json without a shell command](screenshots/guide-key.png)
+
+Press **Ctrl+S** to save. The wizard checks the executable again before importing. It leaves existing folders alone and makes no model requests. Copy the printed command to open the private workspace and [review the next action](#navigate-the-terminal).
+
+![The six-step review lists both models, allowed files, verification rule and workspace](screenshots/project-draft.png)
+
+### Full setup
+
+Press **F** on either client list or the final review to keep your draft and open the numbered editor. Use it for direct HTTPS, additional roles, spending controls, read-only references and manual executable paths. To start from a different branch or supply a larger scope, use the [project command](../CONFIGURATION.md).
 
 On Windows x64, use local HTTP servers or direct HTTPS. The inventory can locate installed launchers. Windows cannot dispatch them. Step 6 accepts a drive path such as `C:\Work\private.git` or `C:/Work/private.git`. Enter the path without quotes, even when it contains spaces. In step 7, use a content check without WSL or [configure Debian on WSL 2](../INSTALL.md) for Bash checks. Native console editing still needs validation on Windows hardware.
 
@@ -34,11 +57,9 @@ Use Tab and Shift+Tab to change steps, or jump with a number. Page Up and Page D
 
 Open the printed workspace and run `goshcoder tui`. Review the generated policy, including read-only context, before starting. An eligible root `AGENTS.md` is preselected unless it is writable. In step 4, Ctrl+E replaces the selection. Enter a single `-` to clear it, including the root guide. Before setup, the wizard can change references, local roles, objective or request cap in a simple project policy. Source, path permissions and verification are fixed in the wizard after import. Active missions and advanced policies, including financial controls, are read-only there.
 
-![Reviewing a two-model workspace before import](screenshots/project-draft.png)
-
 ### Choose a connection
 
-In a new checkout draft, press Enter on a role. Use the arrows, **j** and **k**, or jump to local servers with **l**, HTTPS with **h** and installed clients with **i**. Press Enter on the adapter, then enter the fields in order, separated by spaces. Use the model ID that the service actually supports. Never enter a credential in the wizard.
+In [full setup](#full-setup), press Enter on a role. Use the arrows, **j** and **k**, or jump to local servers with **l**, HTTPS with **h** and installed clients with **i**. Press Enter on the adapter, then enter the fields in order, separated by spaces. Use the model ID that the service actually supports. Never enter a credential in the wizard.
 
 | Connection | Fields |
 | --- | --- |
@@ -53,11 +74,21 @@ In a new checkout draft, press Enter on a role. Use the arrows, **j** and **k**,
 | GitHub Copilot CLI on Linux | Model, executable path, SHA-256 and absolute path to `.copilot` or a loopback server port |
 | [Additional Linux clients](../PROVIDERS.md#additional-linux-clients) | Model, executable path, SHA-256 and the supported vendor directory or port. OpenCode accepts `local/MODEL` and a port. OpenCode 2 also supports `openrouter/VENDOR/MODEL` and a profile. |
 
-The picker marks executables it detects as **found**. For installed clients, type the model ID and press **Ctrl+F** to fill in the executable path and SHA-256. Add the profile or port if needed. Press Enter to apply and review the full pin before saving. You can also enter these fields manually. Use canonical paths without spaces. Sign in with the vendor directly if required. Ctrl+S checks the executable hash before importing. Reusing a client requires the same pin and profile for all roles. The picker cannot verify account access, model availability or subscription terms. Consult the [client requirements](../PROVIDERS.md) before planning.
+### Choose an installed client
+
+In [guided setup](#guided-setup), GoshCoder finds installed clients and fills in the executable path and SHA-256 fingerprint. Together they identify the copy you reviewed. Select only an app you trust. Choosing a different model never requires typing a fingerprint.
+
+If Codex and OpenCode are both available, Codex comes first for Lead and OpenCode is highlighted for Coder. The editable suggestions are `gpt-6-luna` and `openrouter/amazon/ergo-1.0`. The OpenCode suggestion requires OpenCode 2 and an OpenRouter account. For a local OpenCode model, use `local/MODEL` and the port when asked.
+
+In **full setup**, press **i** in the provider list. Select a client marked **found**, type just the model ID and press **Enter** to find it. Review the path and fingerprint. Add any requested profile path or local port, then press Enter again to apply. **Ctrl+F** also starts lookup. If the client is missing, run `goshcoder clients` to check the path. Manual entries follow the table above and need canonical, absolute paths without spaces.
+
+If version 4.0.0 asks you to pin an executable after you type the model, press **Ctrl+F** and then **Enter**, or [upgrade with curl](../INSTALL.md#install-or-upgrade-with-curl).
+
+Looking up the executable does not run the client. **Ctrl+S** checks the fingerprint again before importing. Use the same executable and profile for every role that uses that client. Sign in with the vendor directly if required. The picker cannot verify account access, model availability or subscription terms. Consult the [client requirements](../PROVIDERS.md) before planning.
 
 ### Set spending limits
 
-Direct HTTPS adapters are experimental. Set an account-side spending limit, then press **Ctrl+B** in step 5. Enter a mission cap followed by a reservation per call for the Lead, Coder and any separate Reviewer or Arbitrator. The editor shows the roles in order. Amounts are integer millionths of a US dollar. Give each HTTPS role a positive reservation. The default Reviewer and Arbitrator share the Lead's allocation.
+Direct HTTPS adapters are experimental. Set an account-side spending limit, then press **Ctrl+B** in step 5 of [full setup](#full-setup). Enter a mission cap followed by a reservation per call for the Lead, Coder and any separate Reviewer or Arbitrator. The editor shows the roles in order. Amounts are integer millionths of a US dollar. Give each HTTPS role a positive reservation. The default Reviewer and Arbitrator share the Lead's allocation.
 
 For example, `200000 50000/150000 0` allows $0.20 for the mission. Each Lead call reserves $0.05 against a $0.15 Lead cap. The local Coder is unmetered. A role without a separate cap uses the mission cap. Choose conservative amounts for your services. A reservation does not measure a vendor charge. Reconfirm reservations after changing roles. Enter `none` to clear them when no role uses direct HTTPS.
 
@@ -65,7 +96,7 @@ For example, `200000 50000/150000 0` allows $0.20 for the mission. Each Lead cal
 
 ### Advanced team
 
-Press **a** in the wizard. Tab switches between Reviewer and Arbitrator. Enter opens the provider picker for that role. Ctrl+U assigns the selected role back to the Lead. Press Esc to return, then 9 to review the full draft.
+Press **a** in [full setup](#full-setup). Tab switches between Reviewer and Arbitrator. Enter opens the provider picker for that role. Ctrl+U assigns the selected role back to the Lead. Press Esc to return, then 9 to review the full draft.
 
 | Configuration | Reviews changes | Resolves disputes |
 | --- | --- | --- |
@@ -82,7 +113,7 @@ For a known technical conflict, press **Ctrl+R** in Advanced team before importi
 
 ## Navigate the terminal
 
-Press `/` to search commands. Select one with the arrow keys and Enter. Read any confirmation and press Ctrl+Y to approve it, or Escape to return. Confirmation is bound to the displayed mission. Use `/start` for setup, `/step` for planning, then inspect the plan before `/authorize` and `/run`.
+On **Overview**, press **Enter** to preview the suggested action. **Ctrl+Y** confirms it. **Esc** cancels it. Go to the plan or diff panel to inspect the work before approving or exporting. Press `/` to search commands. Select one with the arrow keys and Enter. Confirmation is bound to the displayed mission. Use `/start` for setup, `/step` for planning, then inspect the plan before `/authorize` and `/run`.
 
 | Key | Action |
 | --- | --- |

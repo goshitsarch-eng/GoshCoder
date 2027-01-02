@@ -1,0 +1,36 @@
+schema_version: "1"
+id: goshcoder-guided-setup-410
+claim: >-
+  On Linux ARM64, guided setup records detected clients without launching
+  them, rejects a changed executable before saving and lets users edit
+  JSON checks. Enter previews the next action before confirmation.
+state: verified
+subject:
+  project: GoshCoder
+  version: "4.1.0"
+  commit: 7fafa84bebae20a1c10fc9e3f23e11470edbbe15
+  platform: Linux ARM64
+date: "2027-01-02"
+evidence:
+  - type: test
+    path: terminal-4.1.0.txt
+    command: >-
+      python3 tests/terminal.py -v
+      Terminal.test_model_enter_reviews_detected_codex_before_applying
+      Terminal.test_guide_codex_and_opencode
+      Terminal.test_guide_json_check_edits_and_invalid_values
+      Terminal.test_guide_refuses_changed_client_on_save
+      Terminal.test_guide_reopen_and_multiline_task
+      Terminal.test_dashboard_enter_only_previews_next_action
+    result: pass
+    environment: >-
+      Debian 13 ARM64 release binary built with Foundation 1.7.11, executed
+      in a pseudo-terminal on Fedora ARM64 with disposable Git workspaces.
+    limitations: >-
+      The launchers are fixtures. Vendor authentication, model access and
+      native Windows and macOS consoles remain outside these tests.
+history:
+  - from: implemented-unverified
+    to: verified
+    date: "2027-01-02"
+    reason: All six terminal tests passed with the release binary.

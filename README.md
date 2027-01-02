@@ -4,21 +4,13 @@
 
 You approve the plan before implementation. GoshCoder works from a private copy of a committed revision. You can export the reviewed result to a new local branch without switching your checkout or pushing to a remote.
 
-[Install](#install) · [Use your own project](#use-your-own-project) · [Try it without a model](#try-it-without-a-model) · [Command reference](docs/reference.md)
+[Install or upgrade](#install) · [Use your own project](#use-your-own-project) · [Try it without a model](#try-it-without-a-model) · [Why Foundation](#why-foundation) · [Commands](docs/reference.md)
 
-![GoshCoder reviewing a Python area calculation after the tests passed](docs/screenshots/live-overview.png)
+![GoshCoder finds installed clients and highlights Codex as the first choice for Lead](docs/screenshots/guide-start.png)
 
 ## Install
 
-[Download GoshCoder 4.0.0](https://github.com/goshitsarch-eng/GoshCoder/releases/tag/v4.0.0) or run the installer for your platform. Start with a trusted, non-sensitive repository. The installers check the archive's SHA-256 digest and the installed version. The command line interface (CLI) runs without a compiler or the Foundation software development kit (SDK).
-
-**Upgrading from 3.x or the Foundation preview?** Keep the previous binary and workspace together. Start a fresh workspace with version 4. [Install alongside an older version](INSTALL.md#install-goshcoder-400) and see [what changed](CHANGELOG.md).
-
-## Supported platforms
-
-### Debian 13 and macOS
-
-On Debian 13, install the prerequisites with `sudo apt install git curl ca-certificates bubblewrap`. Run the installer as your usual user. It selects x86-64 or ARM64 automatically.
+**Install or upgrade with the same command.** On Debian 13 or macOS 13 and later, run the following as your usual user. On Debian, first install the prerequisites with `sudo apt install git curl ca-certificates bubblewrap`. For Windows, see [PowerShell](#windows-11-x64).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/GoshCoder/main/install.sh | sh
@@ -27,7 +19,13 @@ goshcoder version
 goshcoder doctor
 ```
 
-Expect `GoshCoder 4.0.0`. If a new terminal cannot find the command, add the `export PATH` line to your shell profile. The [installation guide](INSTALL.md#install-goshcoder-400) covers custom directories and manual installation.
+Expect `GoshCoder 4.1.0`. The installer picks your processor, checks the download against its SHA-256 digest and runs the new version before switching the command. It keeps the previous version and leaves unrelated commands alone. If needed, add the `export PATH` line to your shell profile.
+
+[Download 4.1.0](https://github.com/goshitsarch-eng/GoshCoder/releases/tag/v4.1.0) or see [custom directories and upgrades](INSTALL.md#install-goshcoder-410). Finish active missions with the version that created them. Start new work from a committed revision.
+
+## Supported platforms
+
+### Debian 13 and macOS
 
 - **Debian 13** is the primary platform. Shell checks require user namespaces and the project's tools under `/usr`. Packages are available for ARM64 and x86-64.
 - **macOS 13 or later** is experimental on Apple Silicon and Intel. The packages are unnotarized and have not been tested on native Macs. Project checks require `sandbox-exec` and [explicit opt-in before setup](INSTALL.md#experimental-macos-project-checks). Checks are read-only.
@@ -42,11 +40,11 @@ goshcoder version
 goshcoder doctor
 ```
 
-The installer adds the CLI to your user PATH. Windows is experimental and has been tested under Wine. Use HTTP model connections. Exact content checks work without WSL. Bash checks require Debian on WSL 2. See the [PowerShell mission example](INSTALL.md#windows-x86-64).
+The installer adds the command line interface (CLI) to your user PATH. Windows is experimental and has been tested under Wine. Use HTTP model connections. Exact content checks work without WSL. Bash checks require Debian on WSL 2. See the [PowerShell mission example](INSTALL.md#windows-x86-64).
 
 ## Basic usage
 
-Run `goshcoder clients` to list installed tools. Run `goshcoder` in a terminal to open the dashboard. Press **/** to find a command or **?** to see keyboard shortcuts. Type `/quit` or `/exit` and press Enter to close it.
+In a Git checkout, run `goshcoder` and press **Enter** to begin. Press **/** to find a command or **?** for shortcuts. Use **q**, `/quit` or `/exit` to close the app. If you’re typing in a field, press **Esc** first. To see installed clients without running them, use `goshcoder clients`.
 
 ## Use your own project
 
@@ -58,24 +56,22 @@ Start in a Git checkout with at least one commit. The wizard reads committed `HE
 goshcoder wizard
 ```
 
-Press **Enter** to edit or apply a field and **Tab** to advance. For a first mission, leave the optional Reviewer and Arbitrator with the Lead. Here is an example for a project with a committed `settings.json` containing a numeric `retries` field.
+Use **↑** and **↓** to choose, **Enter** to accept and **Esc** to go back. Here’s a walkthrough for a project with a committed `settings.json` file.
 
-| Wizard field | What to enter |
-| --- | --- |
-| Engineering Lead and Coder | Choose two different models. For a local OpenAI-compatible Chat server, enter a real model ID and port for each role, such as `planner 11434` and `builder 11434`. |
-| Mission | Allow writes to `settings.json` only. Press **Down** and enter `Set retries to 3 and preserve every other setting.` |
-| Budget | Choose a request limit that includes retries. For direct HTTPS, use **Ctrl+B** to set spending reservations. |
-| Git permissions | Enter a new absolute workspace path outside all worktrees, such as `/home/alex/retries.git` or `C:\Work\retries.git`. The parent must exist. |
-| Verification | On Linux or Windows, enter `@json-field settings.json retries 3`. This checks the field value. Inspect the diff for other edits. |
-| Review and save | Check the models, paths, limits and verification rule. Press **Enter**, then **Ctrl+S**. |
+1. Choose your **Lead**. Select Codex if installed. Check the executable path. Accept `gpt-6-luna` with Enter if your account offers it, or type a different model ID. GoshCoder fills in the path and fingerprint for you.
+2. Pick a different model for your **Coder**. On Linux, OpenCode 2 suggests `openrouter/amazon/ergo-1.0`. Confirm the profile path only if it’s the one you want to use. You can also use two models on a local server.
+3. Describe the **Task**. Type `Set retries to 3 and preserve every other setting.`
+4. List the **Files** that may change. Type `settings.json`. **Tab** completes a unique filename from the commit.
+5. Define a **Check**. Press **Tab** for a JSON field. Type `retries`, press Enter, type `3` and press Enter. For a project with a test suite, enter a command such as `make test` instead.
+6. **Review** the draft. Check the proposed folder, models and files. Press **6** to adjust the 24-call limit, **7** to change the folder or **Tab** to see details. Press **Ctrl+S** to save. No model runs during setup.
 
-For Codex, Copilot, OpenCode, Muse Code, Grok or Mistral Vibe, press **i** in the provider list. Choose the client, type a model ID and press **Ctrl+F** to fill in the path and SHA-256. You can also [pin and test a client](PROVIDERS.md#pin-and-test-a-client) before starting a mission.
+![Reviewing Codex, OpenCode, the expected retries value and the proposed private workspace](docs/screenshots/project-draft.png)
 
-GoshCoder supports [direct HTTPS providers](PROVIDERS.md#opt-in-to-direct-https) and [installed clients on Linux](PROVIDERS.md#use-an-installed-client). Keep credentials out of the wizard. See [connection settings](docs/guide.md#choose-a-connection) for each provider's required fields. For a scripted workflow, follow the [two-model CLI example](CONFIGURATION.md).
+Press **F** on a client list or the review screen for [full setup](docs/guide.md#full-setup), including direct HTTPS, spending controls, extra reviewers and manual paths. Keep credentials out of all wizard fields. You can [test an installed client](PROVIDERS.md#pin-and-test-a-client) before a mission.
 
 ### 2. Review the plan
 
-Change into the **private workspace** printed by the wizard. Run the remaining mission commands there. Saving the wizard makes no model requests. For HTTPS, run `goshcoder team --json` to find the required credential file variables and [configure them](PROVIDERS.md#opt-in-to-direct-https) before setup.
+Change into the **private workspace** printed by the wizard. Run the remaining mission commands there. Run `goshcoder tui` and use **Enter** on Overview to see the next action. Read it before pressing **Ctrl+Y** to confirm, or press **Esc** to go back. The equivalent commands follow. For HTTPS, run `goshcoder team --json` to find the required credential file variables and [configure them](PROVIDERS.md#opt-in-to-direct-https) before setup.
 
 ```sh
 goshcoder team
@@ -106,6 +102,8 @@ goshcoder review
 ```
 
 While a run is active, open a second terminal in the same workspace and run `goshcoder tui`. Press **?** for help. Type `/quit` or `/exit` and press Enter to leave the dashboard, or press **q**. A run started in another terminal continues. Use `goshcoder tasks` for assignment progress or `goshcoder events --follow` for a live log. After an interruption, inspect `goshcoder status --json` and follow its `nextAction` guidance.
+
+![GoshCoder reviewing a Python area calculation after the tests passed](docs/screenshots/live-overview.png)
 
 ### 4. Export the result
 
@@ -149,6 +147,14 @@ git -C "$demo/project" diff main "$branch" -- answer.txt
 ```
 
 Look for `merged` and a diff changing `0` to `42`. The original `main` branch still contains `0`.
+
+## Why Foundation
+
+We chose [Foundation](https://github.com/mirkobrombin/foundation-lang) because the most important rule in GoshCoder fits directly into its type system. A proposed edit is a `candidate`. A passing check adds evidence and produces a `verified` value. Review adds the verdict. The function that integrates a change accepts only a `reviewed` value.
+
+That makes a common mistake visible during development. Pass a proposal straight to the merge function and the compiler rejects the call. Our [compiler tests](https://github.com/goshitsarch-eng/GoshCoder/blob/v4.1.0/tests/probes/check.sh) exercise that mistake. At runtime GoshCoder still checks that the approval, evidence and Git tree belong to the same change.
+
+Foundation also gives us terminal input, process control and a native executable in one toolchain. The dashboard and scripts use the same controller, so you can start in the terminal, inspect the plan from a script and come back to the same mission. Release builds run without installing the Foundation software development kit (SDK).
 
 ## Documentation
 

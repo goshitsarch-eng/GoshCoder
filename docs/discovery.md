@@ -39,7 +39,7 @@ GoshCoder validates the complete selection before saving. A case-only spelling c
 
 Mission creation preselects an eligible root `AGENTS.md`. You can also select individual guides, skills and dependencies by exact path. Inspect the contents of each file before attaching it.
 
-In step 4 of the [project wizard](guide.md#create-a-workspace-from-a-checkout), press **Ctrl+E**. The editor starts with the current selection. Enter space-separated paths such as `AGENTS.md check.py:1-2`, or a single `-` to clear all references. Press Enter to validate against the committed snapshot. An invalid edit stays in the editor. Escape keeps the previous selection. Review the new list in step 9 and save it with the rest of the policy.
+Press **F** on the client list or review screen to open [full setup](guide.md#full-setup). In step 4, press **Ctrl+E**. The editor starts with the current selection. Enter space-separated paths such as `AGENTS.md check.py:1-2`, or a single `-` to clear all references. Press Enter to validate against the committed snapshot. An invalid edit stays in the editor. Escape keeps the previous selection. Review the new list in step 9 and save it with the rest of the policy.
 
 Use the CLI for selections longer than 512 bytes or workspaces with advanced settings. The CLI appends to the existing selection.
 

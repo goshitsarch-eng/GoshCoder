@@ -23,9 +23,9 @@ For native CMake workers, run `cmake -S . -B build/worker`, `cmake --build build
 
 ## Interpret the results
 
-Run `python3 tests/terminal.py` for real terminal checks, including `/quit` and `/exit`, terminal restoration and the busy controller guard. Run `python3 tests/clients.py` for passive discovery, pinning and opt-in checks. The installed-client fixtures in `tests/installed_box.py` and `tests/headless.py` use scripted replies. See [live client checks](PROVIDERS.md#pin-and-test-a-client) before testing a vendor account.
+Run `python3 tests/terminal.py` for real terminal checks, including guided setup on a small screen, changed executables, JSON and exact text checks, confirmation of the next action, `/quit`, `/exit` and terminal restoration. Run `python3 tests/clients.py` for passive discovery, pinning and opt-in checks. The installed-client fixtures in `tests/installed_box.py` and `tests/headless.py` use scripted replies. See [live client checks](PROVIDERS.md#pin-and-test-a-client) before testing a vendor account.
 
-For a release, run `sh tests/release_install.sh /absolute/path/to/assets` on Debian 13 after collecting the archives and `SHA256SUMS`. This checks the installer pins and exercises a private installation with a simulated download, including a corrupt archive.
+For a release, run `sh tests/release_install.sh /absolute/path/to/assets` on Debian 13 after collecting the archives and `SHA256SUMS`. This checks the installer pins and exercises a private installation with a simulated download, including corrupt downloads, upgrade from a previous version, repeated installs, unrelated commands and a link changed during the download.
 
 A passing fixture establishes controller behavior against that fixture. The 100-mission run uses synthetic provider replies and reservations. The endurance test uses shell programs for the two roles. The self-test uses simulated models on a disposable copy of the actual packager. Neither measures vendor quality or prices.
 

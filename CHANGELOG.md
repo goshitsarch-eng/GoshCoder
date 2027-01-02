@@ -1,5 +1,30 @@
 # Release notes
 
+## 4.1.0 (2027-01-02)
+
+### Summary
+
+Press Enter in a Git checkout to start a [six-step wizard](docs/guide.md#create-a-workspace-from-a-checkout). It finds installed clients, walks through the task and check, and suggests a private workspace. Review everything before saving with Ctrl+S.
+
+### Changes
+
+- Choose a detected app and confirm its model. The wizard records the executable path and SHA-256 automatically. Tab shows the details. Press **F** to switch to full setup.
+- Complete a committed filename with Tab. With one file, choose an exact text check or enter a JSON field and expected value without writing a command.
+- Press Enter on Overview to preview the next operation. Press Ctrl+Y to approve or Esc to cancel.
+- Run the same [curl installer](INSTALL.md#install-or-upgrade-with-curl) to install or upgrade. It keeps earlier versions and preserves unrelated commands.
+
+### Fixed
+
+The full provider editor now accepts a model ID followed by Enter to find the installed app. It checks the executable again before saving and reports when the file changed.
+
+### Migration
+
+Re-run the installer for the same directory. Finish existing work with its original binary. The [guide](docs/guide.md#full-setup) explains how to reach the numbered editor and advanced policy options.
+
+### Known issues
+
+A detected app may need sign-in or an updated client. Suggested models depend on the account. The request limit counts calls, and providers may charge separately. Windows and macOS remain experimental.
+
 ## 4.0.0 (2027-01-02)
 
 ### Summary
@@ -19,7 +44,7 @@ The Linux launcher now resolves the versioned Muse Code executable and supports 
 
 ### Migration
 
-Install [version 4](INSTALL.md#install-goshcoder-400) alongside previous versions. Keep any unfinished work with the binary that created it. Start new missions from committed Git revisions.
+Install [version 4](INSTALL.md#install-goshcoder-410) alongside previous versions. Keep any unfinished work with the binary that created it. Start new missions from committed Git revisions.
 
 ### Known issues
 

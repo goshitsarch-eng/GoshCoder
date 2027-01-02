@@ -2,7 +2,7 @@
 
 ## Supported versions
 
-Include the exact output of `goshcoder version` in a report. The current release is 4.0.0. Identify older releases and Foundation previews explicitly because their routing and workspace formats differ.
+Include the exact output of `goshcoder version` in a report. The current release is 4.1.0. Identify older releases and Foundation previews explicitly because their routing and workspace formats differ.
 
 ## Reporting a vulnerability
 

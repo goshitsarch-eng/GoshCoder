@@ -12,7 +12,7 @@ In the [interactive terminal](guide.md#navigate-the-terminal), use `/quit` or `/
 | `mission WORKSPACE REF OBJECTIVE CHECK LEAD CODER PATH...` | Create a private bare snapshot and policy. See [project setup](../CONFIGURATION.md). |
 | `team [--json]`, `providers [--json]`, `models [--json]` | Show configured routes and role reuse. |
 | `catalog DATA_DIRECTORY PROVIDER MODEL` | Look up bundled metadata. Availability depends on the service. |
-| `wizard`, `tui` | Create a private project from committed HEAD, edit simple settings or open the dashboard. |
+| `wizard`, `tui` | Start [guided setup](guide.md#guided-setup) from committed HEAD or open the dashboard. Press **F** on a client list or review to open full setup. |
 | `discover [--json]`, `discover search TEXT [PATH]`, `discover show PATH` | Inspect project files without calling a model. |
 | `discover instructions`, `discover attach PATH...`, `discover clear` | Choose [read-only context](discovery.md) before setup. |
 | `attach NAME [ABSOLUTE_FILE]` | Copy a small operator-supplied text document into private policy before setup. Without a path, read standard input. |

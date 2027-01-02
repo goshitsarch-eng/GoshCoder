@@ -1,0 +1,11 @@
+test_model_enter_reviews_detected_codex_before_applying (__main__.Terminal.test_model_enter_reviews_detected_codex_before_applying) ... ok
+test_guide_codex_and_opencode (__main__.Terminal.test_guide_codex_and_opencode) ... ok
+test_guide_json_check_edits_and_invalid_values (__main__.Terminal.test_guide_json_check_edits_and_invalid_values) ... ok
+test_guide_refuses_changed_client_on_save (__main__.Terminal.test_guide_refuses_changed_client_on_save) ... ok
+test_guide_reopen_and_multiline_task (__main__.Terminal.test_guide_reopen_and_multiline_task) ... ok
+test_dashboard_enter_only_previews_next_action (__main__.Terminal.test_dashboard_enter_only_previews_next_action) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 3.220s
+
+OK

@@ -388,7 +388,14 @@ a mission can wait for the current call. Each call starts fresh.
 
 ### Pin and test a client
 
-From a private workspace **before setup**, run `goshcoder clients` and
+The [guided wizard](docs/guide.md#guided-setup) records the executable path and
+SHA-256 fingerprint for you. Select a detected client, check the path, then
+confirm a model. Use Tab for the fingerprint. The wizard only suggests a
+profile when its directory exists. Use a dedicated profile that you trust.
+Once saved, you can go straight to `goshcoder clients probe codex` in the
+private workspace if you chose Codex.
+
+For manual setup, run `goshcoder clients` in a private workspace **before setup** and
 review the executable you intend to trust. These commands pin Codex,
 inspect the pinned executable, then send a small test to the specified model.
 

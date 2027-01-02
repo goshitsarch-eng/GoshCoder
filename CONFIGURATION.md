@@ -2,6 +2,8 @@
 
 Run these commands from a Git checkout on Linux. Only committed source is copied. Existing remotes, staged changes and untracked files stay in the original checkout. Use an absolute path to the installed executable or put it on PATH.
 
+For an interactive start, run `goshcoder` and press **Enter** to open [guided setup](docs/guide.md#guided-setup). The commands below show how to create a workspace from a script or a branch other than HEAD.
+
 ## Configure the team and scope
 
 This example assumes a Python repository on branch `trunk` with `shapes.py` defining `area(width, height)` and a failing `check.py`. It uses two locally served Qwen2.5-Coder-Instruct models, 3B for planning and review and 1.5B for implementation. Configure your servers to advertise these exact aliases or substitute their actual IDs and ports. Use only trusted, unmetered local endpoints.

@@ -1,23 +1,38 @@
 # Install GoshCoder
 
-GoshCoder 4.0.0 is a terminal application written in Foundation. Debian 13 on ARM64 and x86-64 is the primary target. Linux project verification requires user namespaces, bubblewrap, a merged `/usr` installation and the selected project tools under `/usr`. Project checks on macOS are experimental and read-only. See the [Windows x86-64 instructions](#windows-x86-64) for the portable ZIP.
+GoshCoder 4.1.0 is a terminal application written in Foundation. Debian 13 on ARM64 and x86-64 is the primary target. Linux project verification requires user namespaces, bubblewrap, a merged `/usr` installation and the selected project tools under `/usr`. Project checks on macOS are experimental and read-only. See the [Windows x86-64 instructions](#windows-x86-64) for the portable ZIP.
 
-## Install GoshCoder 4.0.0
+## Install GoshCoder 4.1.0
 
-The [terminal commands](README.md#install) fetch the [4.0.0 release](https://github.com/goshitsarch-eng/GoshCoder/releases/tag/v4.0.0). Both installers select the Foundation package for your platform and verify its SHA-256 digest before extraction. To review the scripts before running them, open [install.sh](https://github.com/goshitsarch-eng/GoshCoder/blob/main/install.sh) or [install.ps1](https://github.com/goshitsarch-eng/GoshCoder/blob/main/install.ps1) on GitHub. For a manual installation compare the download with the release's `SHA256SUMS` and extract the archive.
+The [terminal commands](README.md#install) fetch the [4.1.0 release](https://github.com/goshitsarch-eng/GoshCoder/releases/tag/v4.1.0). Both installers select the Foundation package for your platform and verify its SHA-256 digest before extraction. To review the scripts before running them, open [install.sh](https://github.com/goshitsarch-eng/GoshCoder/blob/main/install.sh) or [install.ps1](https://github.com/goshitsarch-eng/GoshCoder/blob/main/install.ps1) on GitHub. For a manual installation compare the download with the release's `SHA256SUMS` and extract the archive.
 
-When upgrading, keep older binaries and their workspaces together. Version 4 uses the Foundation controller and a private mission workspace. Start a new workspace from committed HEAD. Earlier journals and settings have no guaranteed upgrade path.
+### Install or upgrade with curl
 
-On Debian 13 and macOS, run as an ordinary user with curl, tar and either sha256sum or shasum. The script keeps the files under `~/.local/share/goshcoder/` and links the executable into `~/.local/bin`. It leaves shell startup files alone. If needed, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. If the installer finds a conflicting command, it stops. Choose a separate directory and put it first on PATH.
+On Debian 13 and macOS, use the same command for a fresh install or an upgrade. Run it as your usual user with curl, tar, awk and either sha256sum or shasum available.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/GoshCoder/main/install.sh | sh
+goshcoder version
+```
+
+The installer checks the download and starts the new binary to verify its version. It stores each release in its own directory under `~/.local/share/goshcoder/`. On an upgrade it replaces the `~/.local/bin/goshcoder` link in one step. If verification fails, the old command still works. On a first install you may need `export PATH="$HOME/.local/bin:$PATH"` in your shell profile. The installer leaves shell startup files alone.
+
+Finish a running mission with the version that created it. You can still run that version by its full path, printed during an upgrade. For example, on Linux ARM64 use `"$HOME/.local/share/goshcoder/goshcoder-4.0.0-debian13-arm64/goshcoder" version`. Keep older workspaces with their original binaries. For a new mission, start from committed HEAD.
+
+**Keeping existing command?** The installer preserves regular files, unrelated links and newer versions. To put GoshCoder elsewhere, choose another directory and place it first on PATH. If you originally used `--dir`, use the same option again to upgrade that command.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/GoshCoder/main/install.sh | sh -s -- --dir "$HOME/.local/foundation-bin"
 export PATH="$HOME/.local/foundation-bin:$PATH"
 ```
 
-On Windows, run x64 PowerShell as your usual user. The script installs under `%LOCALAPPDATA%\Programs\GoshCoder\4.0.0` and adds that directory to the current session and user PATH. See the [Windows setup requirements](#windows-x86-64).
+### Install with PowerShell
 
-Run `goshcoder version` and expect `GoshCoder 4.0.0`. Use `goshcoder doctor` to check runtime dependencies. Linux shell checks need Git, bubblewrap and the project tools. The macOS packages target macOS 13 or later. They are experimental and have no Apple notarization.
+On Windows, run x64 PowerShell as your usual user. The script installs under `%LOCALAPPDATA%\Programs\GoshCoder\4.1.0` and adds that directory to the current session and user PATH. See the [Windows setup requirements](#windows-x86-64).
+
+### Verify your installation
+
+Run `goshcoder version` and expect `GoshCoder 4.1.0`. Use `goshcoder doctor` to check runtime dependencies. Linux shell checks need Git, bubblewrap and the project tools. The macOS packages target macOS 13 or later. They are experimental and have no Apple notarization.
 
 ## Build from source
 
@@ -30,11 +45,11 @@ make build
 ./goshcoder version
 ```
 
-Expect `foundationc 1.7.11` and `GoshCoder 4.0.0`. A namespace error means your host cannot provide the required isolation. Use a supported host with user namespaces enabled.
+Expect `foundationc 1.7.11` and `GoshCoder 4.1.0`. A namespace error means your host cannot provide the required isolation. Use a supported host with user namespaces enabled.
 
 ## Windows x86-64
 
-The portable ZIP contains a Windows executable, data, licenses and manuals. The 4.0.0 executable completed a two-model test mission, revision, verification, review and export under Wine with Git for Windows and curl. Native console editing, Ctrl+Break, NTFS durability, credential ACLs and WSL isolation require native qualification. Use a non-sensitive evaluation repository. No installer, services or elevation are required to unpack it.
+The portable ZIP contains a Windows executable, data, licenses and manuals. The 4.1.0 executable completed a two-model test mission, revision, verification, review and export under Wine with Git for Windows and curl. Native console editing, Ctrl+Break, NTFS durability, credential ACLs and WSL isolation require native qualification. Use a non-sensitive evaluation repository. No installer, services or elevation are required to unpack it.
 
 Use a Windows 11 x64 installation on C with Git for Windows at `C:\Program Files\Git` and the system curl. Check the SHA-256 digest against the sidecar before extracting. From PowerShell in the extracted directory, run the following.
 
@@ -100,7 +115,7 @@ Run `make dev-package` to verify a local package and write an unsigned archive a
 
 ```sh
 cd build/packages
-name=goshcoder-4.0.0-debian13-amd64
+name=goshcoder-4.1.0-debian13-amd64
 sha256sum -c "$name.tar.gz.sha256"
 tar -xzf "$name.tar.gz"
 ./"$name"/goshcoder --help
@@ -118,7 +133,7 @@ For example, to inspect and try the amd64 package as an ordinary user, run these
 
 ```sh
 cd build/packages
-file=goshcoder_4.0.0_amd64.deb
+file=goshcoder_4.1.0_amd64.deb
 sha256sum -c "$file.sha256"
 dpkg-deb --info "$file"
 prefix=$(mktemp -d)
