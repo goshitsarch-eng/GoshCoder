@@ -2,6 +2,21 @@
 
 The current preview has been built and exercised on Debian 13 x86-64 as a non-root user. Linux project verification requires user namespaces, bubblewrap, a merged `/usr` installation and the selected project tools under `/usr`. A Linux ARM64 cross-build passed version and help checks under QEMU. Native ARM64 and macOS execution remain unverified. The experimental macOS project verifier requires explicit opt-in and supports read-only checks. A portable Windows x86-64 build is available for evaluation. See [Windows x86-64](#windows-x86-64).
 
+## Install the Foundation preview
+
+The [terminal commands](README.md#install) fetch the [0.1.1-dev release](https://github.com/goshitsarch-eng/GoshCoder/releases/tag/v0.1.1-dev). The older Rust release has a higher version number. Both scripts explicitly select the Foundation package. To review the scripts before running them, open [install.sh](https://github.com/goshitsarch-eng/GoshCoder/blob/main/install.sh) or [install.ps1](https://github.com/goshitsarch-eng/GoshCoder/blob/main/install.ps1) on GitHub. For a manual installation compare the download with the release's `SHA256SUMS` and extract the archive.
+
+On Debian 13 and macOS, run as an ordinary user with curl, tar and either sha256sum or shasum. The script keeps the files under `~/.local/share/goshcoder/` and links the executable into `~/.local/bin`. It leaves shell startup files alone. If needed, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. If an older command already occupies that location, the installer stops. To keep both, choose a separate directory and put it first on PATH.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/GoshCoder/main/install.sh | sh -s -- --dir "$HOME/.local/foundation-bin"
+export PATH="$HOME/.local/foundation-bin:$PATH"
+```
+
+On Windows, run x64 PowerShell as your usual user. The script installs under `%LOCALAPPDATA%\Programs\GoshCoder\0.1.1-dev` and adds that directory to the current session and user PATH. See the [Windows setup requirements](#windows-x86-64).
+
+Run `goshcoder version` and expect `GoshCoder 0.1.1-dev`. Use `goshcoder doctor` to check runtime dependencies. Linux shell checks need Git, bubblewrap and the project tools. The macOS packages are experimental and have not been notarized.
+
 ## Build from source
 
 On Linux, install Git, Bash, GNU Make, GCC, Python 3.13, curl, shasum, diff, grep, coreutils, CA certificates and bubblewrap. On Debian the packages include `build-essential git python3 curl libdigest-sha-perl diffutils grep coreutils ca-certificates bubblewrap`. For CMake workers use CMake 3.22 or newer. Install [Foundation SDK 1.7.11](https://github.com/mirkobrombin/foundation-lang/releases/tag/v1.7.11) for your host. Verify the release checksum and put the extracted SDK's `bin` directory on PATH. Keep the rest of the SDK beside it.

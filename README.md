@@ -8,13 +8,24 @@ GoshCoder runs a coding mission from your terminal. An Engineering Lead makes a 
 
 ## Install
 
-Install [Foundation SDK 1.7.11](https://github.com/mirkobrombin/foundation-lang/releases/tag/v1.7.11) and the [build prerequisites](INSTALL.md). From this checkout, run the following commands as an ordinary user.
+Install the [Foundation rewrite, 0.1.1-dev](https://github.com/goshitsarch-eng/GoshCoder/releases/tag/v0.1.1-dev), without a compiler. The installers check the package SHA-256 before extracting it and run the installed CLI to verify its version.
+
+**Debian 13 or macOS, x86-64 or ARM64**
 
 ```sh
-make build
-./goshcoder doctor
-./goshcoder version
+curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/GoshCoder/main/install.sh | sh
+export PATH="$HOME/.local/bin:$PATH"
+goshcoder version
 ```
+
+**Windows x64 PowerShell**
+
+```powershell
+irm https://raw.githubusercontent.com/goshitsarch-eng/GoshCoder/main/install.ps1 | iex
+goshcoder version
+```
+
+Read the [installation notes](INSTALL.md) for prerequisites, experimental platform limits and [building from source](INSTALL.md#build-from-source). The offline example below uses a source checkout built with `make build`.
 
 ## Try a mission offline
 
