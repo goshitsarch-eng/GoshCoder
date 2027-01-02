@@ -1,5 +1,9 @@
 # Release notes
 
+## 0.1.1-dev
+
+The CLI and Context7 client now report the same development version from a shared constant.
+
 ## 0.1.0-dev
 
 This private preview supports a two-model engineering team, an optional separate reviewer and arbitrator, Git snapshot missions, multi-file proposals, baseline checks, ordered checkpoints and export to a new local branch. The terminal includes a multiline objective editor, exchange history, pause and resume controls. Direct HTTPS routes and the Codex and Claude Code adapters are experimental.

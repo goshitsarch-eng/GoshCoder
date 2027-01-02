@@ -13,7 +13,7 @@ make build
 ./goshcoder version
 ```
 
-Expect `foundationc 1.7.11` and `GoshCoder 0.1.0-dev`. A namespace error means your host cannot provide the required isolation. Use a supported host with user namespaces enabled.
+Expect `foundationc 1.7.11` and `GoshCoder 0.1.1-dev`. A namespace error means your host cannot provide the required isolation. Use a supported host with user namespaces enabled.
 
 ## Windows x86-64
 
@@ -83,7 +83,7 @@ Run `make dev-package` to verify a local package and write an unsigned archive a
 
 ```sh
 cd build/packages
-name=goshcoder-0.1.0-dev-debian13-amd64
+name=goshcoder-0.1.1-dev-debian13-amd64
 sha256sum -c "$name.tar.gz.sha256"
 tar -xzf "$name.tar.gz"
 ./"$name"/goshcoder --help
@@ -101,7 +101,7 @@ For example, to inspect and try the amd64 package as an ordinary user, run these
 
 ```sh
 cd build/packages
-file=goshcoder_0.1.0~dev_amd64.deb
+file=goshcoder_0.1.1~dev_amd64.deb
 sha256sum -c "$file.sha256"
 dpkg-deb --info "$file"
 prefix=$(mktemp -d)

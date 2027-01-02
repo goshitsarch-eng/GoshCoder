@@ -4,6 +4,7 @@ import json
 import platform
 import threading
 import unittest
+from pathlib import Path
 
 import discovery
 
@@ -88,6 +89,9 @@ class Context7(unittest.TestCase):
         self.cli(*self.args)
         self.assertEqual([r['method'] for _, _, r in self.server.calls],
                          ['initialize', 'notifications/initialized', 'tools/call'])
+        release = Path('VERSION').read_text().strip() + '-dev'
+        self.assertEqual(self.server.calls[0][2]['params']['clientInfo'],
+                         {'name': 'goshcoder', 'version': release})
         for path, headers, req in self.server.calls:
             self.assertEqual(path, '/mcp')
             self.assertEqual(headers['MCP-Protocol-Version'], VERSION)

@@ -3,6 +3,8 @@ import std.parse
 import std.split
 import std.text
 
+const appVersion = "0.1.1-dev"
+
 fn help() i32 {
     print("GoshCoder   |   Local engineering missions")
     print("  mission /ABSOLUTE/NEW/WORKSPACE REF OBJECTIVE CHECK LEAD CODER PATH...")
@@ -111,7 +113,7 @@ fn query(args [String]) i32 {
     }
     if args[0] == "usage" return inspect("usage")
     if args[0] == "--version" || args[0] == "version" {
-        print("GoshCoder 0.1.0-dev")
+        print("GoshCoder " + appVersion)
         return 0
     }
     if args[0] == "--help" || args[0] == "help" return help()

@@ -77,7 +77,7 @@ fn mcpResult(raw String, id String) Option<own json.Object> {
 fn mcpStart(port u64) bool {
     const hello = "{\"jsonrpc\":\"2.0\",\"id\":\"init\",\"method\":\"initialize\"," +
         "\"params\":{\"protocolVersion\":" + quote(mcpVersion) + ",\"capabilities\":{}," +
-        "\"clientInfo\":{\"name\":\"goshcoder\",\"version\":\"0.1.0-dev\"}}}"
+        "\"clientInfo\":{\"name\":\"goshcoder\",\"version\":" + quote(appVersion) + "}}}"
     const root = mcpResult(mcpPost(port, hello, false), "init") else { return false }
     var fields = root
     if rpcString(&fields, "protocolVersion") != mcpVersion return false
