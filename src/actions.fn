@@ -35,6 +35,27 @@ fn operationLabel(index u64) String {
     pageName(index)
 }
 
+// Enter opens the same review as the slash command. It cannot queue work.
+fn suggestedAction(ui screen, s state) u64 {
+    if ui.mode != "home" || ui.page != 0 || ui.busy || ui.form.source != "" return 0
+    if s.id == "" {
+        if ui.form.base != "" && !exists("mission") && projectMode() return 11
+        return 0
+    }
+    if actionBlocker(s) != "" return 0
+    if paused(s) return 18
+    match s.phase {
+        "setup" | "amended": 12
+        "planned": 13
+        "authorized" | "revision" | "approved" | "milestone" | "disputed": 14
+        "generated" | "verified": 12
+        "checkpoint": 15
+        "plan-pending" | "review-pending": 18
+        "merged": if projectMode() { 19 } else { 0 }
+        _: 0
+    }
+}
+
 fn chooseCommand(&ui screen) void {
     const cmd = operationLabel(ui.menu)
     ui.mode = "home"
@@ -94,9 +115,16 @@ fn actionText(ui screen, s state) String {
             "\n\nExport accepted work before archiving. This ends active access to the mission."
     }
     if cmd == "setup" return heading + setupDetails()
+    if cmd == "step" && (s.phase == "setup" || s.phase == "amended") {
+        return heading + "Run the baseline check and ask the Lead for a plan.\n" +
+            "This sends selected files and check output. Model charges may apply.\n" +
+            "You can review the plan before authorizing changes.\n\n" +
+            fieldLabel("Lead", identity("lead")) + "\n" + assignmentScope()
+    }
     if cmd == "authorize" {
         if s.phase != "planned" return "A planned mission is required. Press Esc to return."
-        return heading + "Includes local integration into main.\n\n" + activePlan(s)
+        return heading + "Allow changes to main in the private workspace. No push.\n\n" +
+            activePlan(s)
     }
     if cmd == "pause" return heading + "Keep this mission resumable. Continue with /resume."
     if cmd == "cancel" return heading + "The current child may run until its deadline."

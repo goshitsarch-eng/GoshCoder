@@ -157,7 +157,8 @@ fn paletteLines(ui screen, c String, width u64, rows u64) String {
 fn helpText() String {
     const providers = if hostPlatform() == 3 { "l Local   h HTTPS\n" }
     else { "l Local   h HTTPS   i Installed clients\n" }
-    "DASHBOARD\n\n1 Overview    2 Plan        3 Diff\n" +
+    "DASHBOARD\n\nEnter   Review the next action on Overview\n" +
+        "1 Overview    2 Plan        3 Diff\n" +
         "4 Tests       5 Review      6 Events\n" +
         "7 Config      8 Activity    9 Usage\n\n" +
         "/ Commands    w Team setup  b Sidebar\n" +
@@ -177,6 +178,8 @@ fn helpText() String {
         "Use /start, /step, /authorize and /run.\n" +
         "The dashboard follows the mission journal.\n\n" +
         "CHECKOUT WIZARD\n" +
+        "Enter choose   Esc back   f full setup\n" +
+        "Review   1-7 edit   Ctrl+S save\n" +
         "a Advanced team    Ctrl+R require objection\n" +
         providers +
         "Ctrl+E Read-only paths    Ctrl+T Group paths\n" +
@@ -191,17 +194,19 @@ fn panelText(ui screen, s state) String {
     if ui.mode == "action" return actionText(ui, s)
     if ui.mode == "menu" return ""
     if ui.form.source != "" {
-        const routes = if hostPlatform() == 3 { "local APIs or HTTPS." }
-        else { "local APIs, HTTPS or installed clients." }
-        return "GET STARTED\n\nOpen /setup to create a private workspace.\n\n" +
+        if ui.form.base == "" return "GET STARTED\n\nMake a first commit, then reopen GoshCoder."
+        return "GET STARTED\n\nPress Enter to set up a project.\n" +
+            "Choose two models, describe a task and tell GoshCoder how to check it.\n\n" +
             "SOURCE CHECKOUT\n" + ui.form.source + "\nHEAD   " + safe(ui.form.base, 12) +
             "\n\nOnly committed files are copied. Your working tree stays unchanged." +
-            "\nChoose a Lead and Coder using " + routes +
-            "\nSet paths, an objective, spending limits and a verification command." +
-            "\nSave the draft, then open the dashboard in the new workspace."
+            "\nYou review the setup before saving. No model requests during setup."
     }
     if s.id == "" {
         if exists("mission") return "Journal unavailable. Inspect the workspace before recovery."
+        if ui.suggestedAction == 11 {
+            return "GET STARTED\n\nPress Enter to review this workspace.\n" +
+                "Ctrl+Y confirms setup. You request the plan separately.\n\n" + setupDetails()
+        }
         if ui.width < 64 {
             return "GET STARTED\n\n1   /setup       Configure team\n" +
                 "2   /start       Set up workspace\n3   /step        Request a plan\n" +
@@ -237,6 +242,10 @@ fn lowerBar(ui screen, c String, width u64, top u64, total u64) String {
     var hint = "  Tab next    j/k scroll    w team    b sidebar    ? help    " + posn
     if width < 86 { hint = "  j/k scroll  w team  ? help  " + posn }
     if width < 50 { hint = "  j/k scroll  w team  ? help" }
+    if ui.suggestedAction != 0 {
+        hint = "  Enter review /" + pageName(ui.suggestedAction)
+        if width >= 64 { hint += "   / commands   ? help" }
+    }
     if ui.page == decisionsMenu { hint = "  [ ] browse   e input   l latest" }
     if ui.page == 7 { hint = "  [ ] history   End follow" }
     if ui.mode == "help" { hint = "  j/k scroll    Esc return" }
@@ -275,6 +284,7 @@ fn transportBadge(d draft) String {
 }
 
 fn mainPanel(&ui screen, c String, s state, width u64) String {
+    ui.suggestedAction = suggestedAction(ui, s)
     const side u64 = if ui.side && width >= 102 && ui.height >= 19 && s.id != "" { 33 } else { 0 }
     const left = width - side
     const rows = ui.height - 6
@@ -340,6 +350,7 @@ fn redraw(&ui screen, esc String) void {
                     mainPanel(&ui, c, initial(), width) + paint(c, "0")) return }
             mainPanel(&ui, c, s, width)
         }
+        "guide": guidePanel(&ui, c, width)
         "amend" | "ask": promptPanel(ui, c, width)
         "archives" | "record" | "restore": archivePanel(&ui, c, width)
         _: wizardPanel(&ui, c, width)
@@ -360,6 +371,7 @@ fn promptText(ui screen) String {
     if ui.mode == "menu" return "  /" + ui.input + "_"
     if ui.mode == "action" return confirmationKeys(ui.menu)
     if ui.notice != "" return "  " + ui.notice
+    if ui.form.previous == "checkout" return "  Enter start setup    / commands"
     if ui.page == decisionsMenu return "  e Evidence / reply   Esc overview"
     if ui.busy return "  Running    /pause    /cancel"
     if ui.follow return "  Following latest    Scroll up to hold"

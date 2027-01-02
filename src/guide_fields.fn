@@ -1,0 +1,81 @@
+package gosh.coder
+import std.split
+import std.text
+
+// Completion only considers the names in the pinned commit. Never grant
+// write access to a guessed file when a prefix has several matches.
+fn completeGuidePath(&ui screen) void {
+    const words = split.Fields(ui.input)
+    const prefix = if len(words) == 0 || text.EndsWith(ui.input, " ") { "" }
+    else { text.Copy(words[len(words) - 1]) }
+    var matchName = ""
+    for name in split.Lines(ui.guide.names) {
+        if !text.StartsWith(name, prefix) || !validName(name) continue
+        if matchName != "" {
+            ui.notice = "Matches " + matchName + " and " + name + ". Type more."
+            return
+        }
+        matchName = text.Copy(name)
+    }
+    if matchName == "" { ui.notice = "No match in HEAD. New files are OK." return }
+    const extra = text.Slice(matchName, text.ByteLen(prefix), text.ByteLen(matchName)) else {
+        return
+    }
+    if text.ByteLen(ui.input) + text.ByteLen(extra) > 512 {
+        ui.notice = "Path exceeds the field limit."
+        return
+    }
+    ui.input += extra
+}
+
+fn guideShortcut(&ui screen) void {
+    match ui.guide.stage {
+        "files": { completeGuidePath(&ui) }
+        "check" | "json-key" | "exact": { changeGuideCheck(&ui) }
+        "model" | "connection": { ui.guide.details = !ui.guide.details ui.offset = 0 }
+        _: {}
+    }
+}
+
+fn guideInputProblem(stage String) String {
+    match stage {
+        "task": "Describe the change you want."
+        "files": "Use project paths, like src/main.py."
+        "check": "Enter a check, like make test."
+        "exact": "Enter the complete expected text."
+        "json-key": "Type a key, like retries."
+        "json-value": "Try 3, true, false, null or \"text\"."
+        "calls": "Use a number from 3 to 1000."
+        "workspace": "Use a new folder outside the project."
+        "connection": "Enter a profile path or port."
+        _: "Type a model ID first."
+    }
+}
+
+fn guideSubmit(&ui screen) void {
+    const stage = text.Copy(ui.guide.stage)
+    const value = if ui.input == "" { text.Copy(ui.guide.suggestion) }
+    else if stage == "exact" { text.Copy(ui.input) }
+    else { text.Trim(ui.input) }
+    if value == "" { ui.notice = guideInputProblem(stage) return }
+    if stage == "model" { submitGuideModel(&ui, value) return }
+    if stage == "connection" { submitGuideConnection(&ui, value) return }
+    if stage == "json-key" { guideJsonKey(&ui, value) return }
+    if stage == "exact" || stage == "json-value" { guideContentCheck(&ui, value) return }
+    if ui.input == "" { ui.input = text.Copy(value) }
+    if !commitField(&ui) {
+        ui.notice = guideInputProblem(stage)
+        return
+    }
+    if stage == "files" && intrinsicCheck(ui.form.verify) &&
+        !contractFor(ui.form.verify, ui.form.paths) {
+        guideCheck(&ui)
+        return
+    }
+    if ui.guide.editing { guideReview(&ui) return }
+    match stage {
+        "task": { guideFiles(&ui) }
+        "files": { guideCheck(&ui) }
+        _: { guideReview(&ui) }
+    }
+}

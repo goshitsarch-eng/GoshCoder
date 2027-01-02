@@ -2,7 +2,8 @@ package gosh.coder
 
 // Offsets are viewport positions, not commands to snap to the latest event.
 fn scrollKey(&ui screen, key u64) bool {
-    const page = if ui.height > 7 { ui.height - 7 } else { 1 }
+    const page = if ui.mode == "guide" && ui.height >= 12 { guideRows(ui) }
+    else if ui.height > 7 { ui.height - 7 } else { 1 }
     match key {
         106 | downKey: { ui.offset += 1 }
         107 | upKey: { if ui.offset > 0 { ui.offset -= 1 } }

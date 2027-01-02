@@ -1,0 +1,206 @@
+package gosh.coder
+import std.split
+import std.text
+
+// The short flow and the numbered editor share one draft. Switching editors
+// never writes a policy or changes what the controller can authorize.
+struct setupGuide {
+    stage String = ""
+    choices String = ""
+    cursor u64 = 0
+    editing bool = false
+    details bool = false
+    model String = ""
+    pin String = ""
+    suggestion String = ""
+    jsonKey String = ""
+    names String = ""
+}
+
+fn startGuide(&ui screen) void {
+    ui.mode = "guide"
+    ui.guide = setupGuide {}
+    ui.foundClients = pickerClients(ui.form)
+    ui.guide.choices = guideChoices(ui.foundClients)
+    guidePick(&ui, 0)
+}
+
+fn guideMenu(ui screen) bool {
+    ui.mode == "guide" && (ui.guide.stage == "choose" || ui.guide.stage == "review")
+}
+
+fn guideField(ui screen) bool { ui.mode == "guide" && !guideMenu(ui) }
+
+fn guideStage(&ui screen, stage String, step u64) void {
+    ui.guide.stage = text.Copy(stage)
+    ui.guide.suggestion = ""
+    ui.guide.details = false
+    ui.input = ""
+    ui.field = 0
+    ui.stepNo = step
+    ui.offset = 0
+    ui.follow = false
+    ui.lossy = false
+    ui.notice = ""
+}
+
+fn fullSetup(&ui screen, key u64) void {
+    ui.mode = "wizard"
+    ui.guide = setupGuide {}
+    ui.offset = 0
+    ui.field = 0
+    ui.input = ""
+    if key == 104 || key == 105 || key == 108 {
+        enterStep(&ui)
+        if ui.mode == "picker" { pickKey(&ui, key) }
+        return
+    }
+    if key != 70 && key != 102 { wizardInput(&ui, key) }
+}
+
+fn guideTask(&ui screen) void {
+    guideStage(&ui, "task", 3)
+    ui.field = 1
+    startPrompt(&ui)
+}
+
+fn guideFiles(&ui screen) void {
+    guideStage(&ui, "files", 3)
+    ui.input = text.Replace(text.Trim(ui.form.paths), "\n", " ")
+    if ui.guide.names == "" {
+        const result = localRepository(["-C", text.Copy(ui.form.source), "ls-tree", "-r",
+                "--name-only", text.Copy(ui.form.base)])
+        if result.code == 0 { ui.guide.names = text.Copy(result.body) }
+    }
+}
+
+fn guideWorkspace(d draft) String {
+    const base = d.source + "-goshcoder"
+    if text.ByteLen(base) > 480 || safe(base, 480) != base return ""
+    for i in 1..101 {
+        const suffix = if i == 1 { "" } else { f"-${i}" }
+        const path = base + suffix + ".git"
+        if workspacePath(d.source, path) return path
+    }
+    ""
+}
+
+fn guideReview(&ui screen) void {
+    guideStage(&ui, "review", 8)
+    ui.guide.editing = false
+    if ui.form.workspace == "" { ui.form.workspace = guideWorkspace(ui.form) }
+    if ui.form.workspace == "" { guideStage(&ui, "workspace", 5) }
+}
+
+fn guideBack(&ui screen) void {
+    const stage = text.Copy(ui.guide.stage)
+    if stage == "connection" {
+        const model = text.Copy(ui.guide.model)
+        guideModel(&ui)
+        ui.guide.suggestion = text.Copy(model)
+        return
+    }
+    if stage == "model" { const step = ui.stepNo guideStage(&ui, "choose", step) return }
+    if stage == "json-value" {
+        guideStage(&ui, "json-key", 6)
+        ui.guide.suggestion = text.Copy(ui.guide.jsonKey)
+        return
+    }
+    if stage == "task" && !ui.lossy {
+        ui.prompts.held = true
+        ui.prompts.scratch = text.Copy(ui.input)
+    }
+    if ui.guide.editing { guideReview(&ui) return }
+    match stage {
+        "choose": {
+            if ui.stepNo == 0 { ui.mode = "home" ui.offset = 0 }
+            else { guidePick(&ui, 0) }
+        }
+        "task": { guidePick(&ui, 1) }
+        "files": { guideTask(&ui) }
+        "check" | "json-key" | "exact": { guideFiles(&ui) }
+        _: { guideCheck(&ui) }
+    }
+}
+
+fn guideEdit(&ui screen, choice u64) void {
+    ui.guide.editing = true
+    match choice {
+        1 | 2: { guidePick(&ui, choice - 1) }
+        3: { guideTask(&ui) }
+        4: { guideFiles(&ui) }
+        5: { guideCheck(&ui) }
+        6: { guideStage(&ui, "calls", 4) ui.guide.suggestion = text.Copy(ui.form.requests) }
+        _: { guideStage(&ui, "workspace", 5) ui.guide.suggestion = text.Copy(ui.form.workspace) }
+    }
+}
+
+fn guideProblem(d draft) String {
+    if text.StartsWith(d.verify, "@") && !contractFor(d.verify, d.paths) {
+        return "Files changed. Press 5 to set the check."
+    }
+    reviewDraft(d)
+}
+
+fn guideSave(&ui screen) bool {
+    const problem = guideProblem(ui.form)
+    if problem != "" { ui.notice = problem return false }
+    ui.notice = draftClientProblem(ui.form, true)
+    if ui.notice != "" return false
+    if !workspacePath(ui.form.source, ui.form.workspace) {
+        ui.notice = "Folder taken. Press 7 to change it."
+        return false
+    }
+    ui.save = true
+    true
+}
+
+fn guideReviewKey(&ui screen, key u64) bool {
+    match key {
+        19: { return guideSave(&ui) }
+        70 | 102: { fullSetup(&ui, key) }
+        9: { ui.guide.details = !ui.guide.details ui.offset = 0 ui.follow = false }
+        13 | 10: { ui.notice = "Ctrl+S saves. No model requests." }
+        _: {
+            if key >= 49 && key <= 55 { guideEdit(&ui, key - 48) }
+            else { discard scrollKey(&ui, key) }
+        }
+    }
+    false
+}
+
+fn guideChoiceKey(&ui screen, key u64) void {
+    const count = u64.From(len(split.Fields(ui.guide.choices)))
+    match key {
+        10 | 13: { chooseGuideClient(&ui) }
+        upKey | 107: { ui.guide.cursor = previous(ui.guide.cursor, count) }
+        downKey | 106: { ui.guide.cursor = (ui.guide.cursor + 1) % count }
+        homeButton: { ui.guide.cursor = 0 }
+        endButton: { ui.guide.cursor = count - 1 }
+        _: {
+            if key >= 49 && key <= 57 || key == 70 || key == 102 || key == 97 || key == 104 ||
+                key == 105 || key == 108 || key == 9 || key == backTab { fullSetup(&ui, key) }
+        }
+    }
+}
+
+fn guideKey(&ui screen, key u64) bool {
+    if key == 27 { guideBack(&ui) return false }
+    if ui.guide.stage == "review" return guideReviewKey(&ui, key)
+    if ui.guide.stage == "choose" { guideChoiceKey(&ui, key) return false }
+    if key == 21 { ui.lossy = false }
+    if ui.lossy { ui.notice = "Ctrl+U clears rejected input." return false }
+    if key == 13 || key == 10 && !objectiveEditor(ui) { guideSubmit(&ui) return false }
+    if objectiveEditor(ui) { promptKey(&ui, key) return false }
+    if key == pageDown || key == pageUp { discard scrollKey(&ui, key) return false }
+    if key == 9 || key == 6 { guideShortcut(&ui) return false }
+    if key >= 128 && key <= 1114111 ||
+        key >= 32 && key < 127 && text.ByteLen(ui.input) >= 512 {
+        ui.lossy = true
+        ui.notice = "One ASCII line, 512 max. Ctrl+U clears."
+        return false
+    }
+    ui.input = typed(ui.input, key, 512)
+    ui.offset = 0
+    false
+}

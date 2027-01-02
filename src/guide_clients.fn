@@ -1,0 +1,170 @@
+package gosh.coder
+import std.env
+import std.split
+import std.text
+
+// Offer only launchers found by passive discovery. Keep the full provider
+// list and manual path entry in the numbered editor.
+fn guideChoices(found String) String {
+    var items = ""
+    for tag in ["@codex", "@opencode"] {
+        if text.Contains(found, " " + tag + " ") { items += tag + " " }
+    }
+    for tag in split.Fields(found) {
+        if tag != "@codex" && tag != "@opencode" { items += tag + " " }
+    }
+    items + "@ollama @openai-local more"
+}
+
+fn guideName(tag String) String {
+    if tag == "more" return "More providers and settings"
+    if tag == "@ollama" return "Ollama"
+    if tag == "@openai-local" return "OpenAI-compatible server"
+    const name = text.Cut(clientPolicy(tag), "/") else { return "" }
+    clientName(name.After)
+}
+
+fn guidePick(&ui screen, role u64) void {
+    guideStage(&ui, "choose", role)
+    const choices = split.Fields(ui.guide.choices)
+    const current = split.Fields(roleProgram(ui.form, role))
+    ui.guide.cursor = 0
+    if len(current) > 0 {
+        for i in 0..len(choices) {
+            if current[0] == choices[i] { ui.guide.cursor = u64.From(i) return }
+        }
+    }
+    if role == 1 && text.StartsWith(ui.form.lead, "@codex ") && choices[1] == "@opencode" {
+        ui.guide.cursor = 1
+    }
+}
+
+fn guideModelHint(ui screen, tag String) String {
+    const saved = split.Fields(roleProgram(ui.form, ui.stepNo))
+    if len(saved) >= 2 && saved[0] == tag return text.Copy(saved[1])
+    const sample = match tag {
+        "@codex": "gpt-6-luna"
+        "@opencode": "openrouter/amazon/ergo-1.0"
+        _: { return "" }
+    }
+    if ui.stepNo == 1 && roleKey(ui.form.lead) == roleKey(tag + " " + sample) return ""
+    text.Copy(sample)
+}
+
+fn guideModel(&ui screen) void {
+    const tag = adapterAt(ui.provider)
+    const step = ui.stepNo
+    guideStage(&ui, "model", step)
+    ui.guide.suggestion = guideModelHint(ui, tag)
+}
+
+fn chooseGuideClient(&ui screen) void {
+    const choices = split.Fields(ui.guide.choices)
+    const tag = text.Copy(choices[usize.From(ui.guide.cursor)])
+    if tag == "more" { fullSetup(&ui, 13) return }
+    const count = pickerCount(ui.form)
+    var index u64 = 0
+    while index < count && adapterAt(index) != tag { index += 1 }
+    if index == count return
+    ui.provider = index
+    ui.guide.pin = ""
+    if installedAdapter(tag) {
+        const name = text.Cut(clientPolicy(tag), "/") else { return }
+        const pin = detectedPin(name.After, "")
+        if pin == "" {
+            ui.notice = "Cannot use this copy. F for manual setup."
+            return
+        }
+        ui.guide.pin = text.Copy(pin)
+    }
+    guideModel(&ui)
+}
+
+// Never read credentials or guess a custom service. Suggest a profile only
+// when its directory exists. The user must explicitly accept its path.
+fn guideConnection(ui screen, tag String) String {
+    const saved = split.Fields(roleProgram(ui.form, ui.stepNo))
+    const local = tag == "@opencode" && text.StartsWith(ui.guide.model, "local/")
+    if len(saved) >= 3 && saved[0] == tag {
+        if !installedAdapter(tag) return text.Copy(saved[2])
+        if len(saved) == 5 && (tag != "@opencode" || openCodeRoute(ui.guide.model, saved[4])) {
+            return text.Copy(saved[4])
+        }
+    }
+    if tag == "@ollama" return "11434"
+    if !boxedAdapter(tag) || local return ""
+    const home = env.Home() else { return "" }
+    const base = home else { return "" }
+    const profile = base + profileSuffix(tag)
+    if !guideProfileAllowed(ui.form, tag, profile) return ""
+    profile
+}
+
+fn guideProfileAllowed(d draft, tag String, profile String) bool {
+    clientProfilePath(tag, profile) && !clientOverlap(d.source, profile) &&
+        !text.StartsWith(d.workspace, profile + "/") && len(split.Fields(profile)) == 1
+}
+
+fn applyGuideRole(&ui screen, value String) void {
+    const tag = adapterAt(ui.provider)
+    const spec = tag + " " + value
+    const route = draftEndpoint(spec) else {
+        ui.notice = if installedAdapter(tag) { "Check the profile or port shown above." }
+        else { "Use a port from 1024 to 65535." }
+        return
+    }
+    if route.account != "" && copilotPort(route.account) == "" &&
+        !guideProfileAllowed(ui.form, tag, route.account) {
+        ui.notice = "Use an existing profile outside the project."
+        return
+    }
+    const other = roleProgram(ui.form, 1 - ui.stepNo)
+    const prior = split.Fields(other)
+    if installedAdapter(tag) && len(prior) >= 4 && prior[0] == tag {
+        const existing = draftEndpoint(other) else { return }
+        if existing.client != route.client || existing.account != route.account {
+            ui.notice = "Use the same app and profile for both roles."
+            return
+        }
+    }
+    if text.ByteLen(value) > 512 || !setRoute(&ui, value) {
+        ui.notice = "Client details exceed the field limit."
+        return
+    }
+    if ui.guide.editing { guideReview(&ui) return }
+    if ui.stepNo == 0 { guidePick(&ui, 1) return }
+    guideTask(&ui)
+}
+
+fn submitGuideModel(&ui screen, model String) void {
+    const tag = adapterAt(ui.provider)
+    if tag == "@opencode" && !text.StartsWith(model, "local/") && !openRouterModel(model) {
+        ui.notice = "Use local/MODEL or openrouter/VENDOR/MODEL."
+        return
+    }
+    if installedAdapter(tag) && (!clientModel(tag, model) || text.Lower(model) == "auto") ||
+        !installedAdapter(tag) && !routeValid(tag + " " + model + " 11434") {
+        ui.notice = "Enter a model ID used by this app."
+        return
+    }
+    const other = roleProgram(ui.form, 1 - ui.stepNo)
+    if other != "" && roleKey(other) == roleKey(tag + " " + model) {
+        ui.notice = "Choose a different model for each role."
+        return
+    }
+    ui.guide.model = text.Copy(model)
+    if installedAdapter(tag) && !boxedAdapter(tag) {
+        const value = model + " " + ui.guide.pin
+        applyGuideRole(&ui, value)
+        return
+    }
+    const step = ui.stepNo
+    guideStage(&ui, "connection", step)
+    ui.guide.suggestion = guideConnection(ui, tag)
+}
+
+fn submitGuideConnection(&ui screen, value String) void {
+    const pin = if ui.guide.pin == "" { "" } else { " " + ui.guide.pin }
+    const spec = ui.guide.model + pin + " " + value
+    applyGuideRole(&ui, spec)
+}

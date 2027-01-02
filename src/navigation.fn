@@ -20,6 +20,7 @@ const commandCount u64 = 28
 
 struct screen {
     decision decisionCursor = decisionCursor {}
+    guide setupGuide = setupGuide {}
     teamOrigin u64 = 9
     amendment amendmentDraft
     question questionDraft = questionDraft {}
@@ -40,6 +41,7 @@ struct screen {
     offset u64
     mode String
     menu u64
+    suggestedAction u64 = 0
     menuOrigin String = "home"
     stepNo u64
     field u64
@@ -54,18 +56,19 @@ struct screen {
 }
 
 fn newScreen(width u64, height u64, wizard bool) screen {
-    const mode = if wizard { "wizard" } else { "home" }
-    screen {
+    var ui = screen {
         amendment = amendmentDraft {}
         archive = archiveBrowser {}
         amendments = freshPrompts()
         questions = freshPrompts()
         pasteBuffer = "" prompts = freshPrompts() pasting = false follow = false eventNo = 0
         busy = false queued = "" token = ""
-        width = width height = height page = 0 offset = 0 mode = mode
+        width = width height = height page = 0 offset = 0 mode = "home"
         menu = 0 stepNo = 0 field = 0 provider = 0 input = "" notice = ""
         side = true form = newDraft() save = false lossy = false
     }
+    if wizard { showSetup(&ui) }
+    ui
 }
 
 fn pageName(n u64) String {
@@ -140,12 +143,21 @@ fn findMenu(query String, start u64, down bool) u64 {
 fn openWizard(&ui screen) void {
     if ui.busy { ui.mode = "home" ui.notice = "Controller busy" return }
     if ui.form.previous == "" || exists("mission") { ui.form = newDraft() }
+    showSetup(&ui)
+}
+
+fn showSetup(&ui screen) void {
     ui.mode = "wizard"
     ui.stepNo = 0
     ui.teamOrigin = 9
     ui.offset = 0
     ui.field = 0
     ui.input = ""
+    ui.follow = false
+    if ui.form.source != "" && ui.form.previous == "checkout" &&
+        (ui.form.lead == "" || ui.guide.stage != "") {
+        startGuide(&ui)
+    }
 }
 
 fn selectCommand(&ui screen) void {
@@ -199,6 +211,15 @@ fn homeKey(&ui screen, key u64) void {
 }
 
 fn openPanel(&ui screen, key u64) void {
+    if key == 13 && ui.mode == "home" && ui.form.previous == "checkout" {
+        openWizard(&ui)
+        return
+    }
+    if key == 13 && ui.mode == "home" && ui.page == 0 && !ui.busy && ui.suggestedAction != 0 {
+        ui.menu = ui.suggestedAction
+        chooseCommand(&ui)
+        return
+    }
     if key == 47 || key == 13 {
         ui.menuOrigin = text.Copy(ui.mode)
         ui.mode = "menu"
@@ -310,6 +331,7 @@ fn commitField(&ui screen) bool {
 fn editorKey(&ui screen, key u64) void {
     const prompt = objectiveEditor(ui)
     if key == 27 {
+        ui.offset = 0
         if ui.stepNo == 4 || ui.stepNo == 3 && ui.field == 2 { ui.field = 0 }
         if prompt && !ui.lossy {
             ui.prompts.held = true
@@ -332,7 +354,7 @@ fn editorKey(&ui screen, key u64) void {
         else { "ASCII only, max 512. Ctrl+U to reset." }
         return
     }
-    if key == 6 && installedEditor(ui) { fillClientPin(&ui) return }
+    if installedEditor(ui) && clientEditorKey(&ui, key) return
     if key == 13 || key == 10 {
         if !commitField(&ui) {
             ui.notice = if ui.stepNo == 3 && ui.field == 2 {
@@ -399,11 +421,12 @@ fn handleKey(&ui screen, key u64) bool {
         ui.notice = "Busy. Use /cancel before quitting."
         return false
     }
-    if key == 47 && (ui.mode == "wizard" || ui.mode == "help") {
+    if key == 47 && (ui.mode == "wizard" || ui.mode == "help" || guideMenu(ui)) {
         openPanel(&ui, key)
         return false
     }
     match ui.mode {
+        "guide": { return guideKey(&ui, key) }
         "archives" | "record" | "restore": { archiveKey(&ui, key) }
         "extra": { allowanceKey(&ui, key) }
         "ask": { questionEditorKey(&ui, key) }
@@ -431,7 +454,7 @@ fn exitKey(ui screen, key u64) bool {
     if ui.mode == "menu" && (key == 13 || key == 10) {
         return (ui.menu == quitMenu || ui.menu == exitMenu) && matches(ui.menu, ui.input)
     }
-    key == 113 && (ui.mode == "home" || ui.mode == "wizard" || ui.mode == "help")
+    key == 113 && (ui.mode == "home" || ui.mode == "wizard" || ui.mode == "help" || guideMenu(ui))
 }
 
 fn setRoute(&ui screen, value String) bool {

@@ -16,11 +16,12 @@ import termios
 import time
 import unittest
 from pathlib import Path
+from guide_cases import GuideCases
 
 APP = Path('goshcoder').resolve()
 
 
-class Terminal(unittest.TestCase):
+class Terminal(GuideCases, unittest.TestCase):
     def setUp(self):
         self.root=Path(sp.check_output(['sh','tests/fixture.sh'],text=True).strip())
         self.addCleanup(shutil.rmtree,self.root.parent)
@@ -520,6 +521,65 @@ class Terminal(unittest.TestCase):
         return os.fsencode(path)+b' '+hashlib.sha256(path.read_bytes()).hexdigest().encode()
 
     @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_model_enter_reviews_detected_codex_before_applying(self):
+        self.root = self.root.parent/'src'
+        self.destination = self.root.parent/'project.git'
+        self.policy = self.destination/'policy'
+        codex = self.client_pin('client/codex')
+        path, digest = codex.split()
+        self.start('wizard', env=dict(os.environ, PATH=str(self.root.parent/'client')))
+        self.see(b'PROJECT DRAFT')
+        self.see(b'@codex  found', b'1\ri')
+        self.see(b'Ctrl+F find client', b'\r')
+        review = self.see(b'Enter to apply', b'gpt-6-luna\r')
+        self.assertIn(path, review)
+        self.assertIn(digest, review)
+        self.assertNotIn(b'Draft updated', review)
+        self.assertFalse(self.destination.exists())
+        self.see(b'Choose a model', b'\x1b')
+        self.see(b'Enter to apply', b'\ri\rgpt-6-luna\r')
+        self.see(b'Draft updated', b'\r')
+        self.see(b'Draft updated', b'2\rj\rworker 18155\r')
+        self.save_routes()
+        self.assertEqual((self.policy/'codex').read_bytes(), codex)
+        self.assertEqual((self.policy/'lead').read_text(), '@codex gpt-6-luna')
+        self.assertFalse((self.root.parent/'launched').exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_client_lookup_missing_or_partially_entered(self):
+        self.root = self.root.parent/'src'
+        home = self.root.parent
+        self.start('wizard', env=dict(os.environ, HOME=str(home), PATH=str(home/'bin')))
+        self.see(b'PROJECT DRAFT')
+        self.see(b'Client not found', b'1\ri')
+        self.see(b'No usable codex found', b'\rgpt-6-luna\r')
+        self.client_pin('bin/codex')
+        # A partial manual path must never be replaced by a lookup.
+        manual = self.client_pin('explicit/codex')
+        self.see(b'Invalid value', b' '+manual.split()[0]+b'\r')
+        self.see(b'Draft updated', b' '+manual.split()[1]+b'\r')
+        self.see(b'Enter to apply', b'\r\r\x15gpt-6-luna\r')
+        previous = self.see(b'Esc back', b'\x1b')
+        self.assertIn(manual.split()[0], previous)
+        self.quit()
+        self.assertFalse((home/'launched').exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
+    def test_small_terminal_can_page_through_detected_client(self):
+        self.resize(12, 42)
+        self.root = self.root.parent/'src'
+        folder = 'client/'+'a'*115
+        self.client_pin(folder+'/codex')
+        self.start('wizard', env=dict(os.environ, PATH=str(self.root.parent/folder)))
+        self.see(b'PROJECT DRAFT')
+        self.see(b'Enter to apply', b'1\ri\rgpt-6-luna\r')
+        self.see(b'SHA-256', b'\x1b[6~')
+        self.see(b'Executable', b'\x1b[5~')
+        self.see(b'Draft updated', b'\r')
+        self.quit()
+        self.assertFalse((self.root.parent/'launched').exists())
+
+    @unittest.skipUnless(sys.platform == 'linux', 'Linux project sandbox')
     def test_find_installed_clients_in_wizard(self):
         self.root = self.root.parent/'src'
         self.destination = self.root.parent/'project.git'
@@ -533,11 +593,13 @@ class Terminal(unittest.TestCase):
         self.see(b'@codex  found', b'1\ri')
         self.see(b'Ctrl+F find client', b'\r')
         self.see(b'Enter only the model', b'\x06')
-        self.see(b'Pin filled', b'gpt-6-luna\x06')
+        self.see(b'Enter to apply', b'gpt-6-luna\x06')
         self.see(b'Draft updated', b'\r')
-        self.see(b'Add profile or port', b'2\ri'+b'j'*6+b'\ropenrouter/amazon/ergo-1.0\x06')
+        self.see(b'Profile ending in /.local/share/opencode',
+                 b'2\ri'+b'j'*6+b'\ropenrouter/amazon/ergo-1.0\r')
+        self.see(b'Add the connection details', b'\r')
         self.see(b'Invalid value', b'18155\r')
-        self.see(b'Add profile or port', b'\x15openrouter/amazon/ergo-1.0\x06')
+        self.see(b'Profile ending in /.local/share/opencode', b'\x15openrouter/amazon/ergo-1.0\x06')
         self.see(b'Draft updated', os.fsencode(home)+b'\r')
         self.save_routes()
         self.assertFalse((self.root.parent/'launched').exists())
@@ -559,7 +621,7 @@ class Terminal(unittest.TestCase):
         self.see(b'Draft updated', b'\x15brain '+claude+b'\r')
         self.see(b'Draft updated', b'2\ri\rworker '+codex+b'\r')
         self.see(b'Strict JSON requested', b'\x07')
-        self.see(b'Invalid value', b'3\rijj\rreview '+gemini+b'\r')
+        self.see(b'Add the connection details', b'3\rijj\rreview '+gemini+b'\r')
         self.see(b'Draft updated', b' '+os.fsencode(home)+b'\r')
         self.see(b'Invalid value', b'8\rijjj\rjudge '+copilot+b' 80\r')
         self.see(b'Draft updated', b'\x15judge '+copilot+b' 18155\r')

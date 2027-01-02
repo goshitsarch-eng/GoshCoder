@@ -74,11 +74,12 @@ fn pickerHelp(ui screen) String {
     if ui.form.source == "" return "Loopback protocols only"
     if hostPlatform() == 3 && ui.provider < localChoices return "l local   h HTTPS"
     if ui.provider < localChoices return "l local   h HTTPS   i installed"
-    if adapterAt(ui.provider) == "@gemini-cli" return "Pin bundle/gemini.js and .gemini path."
-    if adapterAt(ui.provider) == "@copilot" return "Pin .copilot path or local server port."
-    if adapterAt(ui.provider) == "@opencode" return "local/MODEL or openrouter/VENDOR/MODEL"
-    if headless(adapterAt(ui.provider)) return "Private client profile. See PROVIDERS.md."
-    if ui.provider >= agentStart return "Pin a trusted executable. No sign-in data."
+    if ui.provider >= agentStart {
+        if text.Contains(ui.foundClients, " " + adapterAt(ui.provider) + " ") {
+            return "Enter to choose, then type a model ID."
+        }
+        return "Client not found. Enter for manual setup."
+    }
     const host = origin(adapterAt(ui.provider))
     if host != "" return host + "   No keys"
     "Public region or resource. No keys."
@@ -199,7 +200,7 @@ fn independentPins(d draft) bool {
 
 // Hash each trusted executable only after explicit confirmation, before
 // creating a workspace. Never execute it or open any account files here.
-fn draftClientProblem(d draft) String {
+fn draftClientProblem(d draft, guided bool) String {
     const count u64 = 4
     for i in 0..count {
         const spec = roleProgram(d, i)
@@ -207,6 +208,8 @@ fn draftClientProblem(d draft) String {
         if len(parts) < 2 || !installedAdapter(parts[0]) continue
         const route = draftEndpoint(spec) else { return "Invalid installed route." }
         if verifyInstalledPin(route.client) == "" {
+            if guided && i == 0 return "Lead app changed. Press 1 to reselect."
+            if guided && i == 1 return "Coder app changed. Press 2 to reselect."
             return "Check executable path and SHA-256 for " + roleTitle(i) + "."
         }
         if route.account == "" || copilotPort(route.account) != "" continue

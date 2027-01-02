@@ -229,7 +229,7 @@ fn dashboard(wizard bool) i32 {
         const issue = saveDraft(ui.form)
         if issue != "" { print(issue) return 1 }
         if ui.form.source != "" {
-            print("Policy saved. Open goshcoder tui in " + safe(ui.form.workspace, 4096))
+            showWorkspace(ui.form.workspace)
             if hostPlatform() == 1 {
                 print("macOS checks need explicit consent before setup. See INSTALL.md.")
             }
@@ -237,22 +237,42 @@ fn dashboard(wizard bool) i32 {
     }
     0
 }
+
+fn showWorkspace(directory String) void {
+    const path = safe(directory, 4096)
+    print("Policy saved. No model requests made.")
+    if path != directory { print("Open goshcoder tui in " + path) return }
+    print("To continue, run")
+    if hostPlatform() == 3 {
+        print("  Set-Location -LiteralPath '" + text.Replace(path, "'", "''") + "'")
+        print("  goshcoder tui")
+    } else {
+        print("  cd '" + text.Replace(path, "'", "'\\''") + "' && goshcoder tui")
+    }
+}
+
 fn specialistLabel() String {
     if paired() return "\nSpecialist  " + identity("specialist")
     ""
 }
 
-fn nextAction(s state) String {
+fn actionBlocker(s state) String {
     if fingerprint() != s.policy return "Policy changed. Dispatch disabled."
     if s.approvalHash != "" && !approvalCurrent(s) return "Approval evidence changed."
     if s.verificationHash != "" && !verificationCurrent(s) return "Verification evidence changed."
     if exists("mission/stop") && !terminalPhase(s.phase) return "Stop requested"
+    if !terminalPhase(s.phase) && expired(s) return "Deadline reached. See /events."
+    if s.phase == "revision" && s.attempts >= requestLimit(s) return "Request limit. See /usage."
+    ""
+}
+
+fn nextAction(s state) String {
+    const problem = actionBlocker(s)
+    if problem != "" return problem
     if paused(s) && s.phase == "amended" {
         return "Paused. Replan with /resume, inspect /plan, then /authorize again."
     }
     if paused(s) return "Pause requested. Use /resume to continue."
-    if !terminalPhase(s.phase) && expired(s) return "Deadline reached. See /events."
-    if s.phase == "revision" && s.attempts >= requestLimit(s) return "Request limit. See /usage."
     match s.phase {
         "amended": "Replan with /step, inspect /plan, then /authorize again."
         "plan-pending": "Lead unavailable. Use /resume to retry planning."

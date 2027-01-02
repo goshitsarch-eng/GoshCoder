@@ -199,18 +199,71 @@ fn installedEditor(ui screen) bool {
 fn fillClientPin(&ui screen) void {
     const adapter = adapterAt(ui.provider)
     const model = text.Trim(ui.input)
+    if adapter == "@opencode" && !text.StartsWith(model, "local/") && !openRouterModel(model) {
+        ui.notice = "Use local/MODEL or openrouter/VENDOR/MODEL."
+        return
+    }
     if !clientModel(adapter, model) {
-        ui.notice = "Enter only the model ID before Ctrl+F."
+        ui.notice = "Enter only the model ID to find a client."
         return
     }
     const command = text.Cut(clientPolicy(adapter), "/") else { return }
     const pin = detectedPin(command.After, "")
+    if pin == "" {
+        ui.notice = "No usable " + command.After + " found. Enter the path and SHA-256 manually."
+        return
+    }
     const value = model + " " + pin + if boxedAdapter(adapter) { " " } else { "" }
-    if pin == "" || text.ByteLen(value) > 512 {
-        ui.notice = "No suitable pin found. Enter a reviewed path and digest."
+    if text.ByteLen(value) > 512 {
+        ui.notice = "Client details exceed 512 characters."
         return
     }
     ui.input = text.Copy(value)
-    ui.notice = if boxedAdapter(adapter) { "Add profile or port. Review the pin before saving." }
-    else { "Pin filled. Review the path and digest before saving." }
+}
+
+fn clientProfileHint(adapter String, model String) String {
+    if adapter == "@opencode" && text.StartsWith(model, "local/") return "Local port (1024-65535)"
+    const port = if localClient(adapter) && adapter != "@opencode" { " or port" } else { "" }
+    "Profile ending in " + profileSuffix(adapter) + port
+}
+
+// A model ID alone requests discovery. Only a separate Enter can apply
+// the displayed executable. Never replace a partially typed manual pin.
+fn clientEditorKey(&ui screen, key u64) bool {
+    if key == pageDown || key == pageUp return scrollKey(&ui, key)
+    ui.offset = 0
+    if key != 6 && key != 13 && key != 10 return false
+    const parts = split.Fields(ui.input)
+    if key == 6 || len(parts) < 2 {
+        fillClientPin(&ui)
+        return true
+    }
+    if len(parts) == 3 && boxedAdapter(adapterAt(ui.provider)) && text.ByteLen(parts[2]) == 64 {
+        ui.notice = "Add the connection details shown above."
+        return true
+    }
+    false
+}
+
+// The single-line input only shows its tail on small terminals. Keep the
+// path and digest in the scrollable panel throughout review.
+fn clientEditorLines(ui screen) String {
+    const parts = split.Fields(ui.input)
+    const adapter = adapterAt(ui.provider)
+    if len(parts) < 2 {
+        const model = if adapter == "@opencode" { "local/MODEL or openrouter/VENDOR/MODEL" }
+        else { "the model ID" }
+        return protocolLabel(ui.provider) + "\n\nType " + model + " and press Enter.\n" +
+            "Review the executable before applying it. This does not run the client.\n\n" +
+            "Manual entry   " + providerHint(ui.provider)
+    }
+    const hash = if len(parts) > 2 { text.Copy(parts[2]) } else { "Enter the SHA-256" }
+    var lines = fieldLabel("Executable", parts[1]) + "\n" + fieldLabel("SHA-256", hash) +
+        "\n" + fieldLabel("Model", adapter + " " + parts[0])
+    if boxedAdapter(adapter) {
+        const profile = if len(parts) > 3 { text.Copy(parts[3]) }
+        else { clientProfileHint(adapter, parts[0]) }
+        lines += "\n" + fieldLabel("Connection", profile)
+    }
+    lines + "\n\nOnly accept an executable you trust. Ctrl+S checks its fingerprint again on save."
 }

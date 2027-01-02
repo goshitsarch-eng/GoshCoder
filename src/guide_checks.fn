@@ -1,0 +1,81 @@
+package gosh.coder
+import std.json
+import std.split
+import std.text
+
+fn singleJson(d draft) bool {
+    len(split.Fields(d.paths)) == 1 && text.EndsWith(text.Lower(d.file), ".json")
+}
+
+// Reopen a simple check in the same fields the user saw when creating it.
+// Keep advanced expressions (including escaped line breaks) intact.
+fn guideCheck(&ui screen) void {
+    guideStage(&ui, "check", 6)
+    const check = text.Copy(ui.form.verify)
+    if check == "" return
+    if intrinsicCheck(check) && !contractFor(check, ui.form.paths) {
+        ui.notice = "Choose a check for the new files."
+        return
+    }
+    ui.input = text.Copy(check)
+    if len(split.Fields(ui.form.paths)) != 1 return
+    const op = text.Cut(check, " ") else { return }
+    const spec = text.Cut(op.After, " ") else { return }
+    if spec.Before != ui.form.file return
+    if op.Before == "@json-field" && singleJson(ui.form) {
+        const parts = text.Cut(spec.After, " ") else { return }
+        guideStage(&ui, "json-key", 6)
+        ui.guide.suggestion = text.Copy(parts.Before)
+    }
+    if op.Before != "@text" return
+    const parsed = json.Parse(spec.After) else { return }
+    const expected = match parsed { Text(value): value _: { return } }
+    if text.Trim(expected) == "" || safe(expected, 512) != expected return
+    guideStage(&ui, "exact", 6)
+    ui.guide.suggestion = text.Copy(expected)
+}
+
+fn changeGuideCheck(&ui screen) void {
+    if ui.input != "" { ui.notice = "Ctrl+U clears the current check first." return }
+    if len(split.Fields(ui.form.paths)) != 1 {
+        ui.notice = "Use a test command for multiple files."
+        return
+    }
+    const next = match ui.guide.stage {
+        "check": if singleJson(ui.form) { "json-key" } else { "exact" }
+        "json-key": "exact"
+        _: "check"
+    }
+    guideStage(&ui, next, 6)
+}
+
+fn guideJsonKey(&ui screen, name String) void {
+    if !validSegment(name) { ui.notice = "Use a simple key, like retries." return }
+    ui.guide.jsonKey = text.Copy(name)
+    guideStage(&ui, "json-value", 6)
+    const prefix = "@json-field " + ui.form.file + " " + name + " "
+    if !text.StartsWith(ui.form.verify, prefix) return
+    const pair = text.Cut(ui.form.verify, prefix) else { return }
+    ui.guide.suggestion = text.Copy(pair.After)
+}
+
+fn guideContentCheck(&ui screen, value String) void {
+    const check = if ui.guide.stage == "exact" { "@text " + ui.form.file + " " + quote(value) }
+    else { "@json-field " + ui.form.file + " " + ui.guide.jsonKey + " " + value }
+    if text.ByteLen(check) > 512 { ui.notice = "Check too long. Shorten the value." return }
+    if !contractFor(check, ui.form.paths) {
+        ui.notice = "Try 3, true, false, null or \"text\"."
+        return
+    }
+    ui.form.verify = text.Copy(check)
+    guideReview(&ui)
+}
+
+fn guideCheckLabel(check String) String {
+    if !intrinsicCheck(check) return text.Copy(check)
+    const op = text.Cut(check, " ") else { return "" }
+    const spec = text.Cut(op.After, " ") else { return "" }
+    if op.Before == "@text" return spec.Before + " equals " + spec.After
+    const field = text.Cut(spec.After, " ") else { return "" }
+    spec.Before + "   " + field.Before + " = " + field.After
+}

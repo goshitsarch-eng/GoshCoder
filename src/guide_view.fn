@@ -1,0 +1,251 @@
+package gosh.coder
+import std.split
+import std.text
+
+// Anchor the prompt near its answer on both a small console and a large
+// desktop. Long model names, paths and review text wrap inside this column.
+struct guideLayout {
+    width u64
+    height u64
+    x u64
+    y u64
+}
+
+fn guidePos(c String, box guideLayout, row u64) String {
+    c + f"${box.y + row};${box.x}H"
+}
+
+fn guideNumber(ui screen) u64 {
+    if ui.stepNo < 2 return ui.stepNo + 1
+    if ui.stepNo == 3 return if ui.field == 1 { 3 } else { 4 }
+    if ui.stepNo == 6 return 5
+    6
+}
+
+fn guideProgress(c String, step u64, width u64) String {
+    const names = ["Lead", "Coder", "Task", "Files", "Check", "Review"]
+    if width < 65 return paint(c, aqua) + f"  Step ${step} of 6    " + names[usize.From(step - 1)]
+    var line = ""
+    for i in 0..len(names) {
+        const n = u64.From(i) + 1
+        const color = if n == step { aqua } else if n < step { good } else { faint }
+        const mark = if n < step { "+" } else { f"${n}" }
+        const bg = if n == step { focusBg } else { baseBg }
+        line += paint(c, bg) + paint(c, color) + "  " + mark + " " + names[i] + "  "
+    }
+    line + paint(c, baseBg)
+}
+
+fn guideQuestion(ui screen) String {
+    const name = guideName(adapterAt(ui.provider))
+    match ui.guide.stage {
+        "choose": if ui.stepNo == 0 { "Who should plan the work?" }
+        else { "Who should write the code?" }
+        "model": "Choose a model for " + name
+        "connection": if guidePort(ui) { "Which local port?" } else { "Connect " + name }
+        "task": "What should the team change?"
+        "files": "Which files may change?"
+        "check": "How should we check the change?"
+        "exact": "What text should the file contain?"
+        "json-key": "Which JSON field should we check?"
+        "json-value": "What value should it have?"
+        "calls": "How many model calls can we use?"
+        "workspace": "Where should we save the workspace?"
+        _: "Review your project"
+    }
+}
+
+fn guidePort(ui screen) bool {
+    const tag = adapterAt(ui.provider)
+    !installedAdapter(tag) || tag == "@opencode" && text.StartsWith(ui.guide.model, "local/")
+}
+
+fn guideSubtitle(ui screen) String {
+    match ui.guide.stage {
+        "choose": if ui.stepNo == 0 { "The Lead plans and reviews changes." }
+        else { "Pick a different model from the Lead." }
+        "model": if ui.input == "" && ui.guide.suggestion != "" {
+            "Enter accepts it. Type to change."
+        } else { "Type a model ID from your account." }
+        "connection": if guidePort(ui) { "Use a port from 1024 to 65535." }
+        else { clientProfileHint(adapterAt(ui.provider), ui.guide.model) }
+        "task": "Describe the result you want."
+        "files": "Separate project paths with spaces."
+        "check": "Type your test command."
+        "exact": "Exact text for " + ui.form.file
+        "json-key": "Top-level key in " + ui.form.file
+        "json-value": "Expected value of " + ui.guide.jsonKey
+        "workspace": "Use a new folder outside the checkout."
+        "calls": "Include retries. Choose 3 to 1000."
+        _: "Saving makes no model requests."
+    }
+}
+
+fn guideRow(ui screen, c String, width u64, tag String, selected bool) String {
+    const label = guideName(tag)
+    const kind = if installedAdapter(tag) { "Installed" }
+    else if tag == "more" { "F" } else { "Local" }
+    const bg = if selected { focusBg } else { baseBg }
+    const fg = if selected { aqua } else { light }
+    const mark = if selected { "  > " } else { "    " }
+    const note = if ui.stepNo == 1 && text.StartsWith(ui.form.lead, tag + " ") &&
+        width > 55 { "   (Lead)" } else { "" }
+    paint(c, bg) + paint(c, fg) + cell(mark + label + note, width - 11) +
+        paint(c, if selected { aqua } else { faint }) + cell(kind, 11)
+}
+
+fn guideList(ui screen, c String, box guideLayout) String {
+    const tags = split.Fields(ui.guide.choices)
+    const count = u64.From(len(tags))
+    const visible = box.height - 8
+    const after = ui.guide.cursor + 1
+    const skip = if after > visible { after - visible } else { 0 }
+    var frame = ""
+    for i in 0..visible {
+        const n = i + skip
+        if n >= count break
+        frame += guidePos(c, box, i + 6) +
+            guideRow(ui, c, box.width, tags[usize.From(n)], n == ui.guide.cursor)
+    }
+    frame
+}
+
+fn guideRoleLabel(spec String) String {
+    const parts = split.Fields(spec)
+    if len(parts) < 2 return "Choose a model"
+    const port = if len(parts) == 3 { "   port " + parts[2] }
+    else if len(parts) == 5 && copilotPort(parts[4]) != "" { "   port " + parts[4] }
+    else { "" }
+    guideName(parts[0]) + "   " + parts[1] + port
+}
+
+fn guideSummary(d draft) String {
+    const limit = d.requests + " maximum, including retries"
+    const problem = guideProblem(d)
+    const status = if problem == "" { "Ctrl+S creates a private workspace from committed HEAD." }
+    else { text.Copy(problem) }
+    fieldLabel("1  Lead", guideRoleLabel(d.lead)) + "\n" +
+        fieldLabel("2  Coder", guideRoleLabel(d.coder)) + "\n" +
+        fieldLabel("3  Task", d.objective) + "\n" +
+        fieldLabel("4  Files", text.Replace(text.Trim(d.paths), "\n", " ")) + "\n" +
+        fieldLabel("5  Check", guideCheckLabel(d.verify)) + "\n" +
+        fieldLabel("6  Requests", limit) + "\n" +
+        fieldLabel("7  Workspace", d.workspace) + "\n\n" +
+        fieldLabel("Source", d.source) + "\n" + fieldLabel("Read only", readOnlyLabel(d)) +
+        "\n\n" + status + projectWarning()
+}
+
+fn guideBody(ui screen) String {
+    const tag = adapterAt(ui.provider)
+    match ui.guide.stage {
+        "review": if ui.guide.details { summaryLines(ui.form) } else { guideSummary(ui.form) }
+        "model" | "connection": {
+            if !installedAdapter(tag) return "Use a trusted local server on this computer."
+            const pair = text.Cut(ui.guide.pin, " ") else { return "" }
+            const details = if ui.guide.details { "\nSHA-256   " + pair.After } else { "" }
+            const account = if ui.guide.stage == "connection" && !guidePort(ui) {
+                "Use a dedicated profile. Never type a password or token."
+            } else { "Use only an app you trust. Your plan may charge for model calls." }
+            const profile = if ui.guide.stage == "connection" && ui.guide.suggestion != "" &&
+                !guidePort(ui) && ui.input == "" { "\nProfile      " + ui.guide.suggestion }
+            else { "" }
+            "Executable   " + pair.Before + details + profile + "\n\n" + account
+        }
+        "files": "Example   src/main.py tests/test_main.py\n" +
+            "New files are allowed. Prefix a path with - to allow removal."
+        "check": "Examples   make test   or   python3 -m unittest\n" +
+            "Use a command you trust. It runs in an isolated copy of the project."
+        "exact": "Compares the entire file, including spaces and line breaks."
+        "json-key": "Example   retries\nOnly this field is checked. No command runs."
+        "json-value": "Enter a number, true, false, null or quoted text.\n" +
+            "Examples   3   true   \"ready\""
+        "calls": "The limit counts calls, not money. Check pricing with your provider."
+        "workspace": "Only the committed revision is copied. Your checkout stays as it is."
+        _: ""
+    }
+}
+
+fn guideRows(ui screen) u64 {
+    const height u64 = if ui.height > 28 { 28 } else { ui.height }
+    if ui.guide.stage == "review" { height - 7 } else { height - 9 }
+}
+
+fn guideText(&ui screen, c String, box guideLayout) String {
+    const review = ui.guide.stage == "review"
+    const row u64 = if review { 6 } else { 8 }
+    const visible = guideRows(ui)
+    const body = guideBody(ui)
+    const lines = split.Lines(wrapLines(body, box.width - 4, true))
+    if ui.follow { ui.offset = u64.From(len(lines)) }
+    clampScroll(&ui, u64.From(len(lines)), visible)
+    var frame = ""
+    if !review {
+        const value = if ui.input == "" && ui.guide.suggestion != "" {
+            cell(ui.guide.suggestion, box.width - 5)
+        } else { editBuffer(ui.input, box.width - 5) }
+        frame += guidePos(c, box, 6) + paint(c, focusBg) + paint(c, aqua) +
+            cell("  > " + value, box.width) + paint(c, baseBg)
+    }
+    for i in 0..visible {
+        const n = ui.offset + i
+        if n >= u64.From(len(lines)) break
+        const line = text.Copy(lines[usize.From(n)])
+        const fg = if review || n == 0 { light } else { faint }
+        frame += guidePos(c, box, row + i) + paint(c, fg) + cell("  " + line, box.width)
+    }
+    frame
+}
+
+fn guideHint(ui screen) String {
+    match ui.guide.stage {
+        "choose": "Up/down select   Enter choose   Esc back"
+        "review": "Ctrl+S save   1-7 edit   Esc back"
+        "task": "Enter next   Ctrl+J newline   Esc back"
+        "files": "Enter next   Tab complete   Esc back"
+        "check": if len(split.Fields(ui.form.paths)) == 1 {
+            if singleJson(ui.form) { "Enter next   Tab JSON field   Esc back" }
+            else { "Enter next   Tab exact text   Esc back" }
+        } else { "Enter next   Esc back" }
+        "json-key": "Enter next   Tab exact text   Esc back"
+        "exact": "Enter next   Tab command   Esc back"
+        "model" | "connection": if ui.guide.pin != "" {
+            "Enter accept   Tab details   Esc back"
+        } else { "Enter next   Esc back" }
+        _: "Enter apply   Esc back"
+    }
+}
+
+fn guideFooter(ui screen) String {
+    if ui.notice != "" return text.Copy(ui.notice)
+    if ui.lossy return "Ctrl+U clears rejected input."
+    match ui.guide.stage {
+        "choose": {
+            const count = len(split.Fields(ui.guide.choices))
+            const index = if u64.From(count) + 8 > ui.height {
+                f"   ${ui.guide.cursor + 1}/${count}"
+            } else { "" }
+            "F full setup   q quit" + index
+        }
+        "task": "Ctrl+U clear   Ctrl+P/N history"
+        "review": "Tab details   F full setup   PgDn more"
+        _: "Ctrl+U reset   PgUp/PgDn scroll"
+    }
+}
+
+fn guidePanel(&ui screen, c String, width u64) String {
+    const w u64 = if width > 96 { 96 } else { width }
+    const h u64 = if ui.height > 28 { 28 } else { ui.height }
+    const box = guideLayout { width = w height = h x = (width - w) / 2 + 1
+        y = (ui.height - h) / 3 }
+    const tone = if ui.notice == "" { faint } else { amber }
+    var frame = guidePos(c, box, 1) + brand(c) + paint(c, faint) + "   PROJECT DRAFT" +
+        guidePos(c, box, 2) + guideProgress(c, guideNumber(ui), w) +
+        guidePos(c, box, 4) + paint(c, amber) + cell("  " + guideQuestion(ui), w) +
+        guidePos(c, box, 5) + paint(c, light) + cell("  " + guideSubtitle(ui), w)
+    if ui.guide.stage == "choose" { frame += guideList(ui, c, box) }
+    else if objectiveEditor(ui) { frame += promptRows(ui, c, w, h - 7, box.y + 6, box.x) }
+    else { frame += guideText(&ui, c, box) }
+    frame + guidePos(c, box, h - 1) + paint(c, panelBg) + paint(c, aqua) +
+        cell("  " + guideHint(ui), w) + guidePos(c, box, h) + paint(c, baseBg) +
+        paint(c, tone) + cell("  " + guideFooter(ui), w)
+}

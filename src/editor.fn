@@ -22,7 +22,10 @@ fn freshPrompts() prompts {
     }
 }
 
-fn objectiveEditor(ui screen) bool { ui.mode == "edit" && ui.stepNo == 3 && ui.field == 1 }
+fn objectiveEditor(ui screen) bool {
+    if ui.mode == "guide" return ui.guide.stage == "task"
+    ui.mode == "edit" && ui.stepNo == 3 && ui.field == 1
+}
 
 fn promptLimit(ui screen) u64 {
     if ui.mode == "ask" return questionLimit
@@ -121,7 +124,7 @@ fn promptKey(&ui screen, key u64) void {
     }
 }
 
-fn promptPanel(ui screen, c String, width u64) String {
+fn promptRows(ui screen, c String, width u64, rows u64, y u64, x u64) String {
     const n = ui.prompts.cursor
     const total = text.ByteLen(ui.input)
     const prefix = text.Slice(ui.input, 0, n) else { return "Invalid cursor" }
@@ -129,8 +132,20 @@ fn promptPanel(ui screen, c String, width u64) String {
     const lines = split.Lines(wrapLines(prefix + "▏" + tail, width - 4, false))
     const before = split.Lines(wrapLines(prefix + "▏", width - 4, false))
     const currentLine = u64.From(len(before))
-    const rows = ui.height - 7
     const top = if currentLine > rows { currentLine - rows } else { 0 }
+    var frame = ""
+    for i in 0..rows {
+        const row = top + i
+        if row >= u64.From(len(lines)) break
+        const tint = if row + 1 == currentLine { focusBg } else { baseBg }
+        frame += c + f"${y + i};${x}H" + paint(c, tint) + paint(c, light) +
+            cell("  " + lines[usize.From(row)], width)
+    }
+    frame
+}
+
+fn promptPanel(ui screen, c String, width u64) String {
+    const total = text.ByteLen(ui.input)
     const title = if ui.mode == "ask" { "   ASK ENGINEERING LEAD" }
     else if ui.mode == "amend" { "   AMEND OBJECTIVE" } else { "   MISSION OBJECTIVE" }
     var frame = brand(c) + paint(c, aqua) + title
@@ -142,13 +157,7 @@ fn promptPanel(ui screen, c String, width u64) String {
             cell("  Add instructions. A new plan and authorization will be required.", width)
     }
     frame += pos(c, 3) + bar(c, width, f"DRAFT   ${total} / ${promptLimit(ui)} bytes")
-    for i in 0..rows {
-        const row = top + i
-        if row >= u64.From(len(lines)) break
-        const tint = if row + 1 == currentLine { focusBg } else { baseBg }
-        frame += pos(c, i + 4) + paint(c, tint) + paint(c, light) +
-            cell("  " + lines[usize.From(row)], width)
-    }
+    frame += promptRows(ui, c, width, ui.height - 7, 4, 1)
     const hint = if ui.lossy { "Cannot apply. Ctrl+U to reset." }
     else if ui.mode == "amend" || ui.mode == "ask" {
         "Enter review   Ctrl+J newline   Esc keep draft"

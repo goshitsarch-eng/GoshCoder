@@ -74,6 +74,7 @@ fn verifyName(d draft) String {
 }
 
 fn wizardLines(ui screen, d draft) String {
+    if installedEditor(ui) return clientEditorLines(ui)
     match ui.stepNo {
         0 | 1 | 2 | 7: roleLines(ui)
         3: if d.project {
@@ -125,6 +126,13 @@ fn stepRail(ui screen, c String, i u64) String {
 }
 
 fn editHint(ui screen) String {
+    if installedEditor(ui) {
+        const parts = split.Fields(ui.input)
+        const adapter = adapterAt(ui.provider)
+        if len(parts) < 2 return adapter + "   Model ID"
+        if len(parts) == 3 && boxedAdapter(adapter) return clientProfileHint(adapter, parts[0])
+        if len(parts) == 3 || len(parts) == 4 return "Review the executable above"
+    }
     match ui.stepNo {
         0 | 1 | 2 | 7: providerHint(ui.provider)
         3: if ui.field == 2 { "Read-only paths / - clears all" }
@@ -159,7 +167,12 @@ fn wizardHint(ui screen) String {
 
 fn wizardEditHint(ui screen) String {
     if ui.lossy return "ASCII only, max 512. Ctrl+U to reset."
-    if installedEditor(ui) return "Model then Ctrl+F find client   Enter apply   Esc cancel"
+    if installedEditor(ui) {
+        const count = len(split.Fields(ui.input))
+        if count < 2 return "Enter or Ctrl+F find client   Esc back"
+        if count == 3 && boxedAdapter(adapterAt(ui.provider)) return "Add connection   Ctrl+U clear"
+        return "Enter to apply   Esc cancel   PgUp/PgDn review"
+    }
     "Enter apply  Ctrl+U clear  Esc cancel"
 }
 
