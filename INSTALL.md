@@ -4,9 +4,9 @@ The current preview has been built and exercised on Debian 13 x86-64 as a non-ro
 
 ## Install the Foundation preview
 
-The [terminal commands](README.md#install) fetch the [0.1.1-dev release](https://github.com/goshitsarch-eng/GoshCoder/releases/tag/v0.1.1-dev). The older Rust release has a higher version number. Both scripts explicitly select the Foundation package. To review the scripts before running them, open [install.sh](https://github.com/goshitsarch-eng/GoshCoder/blob/main/install.sh) or [install.ps1](https://github.com/goshitsarch-eng/GoshCoder/blob/main/install.ps1) on GitHub. For a manual installation compare the download with the release's `SHA256SUMS` and extract the archive.
+The [terminal commands](README.md#install) fetch the [0.1.1-dev release](https://github.com/goshitsarch-eng/GoshCoder/releases/tag/v0.1.1-dev). Both installers select the Foundation package for your platform and verify its SHA-256 digest before extraction. To review the scripts before running them, open [install.sh](https://github.com/goshitsarch-eng/GoshCoder/blob/main/install.sh) or [install.ps1](https://github.com/goshitsarch-eng/GoshCoder/blob/main/install.ps1) on GitHub. For a manual installation compare the download with the release's `SHA256SUMS` and extract the archive.
 
-On Debian 13 and macOS, run as an ordinary user with curl, tar and either sha256sum or shasum. The script keeps the files under `~/.local/share/goshcoder/` and links the executable into `~/.local/bin`. It leaves shell startup files alone. If needed, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. If an older command already occupies that location, the installer stops. To keep both, choose a separate directory and put it first on PATH.
+On Debian 13 and macOS, run as an ordinary user with curl, tar and either sha256sum or shasum. The script keeps the files under `~/.local/share/goshcoder/` and links the executable into `~/.local/bin`. It leaves shell startup files alone. If needed, add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile. If the installer finds a conflicting command, it stops. Choose a separate directory and put it first on PATH.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/goshitsarch-eng/GoshCoder/main/install.sh | sh -s -- --dir "$HOME/.local/foundation-bin"
