@@ -1,0 +1,32 @@
+schema_version: "1"
+id: goshcoder-terminal-exit-400
+claim: >-
+  On Linux ARM64, /quit and /exit restore the terminal and preserve the
+  saved mission. They leave an active dashboard operation running.
+state: verified
+subject:
+  project: GoshCoder
+  version: "4.0.0"
+  commit: 0e253e32de37087c77700daacb8cc5f98c858637
+  platform: Linux ARM64
+date: "2027-01-02"
+evidence:
+  - type: test
+    path: terminal-4.0.0.txt
+    command: >-
+      python3 tests/terminal.py -v
+      Terminal.test_slash_exit_restores_terminal_and_keeps_mission
+      Terminal.test_slash_exit_can_be_cancelled_and_does_not_consume_text
+      Terminal.test_menu_stays_live_during_run
+    result: pass
+    environment: >-
+      Debian 13 ARM64 binary with Foundation 1.7.11, executed on Fedora
+      Linux ARM64 in a pseudo-terminal with disposable Git workspaces.
+    limitations: >-
+      These checks use local test roles. They do not verify native macOS
+      or Windows console behavior.
+history:
+  - from: implemented-unverified
+    to: verified
+    date: "2027-01-02"
+    reason: All three terminal regression tests passed with the release binary.

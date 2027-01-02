@@ -53,11 +53,11 @@ After a `resolve-first` decision, the local Chat Coder receives a complete
 proposal schema even if `policy/structured` is absent. It must return every
 requested path. A literal splice still uses its own find and replace schema.
 
-The controller posts to `127.0.0.1` on the selected port (1024–65535).
+The controller posts to `127.0.0.1` on the selected port (1024 to 65535).
 Use dedicated, unmetered local servers. A loopback server could forward
 requests elsewhere. Check its operator and routing configuration.
 Loopback calls default to 60 seconds. Set `policy/local-timeout` to the
-per-call deadline in seconds (1–600) before setup for slower local models.
+per-call deadline in seconds (1 to 600) before setup for slower local models.
 
 | Adapter | Path | Pin file required |
 | --- | --- | --- |
@@ -186,8 +186,8 @@ coder @openai-local builder
    model ID. Requests restrict upstream routing to that slug and disable
    fallback. These settings depend on the service honoring them.
 2. Set `policy/tokens` to two integers such as `262144 4096`. The first
-   bounds the entire serialized HTTPS request in bytes (1–1,048,576).
-   The second bounds generated tokens per HTTPS request (16–131,072).
+   bounds the entire serialized HTTPS request in bytes (1 to 1,048,576).
+   The second bounds generated tokens per HTTPS request (16 to 131,072).
    Choose values supported by the model. These limits do not count input
    tokens or govern loopback or installed clients.
 3. Set `policy/finance` as described below. Every direct route requires a
@@ -225,7 +225,7 @@ replace these sample resource, snapshot and deployment names with your own.
 | `policy/models` second line | `coder @openai-local builder` |
 | `policy/tokens` | `262144 4096` |
 
-The resource must match in both files. Use one lowercase DNS label of 2–63
+The resource must match in both files. Use one lowercase DNS label of 2 to 63
 ASCII letters, digits or internal hyphens. Punycode, other domains, ports,
 paths and queries are rejected. This adapter accepts deployment names up to
 64 characters using letters, digits, underscores, dots and hyphens. Do not
@@ -289,7 +289,7 @@ SigV4 signing or generic credential fallback is used.
 
 **Vertex AI** calls `generateContent` under
 `/v1/projects/PROJECT/locations/REGION/publishers/google/models/MODEL`.
-Use a 6–30 character Google project ID. The returned `modelVersion` must
+Use a Google project ID with 6 to 30 characters. The returned `modelVersion` must
 match the request exactly. Aliases that resolve to a different ID fail.
 Only a single model text part with a successful `STOP` can become a result.
 Candidate and thinking tokens both count towards output usage.
@@ -327,7 +327,14 @@ and [Bedrock endpoints](https://docs.aws.amazon.com/general/latest/gr/bedrock.ht
 Run `goshcoder clients` or `goshcoder clients --json` outside or inside
 a workspace. This reads file metadata without starting any client.
 It checks absolute directories on `PATH`, following up to eight launcher symlinks,
-and skips empty, relative and overlong entries. The inventory accepts
+and skips empty, relative and overlong entries. On Linux and macOS, when
+no executable matches, it also checks `~/.local/bin`, `~/.npm-global/bin`,
+`~/.bun/bin`, `~/.cargo/bin` and `~/bin`, then `~/.opencode/bin` for OpenCode
+or `~/.codex/packages/standalone/current/bin` for Codex. Grok also checks
+`~/.grok/bin`. Vibe checks the standard `mistral-vibe` tool environments
+under `~/.local/share/uv/tools`, `~/.local/share/pipx/venvs` and
+`~/.local/pipx/venvs`. These matches
+have JSON source `HOME`. The inventory accepts
 up to 256 entries and 32 KiB of PATH text. In JSON, `installed` means a
 regular file matched the command name. `available` means the operating
 system also reports it executable. Check the reported canonical path
@@ -358,7 +365,7 @@ For the [additional Linux clients](#additional-linux-clients), use
 The probe uses `--version` and help for `muse exec`, `opencode run`,
 `kiro-cli chat` or the top-level executable. Each has a 20-second limit.
 
-Only the selected row uses the pin. Other rows show passive PATH matches.
+Only the selected row uses the pin. Other rows show passive inventory matches.
 Codex and Claude probes allow three seconds per invocation. Gemini and
 Copilot probes allow twenty seconds. All use a 64 KiB capture limit,
 a temporary home and a system PATH. The program runs as your user.
@@ -379,6 +386,58 @@ Help text cannot verify runtime behavior or read-only enforcement.
 The four adapters in the inspection table have a 120-second invocation deadline. Pausing or cancelling
 a mission can wait for the current call. Each call starts fresh.
 
+### Pin and test a client
+
+From a private workspace **before setup**, run `goshcoder clients` and
+review the executable you intend to trust. These commands pin Codex,
+inspect the pinned executable, then send a small test to the specified model.
+
+```sh
+goshcoder clients pin codex
+goshcoder clients probe codex
+goshcoder clients test codex gpt-6-luna --live
+```
+
+For a standalone check, first create an empty private directory with a
+`policy` subdirectory. Run the commands from its parent directory, the
+one containing `policy`. Use a model ID offered by your account.
+
+- **Pin** resolves the launcher, computes SHA-256 and prints the new
+  `policy/COMMAND` record. It never runs the client or overwrites a pin.
+  Supply `clients pin COMMAND /absolute/path` to select a different install.
+  For Muse's updater, automatic pinning reads the adjacent `.muse-version`
+  and selects the matching `muse-bin-VERSION`. Check the printed path.
+- **Probe** runs version and help checks. For an incompatible version,
+  `missingFlag` identifies the first required option missing from help.
+- **Test** requires the explicit `--live` switch. **It can consume quota or
+  incur charges outside the mission budget.** It checks the pin and flags,
+  asks for 17 plus 25 and accepts only `42` after the usual response checks.
+  Codex tests request low reasoning effort. The test reports tokens when
+  available and discards its temporary workspace. It sends no objective,
+  files or project instructions. It does not change roles or sign you in.
+
+Configure any required profile or port before the live test. For example,
+to use an already signed-in OpenCode 2 installation on Linux, first review
+the account and profile. Use a dedicated directory without unrelated data.
+
+```sh
+goshcoder clients pin opencode
+goshcoder clients probe opencode
+printf '%s\n' "$HOME/.local/share/opencode" > policy/opencode-home
+goshcoder clients test opencode openrouter/amazon/ergo-1.0 --live
+```
+
+For Copilot, use `clients pin copilot`, configure [its profile or local
+port](#gemini-cli-and-github-copilot-cli-on-linux), then run
+`clients test copilot MODEL --live`. A successful flag check alone cannot
+confirm access to a model.
+
+For Muse Code, Grok and Mistral Vibe, the command names are `muse`, `grok`
+and `vibe`. For example, to check an existing Muse installation on Linux,
+run `goshcoder clients pin muse` and review the selected binary, then run
+`goshcoder clients probe muse`. The [connection table](#additional-linux-clients)
+lists each required directory or port for live tests and missions.
+
 ## Use an installed client
 
 Set each explicit installed role to `@codex MODEL`, `@claude MODEL`,
@@ -389,8 +448,8 @@ Swap the routes to reverse the roles. Leave `policy/advisor` absent
 to have the Lead review the Coder, or assign a separate reviewer.
 You can also pair one installed client with an HTTP role.
 
-For each selected client, create the pin file from the table above.
-Write its canonical absolute executable path and 64-character SHA-256
+For each selected client, run `goshcoder clients pin COMMAND` or create
+the pin file manually. Write its canonical absolute executable path and 64-character SHA-256
 digest on one line, separated by a space. Use a path without whitespace.
 Review the binary and its dependencies before pinning it. Keep the
 installation and workspace private. The controller checks the executable
@@ -578,11 +637,11 @@ nor mission files are mounted. Each client sees the system runtime under
 
 Set a role to `@COMMAND MODEL` and use an exact model ID. For example, to
 configure OpenCode as Coder in an existing, uninitialized workspace with
-a different Lead, substitute the trusted binary path, reviewed lowercase
-digest, model name and unmetered server port in these commands.
+a different Lead, review the detected path and substitute your model name
+and unmetered server port in these commands.
 
 ```sh
-printf '%s %s\n' /absolute/path/to/opencode REVIEWED_SHA256 >policy/opencode
+goshcoder clients pin opencode
 printf '%s\n' 18151 >policy/opencode-local
 printf '%s\n' '@opencode local/worker' >policy/coder
 goshcoder clients probe opencode --json
@@ -609,18 +668,21 @@ a network. The optional contract tests below isolate the entire network.
 | --- | --- | --- | --- | --- |
 | `muse` 1.5.5 | `/.config/muse` | None | Read-only prompt file, exec JSONL with matching deltas and final answer | Required for a model answer |
 | `agy` 1.6.7 | `/.gemini/antigravity-cli` | Gemini API | One JSONL user message, matching completed steps and final response | Required |
-| `opencode` 1.19.6 | None | Chat Completions | Standard input, JSON events with matching session and message IDs | Required |
+| `opencode` 1.19.6 and 2.6.7 | `/.local/share/opencode` for OpenRouter on 2.x | Chat Completions | Standard input, JSON events with matching session and message IDs | Required |
 | `kimi` 2.12.0 | `/.kimi-code` | Chat Completions | Standard input, version, assistant and resume hint | Unknown |
 | `vibe` 3.2.10 and 2.26.1 | `/.vibe` on 3.x | Chat Completions | Standard input, streaming JSON and matching private export | Unknown if counters are all zero |
 | `kiro-cli` 3.14.0 | `/.local/share/kiro-cli` | None | V3 non-interactive chat, plain text | Unknown |
 | `devin` 3000.18.13 | `/.local/share/devin` | None | Standard input and print mode, plain text | Unknown |
-| `grok` 1.0.122 | `/.grok` | Chat Completions | Read-only prompt file, one JSON result with model and turn counts | Aggregate unknown |
+| `grok` 1.0.122 and 2.0.31 | `/.grok` | Chat Completions | Read-only prompt file, one JSON result with model and turn counts | Aggregate unknown |
 
-Use the standalone binaries. For Vibe use an isolated virtual environment
-with a system Python, pin its canonical `bin/vibe` entry point and keep
-the whole environment private. The entry point digest does not cover the
-interpreter or dependencies. The sandbox mounts the virtual environment
-read-only. Vibe 2 uses the legacy harness and requires a local port.
+Use the standalone binaries for Muse and Grok. For Vibe, pin the canonical
+`bin/vibe` entry point in a dedicated virtual environment. Use a system
+Python or a standard `uv tool install mistral-vibe` layout. GoshCoder
+mounts the environment read-only. When its Python comes from the sibling
+`uv/python/cpython-*` directory, GoshCoder mounts that one runtime
+read-only too. Keep both directories private. The entry point digest
+does not cover the interpreter or dependencies. Vibe 2 uses the legacy
+harness and requires a local port.
 
 **Capabilities and costs.** The probe distinguishes vendor switches
 (`vendorSchemaFlag`, `vendorResumeFlag`) from controller behavior
@@ -645,10 +707,19 @@ blocks repeated assignments, including paired workers and review. The reservatio
 profile using the vendor's own commands before attempting another mission.
 An unclassified transport error can still trigger a bounded retry.
 
-OpenCode requires `local/MODEL`. Its local HTTP relay accepts one bounded
-Chat Completions POST for that model. A repeated request fails the call.
-Direct profiles are disabled because a malformed stream triggered repeated
-model calls even with SDK retries disabled. Grok generates a separate
+OpenCode with `local/MODEL` and `policy/opencode-local` uses a relay that
+accepts one bounded Chat Completions POST for that model. A repeated
+request fails the call. This route never mounts a profile.
+
+OpenCode 2 with `--standalone` also accepts `@opencode openrouter/VENDOR/MODEL`
+and `policy/opencode-home` instead of a port. Use the same connection type
+for every OpenCode role. This route enables only OpenRouter, denies tools
+and requests one build step. The local relay cannot limit remote calls.
+Malformed streams have caused repeated model calls in OpenCode. Set
+provider-side limits and allow for retries. When OpenCode 2 omits a token
+total, the controller sums input, output, reasoning and cache counts.
+
+Grok generates a separate
 session title. Reserve for that extra call. One reservation counts a client
 invocation and can include multiple internal service calls. Choose vendor
 limits separately and treat missing usage as unknown.
@@ -680,7 +751,7 @@ Hosted model execution and account refresh have not been verified.
 
 ## Set limits and reconcile charges
 
-`policy/requests` allows 3–1,000 calls including planning, reviews, arbitration,
+`policy/requests` allows 3 to 1,000 calls including planning, reviews, arbitration,
 failures and retries. Verification runs separately. Optional `policy/caps`
 rows contain a key and a request count. For example, `model.planner 4`
 covers every use of that model and `advisor 2` covers the review role alone.

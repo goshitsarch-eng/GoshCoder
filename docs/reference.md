@@ -1,6 +1,10 @@
 # Command reference
 
+## Overview
+
 Run `mission` from the source checkout. Run subsequent commands in the private workspace. Commands without arguments open the dashboard on a terminal and print help otherwise.
+
+In the [interactive terminal](guide.md#navigate-the-terminal), use `/quit` or `/exit` followed by Enter, or press **q**. These commands close the interface and leave the saved mission unchanged.
 
 | Command | Effect |
 | --- | --- |
@@ -13,7 +17,9 @@ Run `mission` from the source checkout. Run subsequent commands in the private w
 | `discover instructions`, `discover attach PATH...`, `discover clear` | Choose [read-only context](discovery.md) before setup. |
 | `attach NAME [ABSOLUTE_FILE]` | Copy a small operator-supplied text document into private policy before setup. Without a path, read standard input. |
 | `context7 NAME PORT /OWNER/LIBRARY QUESTION` | [Query a local Context7 server](discovery.md#query-a-local-context7-server) and attach the text before setup. |
-| `clients [probe [NAME]] [--json]` | List client executables on absolute PATH entries. The [explicit probe](../PROVIDERS.md#inspect-installed-clients) checks flags for a pinned client. The default is `codex`. See [Linux adapters](../PROVIDERS.md#additional-linux-clients) for the additional commands. |
+| `clients [probe [NAME]] [--json]` | List client executables on PATH and in common user installation directories. The [explicit probe](../PROVIDERS.md#inspect-installed-clients) checks flags for a pinned client. The default is `codex`. See [Linux adapters](../PROVIDERS.md#additional-linux-clients) for the additional commands. |
+| `clients pin NAME [ABSOLUTE_PATH]` | Record the resolved executable and SHA-256 in an unused draft policy file. |
+| `clients test NAME MODEL --live` | [Test a pinned client](../PROVIDERS.md#pin-and-test-a-client) with one synthetic prompt before setup. Charges can apply. |
 | `ask QUESTION` | Send a [plan question](guide.md#discuss-the-plan-before-authorization) to the Lead before authorization. Accepts text, `@FILE` or `-` for standard input. |
 | `conversation [--json]` | Read exchanges for the current plan without sending anything. |
 | `amend OBJECTIVE` | Add a requirement to a project, then replan and authorize again. Accepts text, `@FILE` or `-`. |
@@ -80,7 +86,11 @@ The follower checks for changes every 200 ms. It waits across operator approval,
 
 `tasks --json` outputs the same array as `report` under `tasks`. Provisional assignments have passed their checks. Integration requires a final verdict on the whole tree. Amending a plan retains only the verified prefix until replanning. Task text may contain private requirements.
 
-## Exit status
+## Error handling
+
+When a command fails, inspect `goshcoder status --json` and `goshcoder events` in the mission workspace. Check the most recent reservation before repeating a model request. For interrupted work, follow the [recovery steps](guide.md#diagnose-a-stop).
+
+### Exit status
 
 Zero indicates success for the requested operation. A successful step can still leave a mission unfinished. Read `phase` from `status --json` and check the current evidence flags.
 
@@ -100,7 +110,7 @@ Zero indicates success for the requested operation. A successful step can still 
 
 Project mode accepts up to 128 exact writable paths and 16 read-only references. Each writable or reference set has a 256 KiB serialized bound. Use regular non-executable UTF-8 text, with up to 32 path components and 1,024 path bytes. Each component allows ASCII letters, digits, periods, underscores and hyphens. Leading periods or hyphens, trailing periods, spaces and traversal are rejected. Verification refuses changed checkout bytes on scoped files.
 
-One command captures up to 1 MiB. Keep reports and requests smaller to allow for metadata. Verification defaults to 120 seconds per command. Set `policy/check-timeout` to 1–3600 seconds before setup. The plan supports 256 ordered tasks. Each proposed snapshot must pass the same full check. Group interdependent work that cannot pass separately. The final review covers the original objective and combined diff. The Coder may query only an explicit [file list](discovery.md#let-the-coder-request-a-small-excerpt). Operators can preselect a [local replica](../PROVIDERS.md#retry-on-a-local-replica). Reconciliation requires a fresh authorization. The controller never pushes, hosts an extension server or switches providers automatically.
+One command captures up to 1 MiB. Keep reports and requests smaller to allow for metadata. Verification defaults to 120 seconds per command. Set `policy/check-timeout` to 1 to 3600 seconds before setup. The plan supports 256 ordered tasks. Each proposed snapshot must pass the same full check. Group interdependent work that cannot pass separately. The final review covers the original objective and combined diff. The Coder may query only an explicit [file list](discovery.md#let-the-coder-request-a-small-excerpt). Operators can preselect a [local replica](../PROVIDERS.md#retry-on-a-local-replica). Reconciliation requires a fresh authorization. The controller never pushes, hosts an extension server or switches providers automatically.
 
 ## Export a finished record
 
@@ -113,3 +123,27 @@ The first line is the summary. Subsequent lines contain the relative record name
 `report` and `session ID` show the recorded objective, amendments, criteria, task states, decision events and evidence digests. The summary includes `corrections`, `arbitrations`, `baselineEvent` and `verificationEvent`. A zero event means the stage has no recorded result. Reports can contain private text and approved commands.
 
 A completed phase remains in history if someone later changes the workspace. Check `status --json` for a current assessment. A later `run` returns 6 if the target, approval, policy or verification evidence no longer matches. This never rolls back the original merge.
+
+## Repository structure
+
+`src/` contains the Foundation package. The entry points in `src/cli.fn` and `src/navigation.fn` handle command-line and terminal input. `native.c` and `native_windows.c` provide the platform bindings. `unit/` contains Foundation tests, `tests/` contains integration fixtures, and `tools/` contains the package builders.
+
+## Build and test
+
+Use [Foundation 1.7.11](../INSTALL.md#build-from-source) and run `make build` from the source root. Check `./goshcoder version` against `VERSION`. The release packages include the executable, manuals, notices and catalog. The SDK is only required for development.
+
+## Architecture
+
+The [controller](../ARCHITECTURE.md#from-objective-to-branch) records a reservation before a model call. It stages a Coder proposal in a private Git index, verifies the resulting tree and requests an independent review. Integration rechecks the evidence and expected branch head. Leaving the terminal is a local action and does not record a mission transition.
+
+## Data and interfaces
+
+The private workspace contains Git objects, `policy/` settings and a `mission/` journal after setup. Use `status --json` for a snapshot and [the event stream](#monitor-an-unattended-run) for updates. Use `clients --json` for passive discovery. The `available` field indicates an executable, while a pinned probe checks the advertised options. Neither result establishes account access.
+
+## Security boundaries
+
+Only approve a trusted checkout and a reviewed verification command. Model calls may disclose repository content, and logs can contain private data. Review the [sandbox and account boundaries](../SECURITY-REVIEW.md) before choosing a route.
+
+## Testing and verification
+
+Run `make test` for controller and terminal coverage. On a Debian 13 build host, `make local-acceptance` also checks packaging, long missions and repeatable builds. See [test coverage and interpretation](../VERIFICATION.md) for platform-specific commands and offline fixtures.

@@ -1,5 +1,7 @@
 # Security boundaries
 
+## Scope
+
 Use a trusted, owner-controlled source repository and a private workspace. The controller is a local tool. Anyone who can change its executable, policy or journal can affect the outcome. Keep the working directory private, preferably under a parent created with `mktemp -d`. Hashes detect accidental changes. They cannot authenticate records against an attacker with write access.
 
 ## What leaves the workspace
@@ -14,11 +16,23 @@ The operator controls verification and role routes. Instructions in the project 
 
 At startup the native shim fills closed standard descriptors from the null device and marks extra inherited descriptors close-on-exec. Linux uses close_range where supported and falls back to the process descriptor directory. The Darwin fallback uses /dev/fd and needs native testing. Explicit installed-client probes also detach input so that a launcher cannot consume the operator’s remaining standard input.
 
+## Platform limitations
+
+On Windows, use HTTP roles. Shell checks require a configured Debian instance on WSL 2. The controller can find Windows launchers but cannot dispatch them.
+
 On Debian, project checks run as the invoking user inside bubblewrap with separate namespaces, a clean environment, a disposable writable checkout, private temporary storage and a read-only host `/usr`. They can execute programs available there. The host home, source Git directory, controller policy and host network are absent. Do not put private data under the mounted runtime. Checks can consume CPU, storage and memory. This is not a hardened multi-tenant service. Use additional OS resource controls for untrusted workloads.
 
 Simple role scripts and native adapters have a narrower sandbox. Their approved input is a file named by the first argument. macOS uses sandbox-exec for these simple roles and has a separate [opt-in read-only project profile](INSTALL.md#experimental-macos-project-checks) without native qualification. Direct HTTPS, loopback and installed subscription clients have different trust boundaries. Codex and Claude Code restrictions depend on the installed implementations. Trust both the pinned executable and its configuration. An alias or a dishonest endpoint can misstate physical model identity or usage.
 
 [Gemini CLI and GitHub Copilot CLI](PROVIDERS.md#gemini-cli-and-github-copilot-cli-on-linux) run on Linux in a private filesystem namespace with an empty working directory. Dispatch shares the host network. A selected account directory is readable to the client with temporary overlay writes. Use a dedicated profile and audit hooks, MCP settings and extensions. An approved binary may delegate to other software or transmit data before the controller can inspect its reply. Trust the entire installation, including the Node runtime and Gemini bundle. The launcher hash alone cannot attest to these dependencies.
+
+## Functional limitations
+
+`clients` checks executable paths without launching the programs. Pinning records the binary digest. A probe then runs the selected client to inspect version and help. The optional `clients test` command can consume quota outside the mission budget. Keep profiles separate and inspect the [client requirements](PROVIDERS.md#use-an-installed-client) before testing.
+
+## Verification gaps
+
+A successful reply to a small test cannot establish model quality, billing accuracy or the behavior of every tool a vendor might expose. Native macOS and Windows terminal behavior still require separate platform testing. See [verification coverage](VERIFICATION.md).
 
 ## Interruptions
 

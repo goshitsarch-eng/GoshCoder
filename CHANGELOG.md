@@ -1,5 +1,30 @@
 # Release notes
 
+## 4.0.0 (2027-01-02)
+
+### Summary
+
+GoshCoder 4 brings the Foundation terminal application to the main release line. A Lead plans and reviews the work, a separate Coder proposes changes, and GoshCoder verifies them in a private Git workspace before you export a new branch.
+
+### Changes
+
+- **Leave the terminal** with `/quit`, `/exit` or **q**. An active operation must finish or stop before its dashboard can close. Saved mission state stays intact.
+- **Find installed clients** with `goshcoder clients`. Discovery includes common user installation directories even when a desktop terminal has a limited PATH. The wizard highlights matches. Press **i** in the provider list, enter a model after selecting a client and press **Ctrl+F** to fill the executable path and SHA-256.
+- **Check a client before setup** with [pin, probe and test](PROVIDERS.md#pin-and-test-a-client). Discovery runs no executables. A live model test requires `--live`, sends a short arithmetic prompt and can consume quota.
+- **Use OpenCode 2** with a local server or an explicit OpenRouter model such as `openrouter/amazon/ergo-1.0`. Use the same pinning workflow for Muse Code, Grok Build and Mistral Vibe on Linux.
+
+### Fixed
+
+The Linux launcher now resolves the versioned Muse Code executable and supports Vibe installations with a separate uv-managed Python runtime. If a probe fails because a required flag is missing, GoshCoder names that flag.
+
+### Migration
+
+Install [version 4](INSTALL.md#install-goshcoder-400) alongside previous versions. Keep any unfinished work with the binary that created it. Start new missions from committed Git revisions.
+
+### Known issues
+
+Windows and macOS remain experimental. Linux clients need the flags and profile layouts described in the [provider guide](PROVIDERS.md). An executable can appear in the inventory even when it needs an update or sign-in.
+
 ## 0.1.1-dev
 
 The CLI and Context7 client now report the same development version from a shared constant.

@@ -1,6 +1,6 @@
 # Test GoshCoder
 
-Use a native Debian 13 x86-64 host with [the pinned SDK and prerequisites](INSTALL.md). The default checks need no provider account. The protocol fixtures bind only loopback addresses. The project suite uses Python as an example target language. Run as an ordinary user.
+Use a native Debian 13 ARM64 or x86-64 host with [the pinned SDK and prerequisites](INSTALL.md). The default checks need no provider account. The protocol fixtures bind only loopback addresses. The project suite uses Python as an example target language. Run as an ordinary user.
 
 | Command | Coverage |
 | --- | --- |
@@ -22,6 +22,10 @@ Use a native Debian 13 x86-64 host with [the pinned SDK and prerequisites](INSTA
 For native CMake workers, run `cmake -S . -B build/worker`, `cmake --build build/worker` and `ctest --test-dir build/worker --output-on-failure`. The worker adapter uses the same Makefile. Start from a clean build directory. The Linux and Apple worker refreshes its private staged inputs before each build so deleted sources cannot survive a rebuild.
 
 ## Interpret the results
+
+Run `python3 tests/terminal.py` for real terminal checks, including `/quit` and `/exit`, terminal restoration and the busy controller guard. Run `python3 tests/clients.py` for passive discovery, pinning and opt-in checks. The installed-client fixtures in `tests/installed_box.py` and `tests/headless.py` use scripted replies. See [live client checks](PROVIDERS.md#pin-and-test-a-client) before testing a vendor account.
+
+For a release, run `sh tests/release_install.sh /absolute/path/to/assets` on Debian 13 after collecting the archives and `SHA256SUMS`. This checks the installer pins and exercises a private installation with a simulated download, including a corrupt archive.
 
 A passing fixture establishes controller behavior against that fixture. The 100-mission run uses synthetic provider replies and reservations. The endurance test uses shell programs for the two roles. The self-test uses simulated models on a disposable copy of the actual packager. Neither measures vendor quality or prices.
 

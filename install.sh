@@ -5,7 +5,7 @@
     umask 077
     fail() { printf 'GoshCoder: %s\n' "$*" >&2; exit 1; }
 
-    version=0.1.1-dev
+    version=4.0.0
     bin=${GOSHCODER_INSTALL_DIR:-"$HOME/.local/bin"}
     while [ "$#" -gt 0 ]; do
         case $1 in
@@ -21,16 +21,16 @@
     case "$(uname -s):$(uname -m)" in
         Linux:x86_64)
             target=debian13-amd64
-            expected=3ec02098ca83b2fbd942f2c69687d62a596b9c0dc739c4f59866e29d1eded9ac ;;
+            expected=0dd28d486fd42938b0e3dd4925529462f90a082b84bc8dd4021c5db5c651dc3e ;;
         Linux:aarch64|Linux:arm64)
             target=debian13-arm64
-            expected=7f65f38f77bf106c18d5f9a60789d7140f45936f4d901e971ff894e84d71e45a ;;
+            expected=ac4224b5c67cc3be97a287974fa8681dc152d40577ab2fbfc4e01e00685e9090 ;;
         Darwin:x86_64)
             target=macos-amd64
-            expected=06868fcc862344d1c8cd7a2ec081212aebc88db6f3db192da3f8be3ccefabce6 ;;
+            expected=5a361a410705879329873570c02d20aa5ec3591caed6a7d5e99409f924359b56 ;;
         Darwin:arm64)
             target=macos-arm64
-            expected=0b23d7f67c60e4175e33c1e07157e2d83b231987b4966c1cc2d2a0b502ce9787 ;;
+            expected=74feb612d6035050a4f84d437afeb49e40cc14b491f9c907e31510ac45735af2 ;;
         *) fail 'Supported builds are Debian 13 and macOS on x86-64 or ARM64. On Windows x64 use install.ps1.' ;;
     esac
 

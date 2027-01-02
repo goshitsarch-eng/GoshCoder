@@ -1,5 +1,17 @@
 # Monitor and recover a mission
 
+## Introduction
+
+GoshCoder works in a private copy of a committed Git revision. Use the wizard to choose a team and limit which files it can change. Review the plan before authorizing implementation, then inspect the verified result before exporting it.
+
+## Installation
+
+[Install GoshCoder](../INSTALL.md) and run `goshcoder version` to confirm version 4.0.0. Use `goshcoder doctor` to check local prerequisites. The command line interface (CLI) and the dashboard use the same mission records.
+
+## Common tasks
+
+To get started, [choose a connection](#choose-a-connection) and [set spending limits](#set-spending-limits). For an existing mission, [inspect decisions](#inspect-decisions-and-evidence), [pause and resume](#pause-and-resume) or [browse archived missions](#browse-archived-missions).
+
 ## Create a workspace from a checkout
 
 On Linux, start `goshcoder wizard` in a Git checkout or use `/setup` in the dashboard. The wizard copies the committed HEAD into a new private workspace. It leaves staged, unstaged and untracked files in the checkout. To start from a different branch or supply a larger scope, use the [project command](../CONFIGURATION.md).
@@ -39,9 +51,9 @@ In a new checkout draft, press Enter on a role. Use the arrows, **j** and **k**,
 | Codex or Claude Code | Model, absolute executable path and lowercase SHA-256 |
 | Gemini CLI on Linux | Model, path to `bundle/gemini.js`, SHA-256 and absolute path to `.gemini` |
 | GitHub Copilot CLI on Linux | Model, executable path, SHA-256 and absolute path to `.copilot` or a loopback server port |
-| [Additional Linux clients](../PROVIDERS.md#additional-linux-clients) | Model, executable path, SHA-256 and the supported vendor directory or port. OpenCode requires `local/MODEL` and a port. |
+| [Additional Linux clients](../PROVIDERS.md#additional-linux-clients) | Model, executable path, SHA-256 and the supported vendor directory or port. OpenCode accepts `local/MODEL` and a port. OpenCode 2 also supports `openrouter/VENDOR/MODEL` and a profile. |
 
-For installed clients, use canonical paths without spaces. Sign in with the vendor directly if required. Ctrl+S checks the executable hash before importing. Reusing a client requires the same pin and profile for all roles. The picker cannot verify account access, model availability or subscription terms. Consult the [client requirements](../PROVIDERS.md) before planning.
+The picker marks executables it detects as **found**. For installed clients, type the model ID and press **Ctrl+F** to fill in the executable path and SHA-256. Add the profile or port if needed. Press Enter to apply and review the full pin before saving. You can also enter these fields manually. Use canonical paths without spaces. Sign in with the vendor directly if required. Ctrl+S checks the executable hash before importing. Reusing a client requires the same pin and profile for all roles. The picker cannot verify account access, model availability or subscription terms. Consult the [client requirements](../PROVIDERS.md) before planning.
 
 ### Set spending limits
 
@@ -85,7 +97,11 @@ Press `/` to search commands. Select one with the arrow keys and Enter. Read any
 | m | Amend a project objective |
 | d | Inspect review and arbitration decisions |
 | a | Browse archived missions |
-| q | Exit the dashboard |
+| q, `/quit` or `/exit` | Close GoshCoder. Press Enter after a slash command. |
+
+You can leave from the dashboard, help or a wizard step. If you are typing in a field, press Esc first. Closing discards unsaved edits and leaves the saved mission intact. In the command list, Esc returns to the previous screen.
+
+When this dashboard is running a command, it stays open. Wait for the command to finish or use `/pause` to keep the mission resumable. Use `/cancel` to stop it. Confirm the operation and wait for the controller to stop before quitting. Closing a separate monitoring dashboard has no effect on the running controller.
 
 Set `NO_COLOR=1` to suppress colors. Use a terminal of at least 42 columns by 12 rows. Some combined characters and emoji can occupy different cells in different terminals. Use CLI panels for copyable text.
 
@@ -180,7 +196,11 @@ goshcoder resume
 
 An interrupted controller also resumes from this record. A reserved but unfinished call stays charged. Another attempt needs its own reservation. Interrupted checkpoint and integration operations reconcile the expected Git object. Do not move the private workspace or edit the policy mid-mission.
 
-## Diagnose a stop
+## Troubleshooting
+
+If a client is missing, inspect `goshcoder clients` and check the [installation paths and pinning instructions](../PROVIDERS.md#pin-and-test-a-client). A failed probe can name the first missing option. Confirm the account and model with the vendor before a live test.
+
+### Diagnose a stop
 
 | Symptom | Action |
 | --- | --- |

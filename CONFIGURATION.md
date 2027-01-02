@@ -56,9 +56,9 @@ Read the generated files in `policy/` before setup. They specify the objective, 
 | `library` | Up to 32 exact original paths for [Coder lookups](docs/discovery.md). Requires an unconstrained reply format. |
 | `final` | Second mandatory Bash check on the original snapshot and the last candidate of the plan. |
 | `confirm` | Optional extra Bash check the reviewer can request once per candidate. |
-| `check-timeout` | Per-check deadline in seconds, 1–3600. Default 120. |
-| `revisions`, `arbitrations` | Optional integer correction limit per assignment (0–100) and dispute call limit per mission (0–1000). |
-| `review-every` | Number of assignments between reviews (1–256). Use 0 for final review only. |
+| `check-timeout` | Per-check deadline in seconds, 1 to 3600. Default 120. |
+| `revisions`, `arbitrations` | Optional integer correction limit per assignment (0 to 100) and dispute call limit per mission (0 to 1000). |
+| `review-every` | Number of assignments between reviews (1 to 256). Use 0 for final review only. |
 | `decisions` | Require structured arbitration from an operator-defined program. Built-in project model routes already require it. |
 | `resolve-first` | Require a Coder objection and structured decision before edits. See [conflict handling](VERIFICATION.md#resolving-conflicting-instructions-before-edits). |
 | `splice` | Make one exact replacement in a single existing file. Preserves surrounding source. |
@@ -194,3 +194,23 @@ Run `goshcoder criteria` or `goshcoder criteria --json` to compare baseline and 
 For a small fix in one existing nonempty text file, create an empty `policy/splice` before setup. Give the Coder the path as the sole writable file, without a removal prefix. It must return a JSON object containing exactly two strings, `find` and `replace`. For example, `{"find":"a - b","replace":"a + b"}` changes one expression. The model chooses both strings.
 
 The controller requires one exact occurrence in the last verified version. Whitespace-only, missing, repeated and overlapping matches fail. Each repair starts from the same verified source, so a rejected change cannot leak into the next one. The controller verifies and reviews the full resulting tree. Use attachments in place of an on-demand library in this mode. Reconciliation against a moved source requires a new implementation and approval.
+
+## Deployment
+
+Install [GoshCoder](INSTALL.md) under the account that will run the mission. Run `goshcoder version` and `goshcoder doctor` before creating the workspace. Review `goshcoder team` in the new workspace before setup. A controller needs local access to the repository, configured clients and verification tools.
+
+## Monitoring
+
+Run `goshcoder status --json` for a snapshot or `goshcoder events --follow` for progress. Check the mission ID before acting. A second `goshcoder tui` can watch the same workspace. Use `/quit` to close that view without affecting the running controller.
+
+## Backup and restore
+
+Pause the controller and wait for it to stop. Save the complete private repository, including hidden files, refs, objects, policy, mission and archives. Protect the backup like the source code. Retain the matching binary and record the original absolute path. Restore the whole workspace to that path with the controller stopped, then inspect `status --json`, `verify` and `review` before continuing.
+
+## Rollback
+
+An unexported mission leaves the source checkout unchanged. Keep the old installation available when upgrading. If the new controller cannot use a workspace, reopen its intact backup with the matching version. For changes already integrated into the source branch, use the project's reviewed Git revert procedure.
+
+## Incident response
+
+Use `goshcoder pause` for a resumable stop or `goshcoder cancel` to end the mission. Verify the final state, preserve the private workspace and check provider usage. If credentials may have been exposed, revoke them through the provider. Follow the [reporting instructions](SECURITY.md) without publishing private logs.

@@ -1,0 +1,8 @@
+test_slash_exit_restores_terminal_and_keeps_mission (__main__.Terminal.test_slash_exit_restores_terminal_and_keeps_mission) ... ok
+test_slash_exit_can_be_cancelled_and_does_not_consume_text (__main__.Terminal.test_slash_exit_can_be_cancelled_and_does_not_consume_text) ... ok
+test_menu_stays_live_during_run (__main__.Terminal.test_menu_stays_live_during_run) ... ok
+
+----------------------------------------------------------------------
+Ran 3 tests in 2.260s
+
+OK

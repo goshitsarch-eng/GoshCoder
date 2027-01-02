@@ -1,10 +1,10 @@
 #!/bin/sh
-# On Debian 13 x86-64, pass the directory of downloaded release assets.
+# On Debian 13 ARM64 or x86-64, pass the directory of downloaded release assets.
 set -eu
 assets=$(cd "${1:?provide a release directory}" && pwd)
 export assets
 cd "$(dirname "$0")/.."
-version="$(cat VERSION)-dev"
+version="$(cat VERSION)"
 (cd "$assets" && sha256sum -c SHA256SUMS)
 for target in debian13-amd64 debian13-arm64 macos-amd64 macos-arm64 windows-amd64; do
     case $target in
